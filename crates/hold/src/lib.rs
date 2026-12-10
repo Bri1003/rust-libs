@@ -5,7 +5,7 @@
 //! 64, from free lists per size class: a per-thread cache first, then 16
 //! shared shards, and only then the system, so the pages of a block freed
 //! and taken again are not given back and made again (zeroed) each time.
-//! Blocks under a page, aligned up to 16, come from per-thread heaps of
+//! Blocks under a page, aligned up to a page, come from per-thread heaps of
 //! 64 KiB pages in 4 MiB segments, on the plan of mimalloc. Anything else
 //! goes to [`std::alloc::System`] as it is.
 //!
@@ -27,11 +27,10 @@
 //!
 //! `unsafe` stays inside the crate; the API is safe.
 
-// On these targets `std::sync::Mutex` boxes a pthread mutex through the
-// global allocator at its first lock: inside the allocator that recurses.
 #[cfg(all(
     target_family = "unix",
     not(any(
+        target_vendor = "apple",
         target_os = "linux",
         target_os = "android",
         target_os = "freebsd",
@@ -39,9 +38,10 @@
         target_os = "dragonfly"
     ))
 ))]
-compile_error!("hold does not support this target: its locks would allocate from itself");
+compile_error!("hold does not support this target: its locks might allocate from itself");
 
 mod hold;
+mod lock;
 mod slab;
 
 pub use hold::{

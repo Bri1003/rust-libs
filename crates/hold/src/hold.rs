@@ -42,14 +42,14 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
+use crate::lock::{Mutex, lock, try_lock};
 use crate::slab;
-use crate::slab::lock;
 use std::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The smallest large block: a page. The heap of Windows gives back the
@@ -103,7 +103,8 @@ pub fn hold_limit() -> u64 {
     LIMIT.load(Relaxed)
 }
 
-/// The alignment of a small block.
+/// The alignment of a small block of the plain classes; more aligned, up to
+/// a page, it takes a class of a power of two.
 const SMALL_ALIGN: usize = 16;
 
 /// Classes per doubling.
@@ -602,6 +603,8 @@ impl Class {
         let size = layout.size();
         if size < MIN && layout.align() <= SMALL_ALIGN {
             Some(Self::Small(slab::class_of(size)))
+        } else if size < MIN && layout.align() <= MIN {
+            Some(Self::Small(slab::aligned_class(size, layout.align())))
         } else {
             class(layout).map(Self::Large)
         }
@@ -1175,15 +1178,6 @@ fn leave_cache() {
     cache.taken.store(false, Release);
 }
 
-/// The lock of `m` if nobody holds it.
-fn try_lock<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
-    match m.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
-}
-
 /// The system allocator, holding the large blocks it frees and making the
 /// small ones in pages of its own.
 #[derive(Debug)]
@@ -1563,14 +1557,49 @@ mod tests {
         assert_eq!(hold_limit(), expected);
     }
 
-    /// Requirement: a block under a page aligned up to 16 is small, more
+    /// Requirement: a block under a page aligned up to a page is small, more
     /// aligned it is the system's, from a page on it is large.
     #[test]
     fn the_layout_says_small_large_or_the_systems() {
         let at = |size, align| Class::of(Layout::from_size_align(size, align).unwrap());
         assert_eq!(at(1, 1), Some(Class::Small(0)));
-        assert_eq!(at(MIN - 1, 16), Some(Class::Small(slab::CLASSES - 1)));
-        assert_eq!(at(MIN - 1, 32), None);
+        assert_eq!(at(MIN - 1, 16), Some(Class::Small(slab::PLAIN - 1)));
+        assert_eq!(at(MIN - 1, 32), Some(Class::Small(slab::CLASSES - 1)));
+        assert_eq!(at(1, 8192), None);
+
+        // Every aligned small block is aligned, holds its size and keeps
+        // its bytes through a resize.
+        for align in [32, 64, 128, 256, 512, 1024, 2048, 4096] {
+            let blocks: Vec<_> = (1..MIN)
+                .step_by(61)
+                .map(|size| {
+                    let layout = Layout::from_size_align(size, align).unwrap();
+                    // SAFETY: a non-zero size.
+                    let b = unsafe { Hold.alloc(layout) };
+                    assert!(
+                        !b.is_null() && (b as usize).is_multiple_of(align),
+                        "{size} / {align}"
+                    );
+                    // SAFETY: the block has `size` bytes.
+                    unsafe { b.write_bytes(size as u8, size) };
+                    (b, layout)
+                })
+                .collect();
+            for (b, layout) in blocks {
+                let (size, grown) = (layout.size(), layout.size() * 3);
+                // SAFETY: taken with `layout`; the new size is not 0.
+                let b = unsafe { Hold.realloc(b, layout, grown) };
+                assert!(
+                    !b.is_null() && (b as usize).is_multiple_of(align),
+                    "{grown} / {align}"
+                );
+                // SAFETY: the first `size` bytes were kept.
+                let kept = unsafe { std::slice::from_raw_parts(b, size) };
+                assert!(kept.iter().all(|&x| x == size as u8), "{size} / {align}");
+                // SAFETY: the block now has this layout.
+                unsafe { Hold.dealloc(b, Layout::from_size_align(grown, align).unwrap()) };
+            }
+        }
         assert!(matches!(at(MIN, 8), Some(Class::Large(_))));
     }
 }

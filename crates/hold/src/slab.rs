@@ -35,10 +35,10 @@
 //! its page: a small block is aligned to 16, and the four low bits of a
 //! block's address are free for the marks.
 
+use crate::lock::{Mutex, lock};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 use Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 
@@ -54,8 +54,13 @@ const PAGES: usize = SEGMENT / PAGE;
 /// Free segments kept for the next heap that needs one.
 const SPARE_SEGMENTS: usize = 16;
 
-/// The classes: 16, 32, 48, 64 bytes, then four per doubling up to 4 KiB.
-pub const CLASSES: usize = 28;
+/// The classes: 16, 32, 48, 64 bytes, then four per doubling up to 4 KiB
+/// ([`PLAIN`] of them), then the powers of two from 128 for the blocks
+/// aligned over 16.
+pub const CLASSES: usize = PLAIN + 6;
+
+/// The classes of the blocks aligned to 16 at most.
+pub const PLAIN: usize = 28;
 
 /// Bytes past the step of the classes over 64: a buffer of a power of two
 /// with a few bytes after it stays in the class of the power of two.
@@ -93,6 +98,20 @@ const fn computed_class(size: usize) -> usize {
     }
 }
 
+/// The class of a block of `size` bytes aligned to `align`, over 16: the
+/// blocks of a power of two start at its multiples in their page. `size`
+/// and `align` are at most 4 KiB.
+#[inline]
+#[must_use]
+pub const fn aligned_class(size: usize, align: usize) -> usize {
+    let size = if size > align { size } else { align };
+    match size.next_power_of_two() {
+        32 => 1,
+        64 => 3,
+        n => PLAIN + n.trailing_zeros() as usize - 7,
+    }
+}
+
 /// The size of the blocks of `class`.
 #[must_use]
 #[inline]
@@ -112,7 +131,9 @@ const SIZES: [u16; CLASSES] = {
 };
 
 const fn computed_size(class: usize) -> usize {
-    if class < 4 {
+    if class >= PLAIN {
+        128 << (class - PLAIN)
+    } else if class < 4 {
         (class + 1) * 16
     } else {
         let k = 6 + (class - 4) / 4;
@@ -436,10 +457,6 @@ pub(crate) fn walks() -> (u64, u64, u64) {
         EMPTY_WALKS.load(Relaxed),
         VISITED.load(Relaxed),
     )
-}
-
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The segment of an address.
@@ -1659,7 +1676,7 @@ mod tests {
             assert!(c >= last);
             last = c;
         }
-        assert_eq!(class_size(CLASSES - 1), 4096 + SLACK);
+        assert_eq!(class_size(PLAIN - 1), 4096 + SLACK);
         // A power of two and a byte more: the class of the power of two.
         assert_eq!(class_size(class_of(1024 + 1)), 1024 + SLACK);
     }

@@ -78,7 +78,14 @@ fn give<A: GlobalAlloc>(a: &A, b: Block) {
 }
 
 /// `ops` replacements of a random block of a working set of `live`.
-fn churn<A: GlobalAlloc>(a: &A, set: &mut [Block], ops: usize, lo: usize, hi: usize, rng: &mut Rng) {
+fn churn<A: GlobalAlloc>(
+    a: &A,
+    set: &mut [Block],
+    ops: usize,
+    lo: usize,
+    hi: usize,
+    rng: &mut Rng,
+) {
     for _ in 0..ops {
         let i = rng.next() % set.len();
         give(a, set[i]);
@@ -179,9 +186,7 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             for _ in 0..n {
                 std::thread::scope(|s| {
                     s.spawn(|| {
-                        let set: Vec<Block> = (0..100)
-                            .map(|i| take(a, 32 << (i % 8)))
-                            .collect();
+                        let set: Vec<Block> = (0..100).map(|i| take(a, 32 << (i % 8))).collect();
                         set.into_iter().for_each(|b| give(a, b));
                     });
                 });
@@ -271,18 +276,28 @@ fn child(allocator: &str, case: &str) {
         _ => panic!("no allocator {allocator}"),
     };
     let ns = start.elapsed().as_secs_f64() * 1e9 / ops as f64;
-    let (peak, kept) = memory();    println!("{ns} {} {}", peak >> 20, kept >> 20);
+    let (peak, kept) = memory();
+    println!("{ns} {} {}", peak >> 20, kept >> 20);
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--bench").collect();
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--bench")
+        .collect();
     if args.first().is_some_and(|a| a == "--child") {
         child(&args[1], &args[2]);
         return;
     }
-    let runs: usize = std::env::var("RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let runs: usize = std::env::var("RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(3);
     let exe = std::env::current_exe().unwrap();
-    println!("{:16} {:9} {:>10} {:>9} {:>9}", "case", "allocator", "ns/op", "peak MiB", "kept MiB");
+    println!(
+        "{:16} {:9} {:>10} {:>9} {:>9}",
+        "case", "allocator", "ns/op", "peak MiB", "kept MiB"
+    );
     for case in CASES {
         if !args.is_empty() && !args.iter().any(|f| case.contains(f.as_str())) {
             continue;
@@ -298,7 +313,10 @@ fn main() {
                     .unwrap();
                 assert!(out.status.success(), "{allocator} {case}: {out:?}");
                 let text = String::from_utf8(out.stdout).unwrap();
-                let v: Vec<f64> = text.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                let v: Vec<f64> = text
+                    .split_whitespace()
+                    .map(|x| x.parse().unwrap())
+                    .collect();
                 results[i].push((v[0], v[1], v[2]));
             }
         }
