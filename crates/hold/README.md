@@ -23,6 +23,13 @@ doing; `advance_ticks` drives the decay from a clock of your own work (steps
 of a loop, requests) instead of the machine's time; `release` gives the free
 large blocks back.
 
+A process that ends its other threads where they are on the way out
+(`TerminateThread`) calls `process_exiting` first, from the thread that goes
+on: a thread ended inside the allocator leaves a lock taken for ever. From
+then on hold waits for nothing, frees are ignored and new blocks are pages of
+their own from the system. A thread ended that way at any other time is not
+covered.
+
 ## Measurements
 
 `cargo bench -p hold` runs Hold, mimalloc and the system allocator on the

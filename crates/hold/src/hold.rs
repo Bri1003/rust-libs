@@ -428,6 +428,9 @@ static LAST_DECAY: Mutex<Option<Instant>> = Mutex::new(None);
 /// allocator runs it by itself at most once per [`DECAY`] ([`tick`]); a
 /// call does one step now.
 pub fn decay() {
+    if exiting() {
+        return;
+    }
     slab::decay();
     decay_large();
 }
@@ -555,7 +558,8 @@ fn held_bytes() -> i64 {
 /// pages and the descriptors.
 #[must_use]
 pub fn held() -> u64 {
-    held_large() + slab::held()
+    // The small blocks' count takes a lock a dead thread may hold.
+    held_large() + if exiting() { 0 } else { slab::held() }
 }
 
 /// Bytes of the large blocks held free: [`held`] without the pages of the
@@ -567,16 +571,56 @@ pub fn held_large() -> u64 {
     u64::try_from(HELD.load(Relaxed) + cached).unwrap_or(0)
 }
 
+/// Set by [`process_exiting`]; never cleared.
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Says that the process is ending and that other threads of it are about to
+/// be ended where they are (`TerminateThread`): one ended inside the
+/// allocator leaves a lock taken for ever, and whoever asks for it waits for
+/// ever. From this call on hold waits for nothing: a free is ignored, a new
+/// block is pages of its own from the system, and nothing is given back or
+/// decayed. There is no way back. Call it before the first thread is ended,
+/// from the thread that goes on.
+pub fn process_exiting() {
+    EXITING.store(true, Relaxed);
+}
+
+/// Whether [`process_exiting`] was called.
+#[inline(always)]
+pub(crate) fn exiting() -> bool {
+    EXITING.load(Relaxed)
+}
+
+/// A block for a process that is ending, zeroed: pages of its own, so no
+/// lock of hold or of the process heap is taken. Never given back.
+#[cold]
+#[inline(never)]
+fn exit_block(layout: Layout) -> *mut u8 {
+    #[cfg(windows)]
+    if layout.align() <= os::GRANULARITY {
+        // SAFETY: a non-zero size (the caller's layout).
+        return unsafe { os::pages(layout.size()) };
+    }
+    // SAFETY: as above.
+    unsafe { System.alloc_zeroed(layout) }
+}
+
 /// The calling thread gives up its pages of small blocks and its cache of
 /// large ones now, instead of when it ends: what is free in them becomes
 /// the other threads'. From then on its large blocks go by the parts.
 pub fn flush_thread() {
+    if exiting() {
+        return;
+    }
     slab::abandon();
     leave_cache();
 }
 
 /// Gives every held block back to the system.
 pub fn release() {
+    if exiting() {
+        return;
+    }
     for (k, shard) in SHARD.iter().enumerate() {
         for (class, list) in shard.lists.iter().enumerate() {
             while let Some(block) = lock(list).pop_marked(class, k) {
@@ -818,6 +862,21 @@ unsafe fn unmake(block: *mut u8, class: usize) {
 
 /// Reserved memory for the large blocks (Windows).
 mod os {
+    /// What the system aligns the pages of a new reservation to.
+    #[cfg(windows)]
+    pub(super) const GRANULARITY: usize = 64 << 10;
+
+    /// New pages for `bytes`, made and zeroed; null with no memory.
+    #[cfg(windows)]
+    pub(super) unsafe fn pages(bytes: usize) -> *mut u8 {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let kind = MEM_RESERVE | MEM_COMMIT;
+        // SAFETY: fresh address space, nothing of the process is touched.
+        unsafe { VirtualAlloc(std::ptr::null(), bytes, kind, PAGE_READWRITE).cast() }
+    }
+
     #[cfg(windows)]
     pub(super) unsafe fn reserve(bytes: usize, made: usize, mark: usize) -> *mut u8 {
         use windows_sys::Win32::System::Memory::{
@@ -1213,7 +1272,9 @@ struct CacheEnd;
 
 impl Drop for CacheEnd {
     fn drop(&mut self) {
-        leave_cache();
+        if !exiting() {
+            leave_cache();
+        }
     }
 }
 
@@ -1300,6 +1361,9 @@ pub struct Hold;
 // 64 KiB), which a layout aligned over 16 takes.
 unsafe impl GlobalAlloc for Hold {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if exiting() {
+            return exit_block(layout);
+        }
         match Class::of(layout) {
             None => {
                 // SAFETY: by the caller.
@@ -1310,6 +1374,9 @@ unsafe impl GlobalAlloc for Hold {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if exiting() {
+            return exit_block(layout);
+        }
         match Class::of(layout) {
             None => {
                 // SAFETY: by the caller.
@@ -1320,6 +1387,9 @@ unsafe impl GlobalAlloc for Hold {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if exiting() {
+            return;
+        }
         match Class::of(layout) {
             // SAFETY: by the caller, `ptr` came from `System` with `layout`.
             None => unsafe { System.dealloc(ptr, layout) },
@@ -1333,6 +1403,15 @@ unsafe impl GlobalAlloc for Hold {
         let Ok(new) = Layout::from_size_align(new_size, layout.align()) else {
             return std::ptr::null_mut();
         };
+        if exiting() {
+            let moved = exit_block(new);
+            if !moved.is_null() {
+                // SAFETY: both blocks hold the smaller of the two sizes and
+                // do not overlap.
+                unsafe { std::ptr::copy_nonoverlapping(ptr, moved, layout.size().min(new_size)) };
+            }
+            return moved;
+        }
         match (Class::of(layout), Class::of(new)) {
             // SAFETY: by the caller; the block is the system's both ways.
             (None, None) => unsafe { System.realloc(ptr, layout, new_size) },

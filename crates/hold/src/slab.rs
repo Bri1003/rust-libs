@@ -274,6 +274,10 @@ struct End;
 
 impl Drop for End {
     fn drop(&mut self) {
+        // Its locks may be held by a thread that is no more.
+        if crate::hold::exiting() {
+            return;
+        }
         let _ = HEAP.try_with(|h| h.ended.set(true));
         abandon();
         // No page tells the list any more: to the next heap.

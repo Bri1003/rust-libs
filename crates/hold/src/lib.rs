@@ -48,7 +48,7 @@ mod slab;
 pub use hold::{
     ALIGN, CACHE_SHARE, DECAY, DECAY_TICKS, HOLD_FLOOR, HOLD_LIMIT, HOLD_SHARE, Hold, MAX, MIN,
     STOPPED_PERIODS, advance_ticks, decay, flush_thread, held, held_large, hold_limit, misses,
-    release, rounding, set_decay, set_hold_limit, tick, walks,
+    process_exiting, release, rounding, set_decay, set_hold_limit, tick, walks,
 };
 pub use slab::{PAGE, SEGMENT};
 
