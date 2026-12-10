@@ -9,9 +9,11 @@ them again, zeroed, at the next take: taking and filling 192 KiB costs about
 keeps freed blocks from 4 KiB to 256 MiB in free lists per size class (a
 cache per thread, then 16 shared shards), and serves blocks under 4 KiB from
 per-thread pages on the plan of mimalloc. The large blocks it holds free are
-bounded (a 32nd of the machine's memory, 64-512 MiB), and what stays unused
+bounded (a 32nd of the machine's memory, 64-384 MiB), and what stays unused
 for a whole period (10 s, or a number of ticks of your own clock) goes back
-to the system.
+to the system. With the limit full, the blocks nobody took for a hundredth of
+the period (100 ms) give their place to the ones being freed, so the limit
+holds what the program uses now.
 
 ```rust
 #[global_allocator]
@@ -62,9 +64,11 @@ measured on Linux or macOS.
 ## Unsafe and limits
 
 - It is an allocator: `unsafe` inside, every block with a `// SAFETY:`
-  comment; the API is safe. The module tests but one slow stress test pass
-  under Miri (Linux target, permissive provenance); the system calls Miri
-  does not know are stubbed there.
+  comment; the API is safe. The module tests pass under Miri (Linux target,
+  `-Zmiri-permissive-provenance -Zmiri-ignore-leaks`: the free lists keep
+  their blocks to the end; without the mimalloc dev-dependency, which needs
+  a C compiler for the target); the system calls Miri does not know are
+  stubbed there.
 - Windows is the platform it is built, tested and measured on. CI also
   builds and tests it on Linux and macOS (on Apple targets with locks of its
   own, since the standard mutex allocates there); the code for Android and

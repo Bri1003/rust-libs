@@ -12,8 +12,10 @@
 //! What it holds free is bounded ([`hold_limit`]) and decays: every
 //! [`DECAY`], or every [`DECAY_TICKS`] of a clock the caller reports with
 //! [`advance_ticks`], what a free list kept unused for the whole period
-//! goes back to the system. [`held`], [`rounding`], [`misses`] and
-//! [`walks`] say what it holds and how it is doing.
+//! goes back to the system; with the limit full, the large blocks nobody
+//! took for a hundredth of that period make room for the ones in use.
+//! [`held`], [`rounding`], [`misses`] and [`walks`] say what it holds and
+//! how it is doing.
 //!
 //! ```no_run
 //! #[global_allocator]

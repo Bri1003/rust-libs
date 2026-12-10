@@ -64,7 +64,14 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
 
 /// Takes, resizes and frees one block of each kind, and calls what locks.
 fn use_everything() {
-    for (size, align) in [(24, 8), (900, 64), (40_000, 8), (5 << 20, 8), (5000, 4096)] {
+    for (size, align) in [
+        (24, 8),
+        (900, 64),
+        (40_000, 8),
+        (5 << 20, 8),
+        (5000, 4096),
+        (100, 128 << 10),
+    ] {
         let layout = Layout::from_size_align(size, align).unwrap();
         let grown = Layout::from_size_align(size * 3, align).unwrap();
         // SAFETY: non-zero sizes; each block resized and given back with
@@ -139,9 +146,17 @@ fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
     hold::set_hold_limit(1);
     go.send(()).unwrap();
     ending.join().unwrap();
-    for _ in 0..100 {
+    // Nothing is given back from here: a few turns only.
+    for _ in 0..3 {
         use_everything();
     }
+    let small = Layout::from_size_align(24, 8).unwrap();
+    // SAFETY: a non-zero size; the blocks are left to the process.
+    let (a, b) = unsafe { (ALLOC.alloc(small), ALLOC.alloc(small)) };
+    assert!(
+        (a as usize).abs_diff(b as usize) < 4096,
+        "a page for each small block"
+    );
     drop(kept);
 
     assert_eq!(hold::held_large(), held, "a held block moved after the end");

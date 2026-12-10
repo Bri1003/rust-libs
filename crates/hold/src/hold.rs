@@ -23,10 +23,12 @@
 //!   system. When a thread ends its cache goes to the parts.
 //! - The large blocks held free are at most [`hold_limit`] bytes (a share
 //!   of the machine's memory between a floor and a ceiling, unless
-//!   [`set_hold_limit`] says otherwise): past it a freed block goes back to
-//!   the system. [`held`] says how many bytes the process holds this way,
-//!   so an account of the process's memory still adds up, and [`release`]
-//!   gives them all back. They also decay, once per period ([`DECAY`], or
+//!   [`set_hold_limit`] says otherwise). When a freed block does not fit,
+//!   the held blocks nobody took for a hundredth of the decay period make
+//!   room for it ([`make_room`]); with none, it goes back to the system.
+//!   [`held`] says how many bytes the process holds this way, so an account
+//!   of the process's memory still adds up, and [`release`] gives them all
+//!   back. They also decay, once per period ([`DECAY`], or
 //!   [`DECAY_TICKS`] of the caller's clock, see [`advance_ticks`]):
 //!   a list, in a part or in a cache, gives back as many blocks as it never
 //!   went below in that time (its low-water mark, as jemalloc's decay), so
@@ -70,7 +72,7 @@ pub const MAX: usize = 256 << 20;
 pub const ALIGN: usize = 64;
 
 /// The most bytes held free, on any machine.
-pub const HOLD_LIMIT: u64 = 512 << 20;
+pub const HOLD_LIMIT: u64 = 384 << 20;
 
 /// The fewest bytes held free a machine is given.
 pub const HOLD_FLOOR: u64 = 64 << 20;
@@ -88,8 +90,8 @@ pub fn set_hold_limit(bytes: u64) {
 }
 
 /// Bytes held free at most: unless set, a `HOLD_SHARE`th of the machine's
-/// physical memory, between [`HOLD_FLOOR`] and [`HOLD_LIMIT`] (16 GiB and
-/// more: 512 MiB; 8 GiB: 256 MiB; 4 GiB: 128 MiB), so a smaller machine
+/// physical memory, between [`HOLD_FLOOR`] and [`HOLD_LIMIT`] (12 GiB and
+/// more: 384 MiB; 8 GiB: 256 MiB; 4 GiB: 128 MiB), so a smaller machine
 /// holds less.
 #[must_use]
 pub fn hold_limit() -> u64 {
@@ -123,9 +125,21 @@ struct Free {
     head: usize,
     /// Blocks in the list.
     len: usize,
-    /// The fewest blocks in the list since the last decay: that many
-    /// nobody needed in the whole time.
+    /// The fewest blocks in the list since the last [`Step::Period`]: that
+    /// many nobody needed in the whole time.
     low: usize,
+    /// The same since the last [`Step::Room`].
+    room: usize,
+}
+
+/// A step of decay of the large blocks, each kind with its low-water mark:
+/// one that came just before another's does not make a block look unused.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Once per decay period.
+    Period,
+    /// The limit is full ([`make_room`]).
+    Room,
 }
 
 impl Free {
@@ -133,6 +147,7 @@ impl Free {
         head: 0,
         len: 0,
         low: 0,
+        room: 0,
     };
 
     /// Puts `block`, its first `made` bytes made, at the front.
@@ -152,10 +167,13 @@ impl Free {
     }
 
     /// Takes out the blocks the list kept the whole time since the last
-    /// decay (its low-water mark), linked through their first word, and
-    /// starts the mark again.
-    fn take_low(&mut self) -> usize {
-        let n = self.low;
+    /// step of this kind (its low-water mark), linked through their first
+    /// word, and starts that mark again.
+    fn take_low(&mut self, step: Step) -> usize {
+        let n = match step {
+            Step::Period => self.low,
+            Step::Room => self.room,
+        };
         let mut out = 0;
         for _ in 0..n {
             let block = self.head;
@@ -168,7 +186,13 @@ impl Free {
             out = block;
         }
         self.len -= n;
-        self.low = self.len;
+        // The other kind's mark is at most what is left.
+        self.low = self.low.min(self.len);
+        self.room = self.room.min(self.len);
+        match step {
+            Step::Period => self.low = self.len,
+            Step::Room => self.room = self.len,
+        }
         out
     }
 
@@ -183,6 +207,7 @@ impl Free {
         self.head = unsafe { (block as *const usize).read() };
         self.len -= 1;
         self.low = self.low.min(self.len);
+        self.room = self.room.min(self.len);
         Some(block)
     }
 
@@ -297,6 +322,7 @@ static SHARD: [Shard; SHARDS] = [const {
                 head: 0,
                 len: 0,
                 low: 0,
+                room: 0,
             })
         }; CLASSES],
         rounding: AtomicI64::new(0),
@@ -415,6 +441,39 @@ pub fn set_decay(every: Duration) {
     DECAY_NS.store(u64::try_from(every.as_nanos()).unwrap_or(u64::MAX), Relaxed);
 }
 
+/// With the limit full, the held blocks nobody took for this share of a
+/// decay period make room (10 s: 100 ms; [`DECAY_TICKS`]: 12 ticks).
+const ROOM_SHARE: u64 = 100;
+
+/// When a step was last made for room, in ns of [`clock_ns`] and in ticks.
+static LAST_ROOM_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_ROOM_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// The limit turned a block away: a step of the large blocks' decay now, if
+/// the last one made for room is old enough, so the blocks nobody took since
+/// then go and those in use find their place. Else the limit would keep the
+/// blocks of what is past and give back, to make anew at the next take, those
+/// of what runs now. The time is the caller's while it ticks, as for the
+/// decay: a paused caller keeps what it holds. Whether a step was made; none
+/// with the clock's decay stopped ([`set_decay`]). No lock of hold may be
+/// held.
+#[cold]
+fn make_room() -> bool {
+    let (now, every, last) = if ticking() {
+        let every = DECAY_TICKS / ROOM_SHARE;
+        (TICKS.load(Relaxed), every, &LAST_ROOM_TICKS)
+    } else {
+        let every = DECAY_NS.load(Relaxed) / ROOM_SHARE;
+        (clock_ns(), every, &LAST_ROOM_NS)
+    };
+    let at = last.load(Relaxed);
+    if now.saturating_sub(at) < every || last.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
+        return false;
+    }
+    decay_large(Step::Room);
+    true
+}
+
 /// Takes and gives of large blocks between two looks at the clock.
 const LOOK_EVERY: u64 = 64;
 
@@ -432,33 +491,33 @@ pub fn decay() {
         return;
     }
     slab::decay();
-    decay_large();
+    decay_large(Step::Period);
 }
 
 /// The large blocks' part of [`decay`]: the parts' lists with a block, and
 /// the threads' caches.
-fn decay_large() {
-    decay_parts();
-    decay_caches();
+fn decay_large(step: Step) {
+    decay_parts(step);
+    decay_caches(step);
 }
 
 /// The parts' lists with a block, by their low-water marks.
-fn decay_parts() {
+fn decay_parts(step: Step) {
     for (class, has) in HAS.iter().enumerate() {
         let mut parts = has.load(Relaxed);
         while parts != 0 {
             let k = parts.trailing_zeros() as usize;
             parts &= parts - 1;
-            decay_part(class, k);
+            decay_part(class, k, step);
         }
     }
 }
 
 /// The list of `class` in part `k`, by its low-water mark.
-fn decay_part(class: usize, k: usize) {
+fn decay_part(class: usize, k: usize, step: Step) {
     let out = {
         let mut free = lock(&SHARD[k].lists[class]);
-        let out = free.take_low();
+        let out = free.take_low(step);
         mark(class, k, &free);
         out
     };
@@ -467,13 +526,13 @@ fn decay_part(class: usize, k: usize) {
 
 /// The threads' caches, by the same rule: one lock each, skipped this time
 /// if its thread holds it.
-fn decay_caches() {
+fn decay_caches(step: Step) {
     for (i, cache) in CACHE.iter().enumerate() {
         // A cache nobody has, or empty, has nothing to give.
         if cache.bytes.load(Relaxed) == 0 {
             continue;
         }
-        if let Some(chains) = cache.decay(i) {
+        if let Some(chains) = cache.decay(i, step) {
             for (class, chain) in chains.into_iter().enumerate() {
                 forget_chain(chain, class);
             }
@@ -591,18 +650,22 @@ pub(crate) fn exiting() -> bool {
     EXITING.load(Relaxed)
 }
 
-/// A block for a process that is ending, zeroed: pages of its own, so no
-/// lock of hold or of the process heap is taken. Never given back.
+/// A block for a process that is ending, zeroed and never given back: on
+/// Windows from pages of the system, so no lock of hold or of the process
+/// heap is taken (elsewhere no thread is ended where it is).
 #[cold]
 #[inline(never)]
 fn exit_block(layout: Layout) -> *mut u8 {
     #[cfg(windows)]
-    if layout.align() <= os::GRANULARITY {
-        // SAFETY: a non-zero size (the caller's layout).
-        return unsafe { os::pages(layout.size()) };
+    // SAFETY: a non-zero size (the caller's layout).
+    unsafe {
+        os::leaked(layout.size(), layout.align())
     }
+    #[cfg(not(windows))]
     // SAFETY: as above.
-    unsafe { System.alloc_zeroed(layout) }
+    unsafe {
+        System.alloc_zeroed(layout)
+    }
 }
 
 /// The calling thread gives up its pages of small blocks and its cache of
@@ -864,11 +927,60 @@ unsafe fn unmake(block: *mut u8, class: usize) {
 mod os {
     /// What the system aligns the pages of a new reservation to.
     #[cfg(windows)]
-    pub(super) const GRANULARITY: usize = 64 << 10;
+    const GRANULARITY: usize = 64 << 10;
+
+    /// `size` zeroed bytes aligned to `align`, never given back: small ones
+    /// one after the other in shared pages, with a compare-and-swap, the
+    /// others in pages of their own; null with no memory.
+    #[cfg(windows)]
+    pub(super) unsafe fn leaked(size: usize, align: usize) -> *mut u8 {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        // The first free byte; at a multiple of `GRANULARITY` there are no
+        // pages left (as at the start).
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        if size.saturating_add(align) <= GRANULARITY / 4 {
+            let mut at = NEXT.load(Acquire);
+            loop {
+                let end = at.next_multiple_of(GRANULARITY);
+                let block = at.next_multiple_of(align);
+                if at != end && block + size <= end {
+                    match NEXT.compare_exchange(at, block + size, Release, Acquire) {
+                        Ok(_) => return block as *mut u8,
+                        Err(now) => at = now,
+                    }
+                    continue;
+                }
+                // SAFETY: a non-zero size.
+                let new = unsafe { pages(GRANULARITY) };
+                if new.is_null() {
+                    return new;
+                }
+                match NEXT.compare_exchange(at, new as usize + size, Release, Acquire) {
+                    Ok(_) => return new,
+                    Err(now) => {
+                        // SAFETY: just made, and nobody's.
+                        unsafe { release(new) };
+                        at = now;
+                    }
+                }
+            }
+        }
+        // Past the system's alignment, room to align inside.
+        let extra = if align > GRANULARITY { align } else { 0 };
+        // SAFETY: a non-zero size; the offset stays within `extra`.
+        unsafe {
+            let base = pages(size.saturating_add(extra));
+            if base.is_null() {
+                return base;
+            }
+            base.add(base.align_offset(align))
+        }
+    }
 
     /// New pages for `bytes`, made and zeroed; null with no memory.
     #[cfg(windows)]
-    pub(super) unsafe fn pages(bytes: usize) -> *mut u8 {
+    unsafe fn pages(bytes: usize) -> *mut u8 {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
         };
@@ -1089,7 +1201,11 @@ unsafe fn give_shared(block: *mut u8, class: usize, made: usize, limit: i64) {
     // Counted first and then judged: two threads giving at once cannot
     // both fit in the same room.
     HELD.fetch_add(made as i64, SeqCst);
-    if held_bytes() + unsent_reserve(limit, 0) > limit {
+    let full = || held_bytes() + unsent_reserve(limit, 0) > limit;
+    // One that can never fit asks for no room: the others would go for
+    // nothing.
+    let fits = || made as i64 + unsent_reserve(limit, 0) <= limit;
+    if full() && !(fits() && make_room() && !full()) {
         HELD.fetch_sub(made as i64, SeqCst);
         // SAFETY: by the caller.
         unsafe { unmake(block, class) };
@@ -1178,16 +1294,17 @@ impl Cache {
     /// The decay of this cache (number `i`), if its thread does not hold it
     /// now: the chains of blocks to give back, per class, out of the lists
     /// (the caller gives them back after the lock).
-    fn decay(&self, i: usize) -> Option<[usize; CLASSES]> {
-        self.lists.try_remote(|lists| self.decay_lists(i, lists))
+    fn decay(&self, i: usize, step: Step) -> Option<[usize; CLASSES]> {
+        self.lists
+            .try_remote(|lists| self.decay_lists(i, lists, step))
     }
 
-    fn decay_lists(&self, i: usize, lists: &mut [Free; CLASSES]) -> [usize; CLASSES] {
+    fn decay_lists(&self, i: usize, lists: &mut [Free; CLASSES], step: Step) -> [usize; CLASSES] {
         let mut chains = [0usize; CLASSES];
         let mut made = 0;
         for (class, free) in lists.iter_mut().enumerate() {
             if free.len > 0 {
-                chains[class] = free.take_low();
+                chains[class] = free.take_low(step);
                 made += chain_made(chains[class]);
             }
             if free.len == 0 {
@@ -1514,8 +1631,8 @@ mod tests {
             );
             // The first decay sets the low-water mark at one, the second
             // takes it (its list only: the others are the other tests').
-            decay_part(c, k);
-            decay_part(c, k);
+            decay_part(c, k, Step::Period);
+            decay_part(c, k, Step::Period);
             assert_eq!(
                 HAS[c].load(Relaxed) & (1 << k),
                 0,
@@ -1754,6 +1871,28 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Requirement: a step for room and a step of the period each give back
+    /// only what was unused since the last step of their own kind.
+    #[test]
+    fn each_kind_of_step_has_its_own_mark() {
+        let mut blocks = [[0usize; 2]; 3];
+        let mut free = Free::EMPTY;
+        for block in &mut blocks {
+            // SAFETY: two words, which is all a push writes.
+            unsafe { free.push(block.as_mut_ptr().cast(), 0) };
+        }
+        assert_eq!(free.take_low(Step::Period), 0);
+        assert_eq!(free.take_low(Step::Room), 0, "another kind's mark was used");
+        assert_eq!(free.len, 3);
+        assert_ne!(
+            free.take_low(Step::Room),
+            0,
+            "unused since the last for room"
+        );
+        assert_eq!(free.len, 0);
+        assert_eq!(free.take_low(Step::Period), 0, "more than the list holds");
     }
 
     /// Requirement: unless set, the limit is a `HOLD_SHARE`th of the
