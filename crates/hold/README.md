@@ -32,16 +32,16 @@ the next.
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 9.9 | 6.3 | 35 | 1 / 3 / 1 |
-| `small-churn` | 17.4 | 17.3 | 66.5 | 5 / 6 / 1 |
-| `medium-churn` | 67.9 | 76.1 | 873.4 | 38 / 57 / 8 |
-| `large-reuse` | 294.4 | 253.3 | 368.6 | 1 / 7 / 1 |
-| `mt-churn` | 7 | 7.9 | 17.8 | 25 / 47 / 4 |
-| `cross-thread` | 11.6 | 10.9 | 29.2 | 20 / 21 / 4 |
-| `larson` | 113.2 | 70 | 91 | 36 / 10 / 9 |
-| `thread-turnover` | 696.9 | 716.7 | 723.3 | 1 / 4 / 1 |
-| `realloc-grow` | 1075.8 | 1259.9 | 10148.9 | 3 / 18 / 1 |
-| `burst` | 23.7 | 22.5 | 246.8 | 14 / 61 / 14 |
+| `small-pair` | 6 | 4 | 24.7 | 1 / 3 / 1 |
+| `small-churn` | 15.5 | 16.5 | 59.9 | 5 / 6 / 1 |
+| `medium-churn` | 68 | 74.5 | 895.2 | 38 / 57 / 7 |
+| `large-reuse` | 282.4 | 221.6 | 263.5 | 1 / 7 / 1 |
+| `mt-churn` | 1.4 | 1.6 | 5.1 | 36 / 47 / 4 |
+| `cross-thread` | 2.8 | 3.1 | 8 | 15 / 16 / 4 |
+| `larson` | 1.7 | 1.9 | 5.4 | 37 / 32 / 10 |
+| `thread-turnover` | 807 | 840.2 | 800.7 | 1 / 4 / 1 |
+| `realloc-grow` | 823.9 | 1001.9 | 7689.7 | 3 / 18 / 1 |
+| `burst` | 15.8 | 15.5 | 175.3 | 14 / 61 / 14 |
 
 Mimalloc stays ahead on a small block taken and given back in a tight loop,
 and on the allocator's own cost for large blocks (about 19 ns a pair against
