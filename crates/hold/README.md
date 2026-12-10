@@ -27,22 +27,24 @@ large blocks back.
 
 `cargo bench -p hold` runs Hold, mimalloc and the system allocator on the
 same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
-9800X3D, median of 9 runs; they move by about 20% from one set of runs to
-the next.
+9800X3D, median of 7 runs, with other builds loading the machine: compare
+the allocators within a row, not the times with those of another run.
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 3.9 | 3.9 | 20.3 | 1 / 3 / 1 |
-| `small-churn` | 11.1 | 13.6 | 42.6 | 5 / 6 / 1 |
-| `medium-churn` | 49.6 | 65.9 | 710.9 | 38 / 57 / 5 |
-| `large-reuse` | 257.5 | 239.7 | 303.9 | 1 / 7 / 1 |
-| `large-staggered` | 21.8 | 24.3 | 94.6 | 1 / 7 / 1 |
-| `mt-churn` | 1.6 | 1.9 | 6.2 | 36 / 44 / 5 |
-| `cross-thread` | 3.7 | 3.5 | 9.1 | 15 / 17 / 4 |
-| `larson` | 2 | 2.2 | 6.2 | 37 / 53 / 10 |
-| `thread-turnover` | 817.7 | 859.9 | 879.4 | 1 / 3 / 1 |
-| `realloc-grow` | 1044.5 | 1275.3 | 10025.9 | 3 / 18 / 2 |
-| `burst` | 19.8 | 20.5 | 215.9 | 14 / 61 / 14 |
+| `small-pair` | 8.3 | 7.6 | 34.1 | 1 / 3 / 1 |
+| `small-churn` | 19.5 | 21.5 | 75.4 | 5 / 6 / 2 |
+| `medium-churn` | 79.6 | 85.8 | 1183.3 | 38 / 57 / 5 |
+| `large-reuse` | 261.9 | 251.2 | 350.8 | 1 / 7 / 1 |
+| `large-staggered` | 36.6 | 34.6 | 116.6 | 1 / 7 / 1 |
+| `large-vary` | 2243.4 | 2493.7 | 157109.8 | 3 / 4 / 1 |
+| `realloc-large` | 24569.1 | 44451.9 | 212383.6 | 29 / 30 / 2 |
+| `mt-churn` | 1.5 | 1.7 | 5.9 | 36 / 47 / 4 |
+| `cross-thread` | 4.2 | 4 | 10.7 | 16 / 18 / 4 |
+| `larson` | 2.3 | 2.6 | 6.6 | 37 / 55 / 10 |
+| `thread-turnover` | 802.7 | 854.7 | 869.9 | 1 / 3 / 1 |
+| `realloc-grow` | 1099.1 | 1369 | 12358.1 | 3 / 18 / 2 |
+| `burst` | 22.7 | 28.2 | 298.4 | 14 / 61 / 14 |
 
 `large-reuse` writes a byte of each block every 4 KiB exactly, so all its
 writes fall in one set of the first cache, and there Hold is behind. The
@@ -71,8 +73,8 @@ measured on Linux or macOS.
   of each class when it needs a new one. Until then their memory stays.
 - A large block is rounded up to its class, at most a quarter more; on
   Windows, from 256 KiB, only the pages the block asks for are committed. A
-  block reused for a smaller size gives back the pages past it from 64 KiB
-  on; under that they stay, and `held` does not count them.
+  block reused for a smaller size keeps the pages it has made: `held` counts
+  them while it is free, and `rounding` does not while it is in use.
 - Blocks over 256 MiB, blocks from 4 KiB aligned over 64 and smaller ones
   aligned over 4 KiB go to the system allocator as they are. A small block
   aligned over 16 is rounded up to a power of two.

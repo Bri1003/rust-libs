@@ -11,12 +11,14 @@ use std::time::Instant;
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 11] = [
+const CASES: [&str; 13] = [
     "small-pair",
     "small-churn",
     "medium-churn",
     "large-reuse",
     "large-staggered",
+    "large-vary",
+    "realloc-large",
     "mt-churn",
     "cross-thread",
     "larson",
@@ -154,6 +156,37 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
                 }
             }
             n
+        }
+        "large-vary" => {
+            // A block of one class asked each time for another size.
+            let n = 20_000;
+            for i in 0..n {
+                give(a, take(a, (1 << 20) + (i % 5) * 40_000));
+            }
+            n
+        }
+        "realloc-large" => {
+            // A buffer growing from 256 KiB to 4 MiB by a tenth at a time.
+            let n = 300;
+            let mut ops = 0;
+            for _ in 0..n {
+                let mut b = take(a, 256 << 10);
+                while b.size < 4 << 20 {
+                    let size = b.size + b.size / 10;
+                    // SAFETY: the block has this layout; the new size is not 0.
+                    let at = unsafe { a.realloc(b.at as *mut u8, layout(b.size), size) };
+                    assert!(!at.is_null());
+                    // SAFETY: the block has grown from `b.size` to `size`.
+                    unsafe { touch(at, b.size, size) };
+                    b = Block {
+                        at: at as usize,
+                        size,
+                    };
+                    ops += 1;
+                }
+                give(a, b);
+            }
+            ops
         }
         "mt-churn" => {
             std::thread::scope(|s| {

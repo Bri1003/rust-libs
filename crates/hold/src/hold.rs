@@ -702,7 +702,7 @@ fn take_large(c: usize, size: usize, zeroed: bool) -> *mut u8 {
 unsafe fn give_large(block: *mut u8, c: usize, size: usize) {
     note_large_rounding(-((made_for(c, size) - size) as i64));
     // SAFETY: by the caller.
-    unsafe { give(block, c, size) }
+    unsafe { give(block, c) }
 }
 
 /// Bytes made for the live blocks past what they asked for: the rounding
@@ -736,6 +736,34 @@ const fn made_for(class: usize, size: usize) -> usize {
     }
 }
 
+/// Where a reserved block of `class` keeps how many of its bytes are made:
+/// a page of its reservation past the class's size.
+const fn mark_at(class: usize) -> usize {
+    class_size(class).next_multiple_of(4 << 10)
+}
+
+/// The count of the made bytes of a reserved block.
+///
+/// # Safety
+/// `block` came from `fresh` for `class`, a reserved one.
+unsafe fn watermark(block: *mut u8, class: usize) -> *mut usize {
+    // SAFETY: by the caller, inside the reservation.
+    unsafe { block.add(mark_at(class)).cast() }
+}
+
+/// Bytes made of `block`, free or live, of `class`.
+///
+/// # Safety
+/// `block` came from `fresh` for `class`.
+unsafe fn made_now(block: *mut u8, class: usize) -> usize {
+    if reserved(class) {
+        // SAFETY: by the caller.
+        unsafe { watermark(block, class).read() }
+    } else {
+        class_size(class)
+    }
+}
+
 /// A new block of `class` for `size` bytes, zeroed if `zeroed` (reserved
 /// memory always is), null if the system has none.
 ///
@@ -743,8 +771,16 @@ const fn made_for(class: usize, size: usize) -> usize {
 /// `size` is at most the class's size.
 unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
     if reserved(class) {
-        // SAFETY: by the caller.
-        unsafe { os::reserve(class_size(class), made_for(class, size)) }
+        let made = made_for(class, size);
+        // SAFETY: the pages of the block and of its watermark are in the
+        // reservation; the watermark is written once its page is made.
+        unsafe {
+            let at = os::reserve(mark_at(class) + (4 << 10), made, mark_at(class));
+            if !at.is_null() {
+                watermark(at, class).write(made);
+            }
+            at
+        }
     } else if zeroed {
         // SAFETY: a class has a non-zero size.
         unsafe { System.alloc_zeroed(class_layout(class_size(class))) }
@@ -754,24 +790,28 @@ unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
     }
 }
 
-/// The pages made past what a block now needs go back from this many bytes
-/// on; under it they stay, and are not counted.
-const TRIM_FROM: usize = 64 << 10;
-
-/// Makes `block` of `class` good for `size` bytes, `made` made so far;
-/// false if the system has no memory.
+/// Makes `block` of `class` good for `size` bytes; false if the system has no
+/// memory.
 ///
 /// # Safety
-/// `block` came from `fresh` for `class`, and `size` is at most its size.
-unsafe fn grow(block: *mut u8, class: usize, made: usize, size: usize) -> bool {
-    let need = made_for(class, size);
-    // SAFETY: by the caller; the range is inside the block's reservation.
-    unsafe {
-        if reserved(class) && made >= need + TRIM_FROM {
-            os::trim(block, need, made);
-        }
-        need <= made || os::make(block, need)
+/// `block` came from `fresh` for `class`, nobody else uses it, and `size` is at most the class's size.
+unsafe fn grow(block: *mut u8, class: usize, size: usize) -> bool {
+    if !reserved(class) {
+        return true;
     }
+    let need = made_for(class, size);
+    // SAFETY: by the caller; the range is inside the reservation. The pages
+    // made stay made, up to the class's size at most.
+    unsafe {
+        let mark = watermark(block, class);
+        if need > mark.read() {
+            if !os::make(block, need) {
+                return false;
+            }
+            mark.write(need);
+        }
+    }
+    true
 }
 
 /// Gives `block` of `class` back to the system.
@@ -791,7 +831,7 @@ unsafe fn unmake(block: *mut u8, class: usize) {
 /// Reserved memory for the large blocks (Windows).
 mod os {
     #[cfg(windows)]
-    pub(super) unsafe fn reserve(bytes: usize, made: usize) -> *mut u8 {
+    pub(super) unsafe fn reserve(bytes: usize, made: usize, mark: usize) -> *mut u8 {
         use windows_sys::Win32::System::Memory::{
             MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -802,7 +842,8 @@ mod os {
             if at.is_null() {
                 return at;
             }
-            if !make(at, made) {
+            // The block's first pages, and the one of its watermark.
+            if !make(at, made) || !make(at.add(mark), 4 << 10) {
                 VirtualFree(at.cast(), 0, MEM_RELEASE);
                 return std::ptr::null_mut();
             }
@@ -818,17 +859,6 @@ mod os {
         !unsafe { VirtualAlloc(at.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null()
     }
 
-    /// The pages of `at + from .. at + to` back to the system.
-    #[cfg(windows)]
-    pub(super) unsafe fn trim(at: *mut u8, from: usize, to: usize) {
-        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
-        // SAFETY: by the caller, a range of a reservation that nobody uses.
-        unsafe { VirtualFree(at.add(from).cast(), to - from, MEM_DECOMMIT) };
-    }
-
-    #[cfg(not(windows))]
-    pub(super) unsafe fn trim(_at: *mut u8, _from: usize, _to: usize) {}
-
     #[cfg(windows)]
     pub(super) unsafe fn release(at: *mut u8) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
@@ -838,7 +868,7 @@ mod os {
 
     // Elsewhere no class is reserved: never called.
     #[cfg(not(windows))]
-    pub(super) unsafe fn reserve(_bytes: usize, _made: usize) -> *mut u8 {
+    pub(super) unsafe fn reserve(_bytes: usize, _made: usize, _mark: usize) -> *mut u8 {
         std::ptr::null_mut()
     }
 
@@ -900,9 +930,8 @@ fn take(class: usize, size: usize) -> Option<*mut u8> {
         .or_else(|| take_shared(class))
         .or_else(|| take_cached(class, own.map(|(i, _)| i)));
     if let Some(block) = block {
-        let made = made_of(block);
         // SAFETY: the block is ours, from `fresh` for `class`; `size` fits.
-        if unsafe { grow(block as *mut u8, class, made, size) } {
+        if unsafe { grow(block as *mut u8, class, size) } {
             return Some(block as *mut u8);
         }
         // Its pages could not be made: back to the system, and the caller
@@ -919,11 +948,10 @@ fn take(class: usize, size: usize) -> Option<*mut u8> {
 ///
 /// # Safety
 /// `block` came from `fresh` for `class` and nothing uses it any more.
-unsafe fn give(block: *mut u8, class: usize, size: usize) {
+unsafe fn give(block: *mut u8, class: usize) {
     maybe_decay();
-    // What is surely made of it: a block that shrank in place may have
-    // more, which stays made until the block goes back to the system.
-    let made = made_for(class, size);
+    // SAFETY: by the caller.
+    let made = unsafe { made_now(block, class) };
     let limit = limit_bytes();
     if let Some((i, cache)) = my_cache() {
         let push = |lists: &mut [Free; CLASSES]| {
@@ -1317,9 +1345,9 @@ unsafe impl GlobalAlloc for Hold {
                 match class {
                     Class::Small(_) => slab::note_rounding(layout.size() as i64 - new_size as i64),
                     Class::Large(c) => {
-                        // SAFETY: `ptr` came from `fresh` for `c` and is good
-                        // for its old size; the new one fits the class.
-                        if !unsafe { grow(ptr, c, made_for(c, layout.size()), new_size) } {
+                        // SAFETY: `ptr` came from `fresh` for `c` and is the
+                        // caller's alone; the new size fits the class.
+                        if !unsafe { grow(ptr, c, new_size) } {
                             return std::ptr::null_mut();
                         }
                         let before = made_for(c, layout.size()) - layout.size();
@@ -1626,6 +1654,32 @@ mod tests {
             low = low.min(CACHE[i].bytes.load(Relaxed));
             assert!(low >= 0, "cache {i} counts {low} bytes");
         }
+    }
+
+    /// Requirement: a reserved block taken again for a smaller size keeps its
+    /// pages and is counted with all of them (a class nothing else here
+    /// takes).
+    #[test]
+    fn a_reused_block_counts_every_page_made() {
+        std::thread::spawn(|| {
+            let layout = |size| Layout::from_size_align(size, 8).unwrap();
+            let (big, small) = (layout(7 << 20), layout((6 << 20) + 5000));
+            let c = class(big).unwrap();
+            assert_eq!(class(small), Some(c));
+            // SAFETY: nonzero sizes; each block given back as taken.
+            unsafe {
+                let first = Hold.alloc(big);
+                Hold.dealloc(first, big);
+                let again = Hold.alloc(small);
+                assert_eq!(again, first, "not taken again");
+                let all = if reserved(c) { 7 << 20 } else { class_size(c) };
+                assert_eq!(made_now(again, c), all);
+                Hold.dealloc(again, small);
+                assert_eq!(made_of(again as usize), all, "pages made and not counted");
+            }
+        })
+        .join()
+        .unwrap();
     }
 
     /// Requirement: unless set, the limit is a `HOLD_SHARE`th of the
