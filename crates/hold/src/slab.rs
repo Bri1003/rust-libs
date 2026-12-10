@@ -690,7 +690,6 @@ unsafe fn free(block: *mut u8) {
 #[inline]
 pub(crate) fn alloc_for(class: usize, waste: i64) -> *mut u8 {
     HEAP.with(|h| {
-        note(h, waste);
         // The common take, from the free list of the first page with room.
         let at = h.avail[class].first();
         if at != 0 {
@@ -702,16 +701,20 @@ pub(crate) fn alloc_for(class: usize, waste: i64) -> *mut u8 {
                 p.local
                     .store(unsafe { (block as *const usize).read() }, Relaxed);
                 p.used.store(p.used.load(Relaxed) + 1, Relaxed);
+                note(h, waste);
                 return block as *mut u8;
             }
         }
-        alloc_slow(h, class)
+        alloc_slow(h, class, waste)
     })
 }
 
 #[inline(never)]
-fn alloc_slow(h: &Heap, class: usize) -> *mut u8 {
+fn alloc_slow(h: &Heap, class: usize, waste: i64) -> *mut u8 {
     let block = take(h, class);
+    if !block.is_null() {
+        note(h, waste);
+    }
     // A thread past its end (a destructor that allocates after ours) gives
     // its segment up at once: the block stays good, the segment waits for a
     // thread to adopt it, nothing stays with a heap that no destructor will

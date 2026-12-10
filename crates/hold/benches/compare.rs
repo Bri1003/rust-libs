@@ -299,9 +299,10 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
     }
 }
 
-/// Peak resident and current private bytes of the process.
+/// Peak resident and current private bytes of the process; not a number
+/// where the system does not say.
 #[cfg(windows)]
-fn memory() -> (usize, usize) {
+fn memory() -> (f64, f64) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -311,22 +312,25 @@ fn memory() -> (usize, usize) {
         let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size);
-        (c.PeakWorkingSetSize, c.PagefileUsage)
+        (mib(c.PeakWorkingSetSize), mib(c.PagefileUsage))
     }
 }
 
 #[cfg(not(windows))]
-fn memory() -> (usize, usize) {
+fn memory() -> (f64, f64) {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let kib = |key: &str| {
+    let of = |key: &str| {
         status
             .lines()
             .find_map(|l| l.strip_prefix(key))
             .and_then(|v| v.split_whitespace().next()?.parse::<usize>().ok())
-            .unwrap_or(0)
-            * 1024
+            .map_or(f64::NAN, |kib| mib(kib * 1024))
     };
-    (kib("VmHWM:"), kib("VmRSS:"))
+    (of("VmHWM:"), of("VmRSS:"))
+}
+
+fn mib(bytes: usize) -> f64 {
+    (bytes >> 20) as f64
 }
 
 fn child(allocator: &str, case: &str) {
@@ -339,7 +343,7 @@ fn child(allocator: &str, case: &str) {
     };
     let ns = start.elapsed().as_secs_f64() * 1e9 / ops as f64;
     let (peak, kept) = memory();
-    println!("{ns} {} {}", peak >> 20, kept >> 20);
+    println!("{ns} {peak} {kept}");
 }
 
 fn main() {

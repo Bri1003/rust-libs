@@ -70,12 +70,11 @@ impl<T> Biased<T> {
         }
     }
 
-    /// A new owner, before its first [`Biased::own`].
+    /// A new owner, before its first [`Biased::own`]: alone, whoever came
+    /// into the one before it, unless there is no barrier.
     pub(crate) fn adopt(&self) {
-        if !barrier::available() {
-            let _held = lock(&self.mutex);
-            self.shared.store(true, Relaxed);
-        }
+        let _held = lock(&self.mutex);
+        self.shared.store(!barrier::available(), Relaxed);
     }
 
     /// The mutex held: from now on the owner takes it too.
@@ -155,11 +154,16 @@ mod barrier {
     #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
     pub(super) fn heavy() {
         const PRIVATE_EXPEDITED: libc::c_int = 1 << 3;
+        // Registers first: this may be the process's first use. With no
+        // barrier every owner takes the mutex, and nobody needs one.
+        if !available() {
+            return;
+        }
         // SAFETY: a barrier on the process's threads, registered before any
         // owner went without the mutex (`available`).
         let failed = unsafe { libc::syscall(libc::SYS_membarrier, PRIVATE_EXPEDITED, 0) };
         // Without the barrier the owner may be in unseen: nothing is safe.
-        if failed != 0 && available() {
+        if failed != 0 {
             std::process::abort();
         }
     }

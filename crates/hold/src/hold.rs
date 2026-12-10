@@ -602,6 +602,10 @@ pub fn release() {
         }
     }
     for (i, cache) in CACHE.iter().enumerate() {
+        // A cache nobody has, or empty, has nothing to give.
+        if cache.bytes.load(Relaxed) == 0 {
+            continue;
+        }
         // Out of the lists under the lock, back to the system after it.
         let lists = cache.drain(i);
         for (class, mut free) in lists.into_iter().enumerate() {
@@ -1013,10 +1017,10 @@ fn take_shared(class: usize) -> Option<usize> {
 
 /// A free block of `class` from another thread's cache: before the system
 /// is asked for one, so a block that one thread freed is not made again by
-/// another. A cache's lock is held only for a list's steps (by its thread,
-/// a decay, `release` or the thread's end), never across a system call nor
-/// while waiting for another lock: waiting for it is short and cannot close
-/// a ring.
+/// another. A cache's mutex is held for a list's steps, and by a thread
+/// other than its own also for the process-wide barrier and for the owner to
+/// come out ([`Biased::remote`]); never while waiting for another lock. The
+/// owner inside takes none, so the wait is short and cannot close a ring.
 fn take_cached(class: usize, own: Option<usize>) -> Option<usize> {
     let mut others = CACHE_HAS[class].load(Relaxed) & !own.map_or(0, |i| 1 << i);
     while others != 0 {
@@ -1300,9 +1304,11 @@ pub struct Hold;
 // alloc and at dealloc). A large block of a class is a block of the class's
 // layout from `System`, at least as large and as aligned as the caller
 // asked, handed out to one caller at a time: a free list holds only blocks
-// nobody uses and a take unlinks one under the class's lock. A small block
-// is one of `slab`, as large as its class and aligned to 16, which `slab`
-// hands out once until it is freed.
+// nobody uses and a take unlinks one under the list's lock. A small block
+// is one of `slab`, as large as its class, which `slab` hands out once until
+// it is freed; it is aligned to 16, and to its size for the classes of a
+// power of two (their blocks start at its multiples in a page aligned to
+// 64 KiB), which a layout aligned over 16 takes.
 unsafe impl GlobalAlloc for Hold {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match Class::of(layout) {

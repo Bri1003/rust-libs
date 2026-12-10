@@ -81,6 +81,9 @@ measured on Linux or macOS.
 - A thread's cache of large blocks is its own without locked instructions,
   by a barrier over the process that others pay (`FlushProcessWriteBuffers`,
   `membarrier`); elsewhere it takes a mutex.
+- On Windows each large block from 256 KiB commits one page more, where it
+  keeps the count of its pages: `held`, `rounding` and the limit do not see
+  it.
 - State is process-wide: the limits, the decay period and the counters are
   shared by every thread. Up to 64 threads have a cache of large blocks of
   their own; the others go by the shared shards.
