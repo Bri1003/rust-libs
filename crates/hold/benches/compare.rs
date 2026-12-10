@@ -11,11 +11,12 @@ use std::time::Instant;
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 10] = [
+const CASES: [&str; 11] = [
     "small-pair",
     "small-churn",
     "medium-churn",
     "large-reuse",
+    "large-staggered",
     "mt-churn",
     "cross-thread",
     "larson",
@@ -55,15 +56,26 @@ fn layout(size: usize) -> Layout {
     Layout::from_size_align(size, 8).unwrap()
 }
 
+/// One byte written every 4 KiB of `at + from .. at + to`. Not inlined, so
+/// every allocator pays the same code for it.
+///
+/// # Safety
+/// The range is inside a block.
+#[inline(never)]
+unsafe fn touch(at: *mut u8, from: usize, to: usize) {
+    for i in (from..to).step_by(4096) {
+        // SAFETY: by the caller.
+        unsafe { at.add(i).write(1) };
+    }
+}
+
 /// A block, one byte written every 4 KiB as a user of it would.
 fn take<A: GlobalAlloc>(a: &A, size: usize) -> Block {
     // SAFETY: a non-zero size.
     let at = unsafe { a.alloc(layout(size)) };
     assert!(!at.is_null());
-    for i in (0..size).step_by(4096) {
-        // SAFETY: inside the block.
-        unsafe { at.add(i).write(1) };
-    }
+    // SAFETY: the block has `size` bytes.
+    unsafe { touch(at, 0, size) };
     Block {
         at: black_box(at) as usize,
         size,
@@ -121,6 +133,25 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             let n = 2_000_000;
             for i in 0..n {
                 give(a, take(a, (192 << 10) + (i % 7) * 1000));
+            }
+            n
+        }
+        "large-staggered" => {
+            // As large-reuse, a line further on at each write: writes
+            // exactly 4 KiB apart all fall in one set of the cache.
+            let n = 2_000_000;
+            for i in 0..n {
+                let size = (192 << 10) + (i % 7) * 1000;
+                // SAFETY: a non-zero size; the writes are inside the block,
+                // which is given back once.
+                unsafe {
+                    let at = black_box(a.alloc(layout(size)));
+                    assert!(!at.is_null());
+                    for k in 0..47 {
+                        at.add(k * 4160).write(1);
+                    }
+                    a.dealloc(at, layout(size));
+                }
             }
             n
         }
@@ -202,10 +233,8 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
                     // SAFETY: the block has this layout; the new size is not 0.
                     let at = unsafe { a.realloc(b.at as *mut u8, layout(size), size * 2) };
                     assert!(!at.is_null());
-                    for i in (size..size * 2).step_by(4096) {
-                        // SAFETY: inside the grown block.
-                        unsafe { at.add(i).write(1) };
-                    }
+                    // SAFETY: the block has grown to twice `size`.
+                    unsafe { touch(at, size, size * 2) };
                     size *= 2;
                     b = Block {
                         at: at as usize,

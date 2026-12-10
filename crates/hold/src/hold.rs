@@ -623,7 +623,7 @@ enum Class {
 
 impl Class {
     /// The class of a block of `layout`, `None` if it is the system's.
-    #[inline]
+    #[inline(always)]
     fn of(layout: Layout) -> Option<Self> {
         let size = layout.size();
         if size < MIN && layout.align() <= SMALL_ALIGN {
@@ -639,7 +639,7 @@ impl Class {
     /// if `zeroed`; null if the system has no memory. A large block made
     /// fresh comes zeroed from the system: only a block taken again is
     /// zeroed here, so the pages of a fresh one stay untouched.
-    #[inline]
+    #[inline(always)]
     fn take(self, size: usize, zeroed: bool) -> *mut u8 {
         match self {
             Self::Small(c) => {
@@ -650,46 +650,59 @@ impl Class {
                 }
                 block
             }
-            Self::Large(c) => {
-                let block = match take(c, size) {
-                    Some(block) => {
-                        if zeroed {
-                            // SAFETY: the block is good for `size` bytes.
-                            unsafe { block.write_bytes(0, size) };
-                        }
-                        block
-                    }
-                    None => {
-                        FRESH.fetch_add(1, Relaxed);
-                        // SAFETY: a class has a non-zero size, `size` fits it.
-                        unsafe { fresh(c, size, zeroed) }
-                    }
-                };
-                if !block.is_null() {
-                    note_large_rounding((made_for(c, size) - size) as i64);
-                }
-                block
-            }
+            Self::Large(c) => take_large(c, size, zeroed),
         }
     }
 
     /// # Safety
     /// `block` came from `take` of this class for `size` bytes and nothing
     /// uses it any more.
-    #[inline]
+    #[inline(always)]
     unsafe fn give(self, block: *mut u8, size: usize) {
         match self {
             Self::Small(c) => {
                 // SAFETY: by the caller.
                 unsafe { slab::free_for(block, slab::class_size(c) as i64 - size as i64) }
             }
-            Self::Large(c) => {
-                note_large_rounding(-((made_for(c, size) - size) as i64));
-                // SAFETY: by the caller.
-                unsafe { give(block, c, size) }
-            }
+            // SAFETY: by the caller.
+            Self::Large(c) => unsafe { give_large(block, c, size) },
         }
     }
+}
+
+/// [`Class::take`] of a large block, out of line so that the small ones pay
+/// nothing for it.
+#[inline(never)]
+fn take_large(c: usize, size: usize, zeroed: bool) -> *mut u8 {
+    let block = match take(c, size) {
+        Some(block) => {
+            if zeroed {
+                // SAFETY: the block is good for `size` bytes.
+                unsafe { block.write_bytes(0, size) };
+            }
+            block
+        }
+        None => {
+            FRESH.fetch_add(1, Relaxed);
+            // SAFETY: a class has a non-zero size, `size` fits it.
+            unsafe { fresh(c, size, zeroed) }
+        }
+    };
+    if !block.is_null() {
+        note_large_rounding((made_for(c, size) - size) as i64);
+    }
+    block
+}
+
+/// [`Class::give`] of a large block, out of line as [`take_large`].
+///
+/// # Safety
+/// As [`Class::give`].
+#[inline(never)]
+unsafe fn give_large(block: *mut u8, c: usize, size: usize) {
+    note_large_rounding(-((made_for(c, size) - size) as i64));
+    // SAFETY: by the caller.
+    unsafe { give(block, c, size) }
 }
 
 /// Bytes made for the live blocks past what they asked for: the rounding
@@ -1263,7 +1276,6 @@ pub struct Hold;
 // is one of `slab`, as large as its class and aligned to 16, which `slab`
 // hands out once until it is freed.
 unsafe impl GlobalAlloc for Hold {
-    #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match Class::of(layout) {
             None => {
@@ -1274,7 +1286,6 @@ unsafe impl GlobalAlloc for Hold {
         }
     }
 
-    #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         match Class::of(layout) {
             None => {
@@ -1285,7 +1296,6 @@ unsafe impl GlobalAlloc for Hold {
         }
     }
 
-    #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         match Class::of(layout) {
             // SAFETY: by the caller, `ptr` came from `System` with `layout`.

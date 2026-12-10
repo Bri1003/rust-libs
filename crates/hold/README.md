@@ -32,20 +32,23 @@ the next.
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 6 | 4 | 24.7 | 1 / 3 / 1 |
-| `small-churn` | 15.5 | 16.5 | 59.9 | 5 / 6 / 1 |
-| `medium-churn` | 68 | 74.5 | 895.2 | 38 / 57 / 7 |
-| `large-reuse` | 282.4 | 221.6 | 263.5 | 1 / 7 / 1 |
-| `mt-churn` | 1.4 | 1.6 | 5.1 | 36 / 47 / 4 |
-| `cross-thread` | 2.8 | 3.1 | 8 | 15 / 16 / 4 |
-| `larson` | 1.7 | 1.9 | 5.4 | 37 / 32 / 10 |
-| `thread-turnover` | 807 | 840.2 | 800.7 | 1 / 4 / 1 |
-| `realloc-grow` | 823.9 | 1001.9 | 7689.7 | 3 / 18 / 1 |
-| `burst` | 15.8 | 15.5 | 175.3 | 14 / 61 / 14 |
+| `small-pair` | 3.9 | 3.9 | 20.3 | 1 / 3 / 1 |
+| `small-churn` | 11.1 | 13.6 | 42.6 | 5 / 6 / 1 |
+| `medium-churn` | 49.6 | 65.9 | 710.9 | 38 / 57 / 5 |
+| `large-reuse` | 257.5 | 239.7 | 303.9 | 1 / 7 / 1 |
+| `large-staggered` | 21.8 | 24.3 | 94.6 | 1 / 7 / 1 |
+| `mt-churn` | 1.6 | 1.9 | 6.2 | 36 / 44 / 5 |
+| `cross-thread` | 3.7 | 3.5 | 9.1 | 15 / 17 / 4 |
+| `larson` | 2 | 2.2 | 6.2 | 37 / 53 / 10 |
+| `thread-turnover` | 817.7 | 859.9 | 879.4 | 1 / 3 / 1 |
+| `realloc-grow` | 1044.5 | 1275.3 | 10025.9 | 3 / 18 / 2 |
+| `burst` | 19.8 | 20.5 | 215.9 | 14 / 61 / 14 |
 
-Mimalloc stays ahead on a small block taken and given back in a tight loop,
-and on the allocator's own cost for large blocks (about 19 ns a pair against
-15, the page writes excluded). Nothing was measured on Linux or macOS.
+`large-reuse` writes a byte of each block every 4 KiB exactly, so all its
+writes fall in one set of the first cache, and there Hold is behind. The
+same case with the writes 4160 bytes apart is `large-staggered`, where it is
+not; why the first costs Hold more than mimalloc was not found. Nothing was
+measured on Linux or macOS.
 
 ## Unsafe and limits
 

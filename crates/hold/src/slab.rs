@@ -928,7 +928,9 @@ fn local_free(h: &Heap, seg: &Segment, p: &Page, at: usize) {
     p.local.store(at, Relaxed);
     let used = p.used.load(Relaxed) - 1;
     p.used.store(used, Relaxed);
-    if used == 0 || p.state.load(Relaxed) == FULL {
+    // Nothing to do for the only page of its list that empties: it stays.
+    let linked = p.prev.load(Relaxed) | p.next.load(Relaxed) != 0;
+    if (used == 0 && linked) || p.state.load(Relaxed) == FULL {
         moved(h, seg, p, used);
     }
 }
@@ -1978,10 +1980,13 @@ mod tests {
         for _ in 0..if cfg!(miri) { 3 } else { 200 } {
             // Orphans: pages with blocks out, their heap ended.
             // Orphans on most pages of a segment, so the two overlap.
-            let out: Vec<usize> =
-                std::thread::spawn(move || (0..if cfg!(miri) { 5 * 127 } else { 60 * 127 }).map(|_| alloc(class) as usize).collect())
-                    .join()
-                    .unwrap();
+            let out: Vec<usize> = std::thread::spawn(move || {
+                (0..if cfg!(miri) { 5 * 127 } else { 60 * 127 })
+                    .map(|_| alloc(class) as usize)
+                    .collect()
+            })
+            .join()
+            .unwrap();
             let go = Arc::new(Barrier::new(2));
             let by = |stealing: bool| {
                 let go = Arc::clone(&go);
