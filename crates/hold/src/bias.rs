@@ -9,17 +9,23 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{
-    AtomicBool,
+    AtomicBool, AtomicU32,
     Ordering::{Acquire, Relaxed, Release},
 };
 
 use crate::lock::{Mutex, lock, try_lock};
+
+/// Turns the owner takes the mutex before it goes without it again, if no
+/// other thread has come in the meantime.
+const REBIAS_AFTER: u32 = 1024;
 
 pub(crate) struct Biased<T> {
     /// Another thread has been in: the owner takes the mutex too.
     shared: AtomicBool,
     /// The owner is in without the mutex.
     busy: AtomicBool,
+    /// The owner's turns under the mutex since another thread was in.
+    turns: AtomicU32,
     mutex: Mutex<()>,
     value: UnsafeCell<T>,
 }
@@ -33,6 +39,7 @@ impl<T> Biased<T> {
         Self {
             shared: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            turns: AtomicU32::new(0),
             mutex: Mutex::new(()),
             value: UnsafeCell::new(value),
         }
@@ -56,18 +63,15 @@ impl<T> Biased<T> {
         self.busy.store(false, Release);
         let _held = lock(&self.mutex);
         // SAFETY: the mutex is held, and the owner is here.
-        f(unsafe { &mut *self.value.get() })
-    }
-
-    /// The owner stops taking the mutex, until another thread comes again.
-    ///
-    /// # Safety
-    /// As [`Biased::own`], and not inside it.
-    pub(crate) unsafe fn rebias(&self) {
-        if self.shared.load(Relaxed) && barrier::available() {
-            let _held = lock(&self.mutex);
+        let out = f(unsafe { &mut *self.value.get() });
+        // Nobody else for a while: the owner is alone again. Whoever comes
+        // next takes the mutex first, and so sees it.
+        let turns = self.turns.load(Relaxed) + 1;
+        self.turns.store(turns, Relaxed);
+        if turns >= REBIAS_AFTER && barrier::available() {
             self.shared.store(false, Relaxed);
         }
+        out
     }
 
     /// A new owner, before its first [`Biased::own`]: alone, whoever came
@@ -79,6 +83,7 @@ impl<T> Biased<T> {
 
     /// The mutex held: from now on the owner takes it too.
     fn share(&self) {
+        self.turns.store(0, Relaxed);
         if !self.shared.load(Relaxed) {
             self.shared.store(true, Relaxed);
             barrier::heavy();

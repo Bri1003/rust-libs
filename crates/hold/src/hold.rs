@@ -326,16 +326,13 @@ fn mine() -> usize {
 
 /// Adds `bytes` to the rounding of the live large blocks.
 fn note_large_rounding(bytes: i64) {
-    match SLOT.try_with(Cell::get) {
-        // Only the thread that has the cache writes its count: no locked
-        // instruction.
-        Ok(i) if i < CACHES => {
-            let count = &CACHE[i].rounding;
-            count.store(count.load(Relaxed) + bytes, Relaxed);
-        }
-        _ => {
-            SHARD[mine()].rounding.fetch_add(bytes, Relaxed);
-        }
+    // Only the thread that has the cache writes its count: no locked
+    // instruction.
+    if let Some(cache) = cache_had() {
+        let count = &cache.rounding;
+        count.store(count.load(Relaxed) + bytes, Relaxed);
+    } else {
+        SHARD[mine()].rounding.fetch_add(bytes, Relaxed);
     }
 }
 
@@ -491,21 +488,7 @@ fn maybe_decay() {
         })
         .unwrap_or(false);
     if due {
-        rebias();
         tick();
-    }
-}
-
-/// The calling thread's cache goes back to its thread alone now and then,
-/// after others have been in it.
-fn rebias() {
-    let often = TURNS.try_with(|t| t.get().is_multiple_of(16 * LOOK_EVERY));
-    if often.unwrap_or(false)
-        && let Ok(i) = SLOT.try_with(Cell::get)
-        && i < CACHES
-    {
-        // SAFETY: the calling thread's cache, not inside it.
-        unsafe { CACHE[i].lists.rebias() };
     }
 }
 
@@ -721,6 +704,9 @@ pub fn rounding() -> u64 {
     u64::try_from(large + slab::rounding()).unwrap_or(0)
 }
 
+/// The size of a page of the system.
+const OS_PAGE: usize = 4 << 10;
+
 /// From this class size up, on Windows, a large block is address space
 /// reserved for its class with only the pages its size asks for made:
 /// the rounding to the class costs no memory, only addresses.
@@ -734,7 +720,7 @@ const fn reserved(class: usize) -> bool {
 /// Bytes made for a block of `class` holding `size` bytes.
 const fn made_for(class: usize, size: usize) -> usize {
     if reserved(class) {
-        size.next_multiple_of(4 << 10)
+        size.next_multiple_of(OS_PAGE)
     } else {
         class_size(class)
     }
@@ -743,7 +729,7 @@ const fn made_for(class: usize, size: usize) -> usize {
 /// Where a reserved block of `class` keeps how many of its bytes are made:
 /// a page of its reservation past the class's size.
 const fn mark_at(class: usize) -> usize {
-    class_size(class).next_multiple_of(4 << 10)
+    class_size(class).next_multiple_of(OS_PAGE)
 }
 
 /// The count of the made bytes of a reserved block.
@@ -779,7 +765,7 @@ unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
         // SAFETY: the pages of the block and of its watermark are in the
         // reservation; the watermark is written once its page is made.
         unsafe {
-            let at = os::reserve(mark_at(class) + (4 << 10), made, mark_at(class));
+            let at = os::reserve(mark_at(class) + OS_PAGE, made, mark_at(class));
             if !at.is_null() {
                 watermark(at, class).write(made);
             }
@@ -799,21 +785,19 @@ unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
 ///
 /// # Safety
 /// `block` came from `fresh` for `class`, nobody else uses it, and `size` is at most the class's size.
-unsafe fn grow(block: *mut u8, class: usize, size: usize) -> bool {
-    if !reserved(class) {
+unsafe fn grow(block: *mut u8, class: usize, made: usize, size: usize) -> bool {
+    let need = made_for(class, size);
+    // A class that is not reserved is made whole.
+    if need <= made {
         return true;
     }
-    let need = made_for(class, size);
     // SAFETY: by the caller; the range is inside the reservation. The pages
     // made stay made, up to the class's size at most.
     unsafe {
-        let mark = watermark(block, class);
-        if need > mark.read() {
-            if !os::make(block, need) {
-                return false;
-            }
-            mark.write(need);
+        if !os::make(block, need) {
+            return false;
         }
+        watermark(block, class).write(need);
     }
     true
 }
@@ -847,7 +831,7 @@ mod os {
                 return at;
             }
             // The block's first pages, and the one of its watermark.
-            if !make(at, made) || !make(at.add(mark), 4 << 10) {
+            if !make(at, made) || !make(at.add(mark), super::OS_PAGE) {
                 VirtualFree(at.cast(), 0, MEM_RELEASE);
                 return std::ptr::null_mut();
             }
@@ -935,7 +919,7 @@ fn take(class: usize, size: usize) -> Option<*mut u8> {
         .or_else(|| take_cached(class, own.map(|(i, _)| i)));
     if let Some(block) = block {
         // SAFETY: the block is ours, from `fresh` for `class`; `size` fits.
-        if unsafe { grow(block as *mut u8, class, size) } {
+        if unsafe { grow(block as *mut u8, class, made_of(block), size) } {
             return Some(block as *mut u8);
         }
         // Its pages could not be made: back to the system, and the caller
@@ -1233,6 +1217,13 @@ impl Drop for CacheEnd {
     }
 }
 
+/// The cache the calling thread has already, without taking one.
+#[inline]
+fn cache_had() -> Option<&'static Cache> {
+    // Neither `UNSET` nor `NONE` is a cache's number.
+    CACHE.get(SLOT.try_with(Cell::get).ok()?)
+}
+
 /// The calling thread's cache and its number, taken at its first large
 /// block if one is free.
 fn my_cache() -> Option<(usize, &'static Cache)> {
@@ -1285,11 +1276,9 @@ fn leave_cache() {
             unsafe { give_shared(block as *mut u8, class, made_of(block), limit) };
         }
     }
-    {
-        // What the steps had not sent.
-        // SAFETY: as above.
-        unsafe { cache.lists.own(|_| cache.add(0, true, limit)) };
-    }
+    // What the steps had not sent.
+    // SAFETY: as above.
+    unsafe { cache.lists.own(|_| cache.add(0, true, limit)) };
     TAKEN_CACHES.fetch_sub(1, Relaxed);
     cache.taken.store(false, Release);
 }
@@ -1353,7 +1342,7 @@ unsafe impl GlobalAlloc for Hold {
                     Class::Large(c) => {
                         // SAFETY: `ptr` came from `fresh` for `c` and is the
                         // caller's alone; the new size fits the class.
-                        if !unsafe { grow(ptr, c, new_size) } {
+                        if !unsafe { grow(ptr, c, made_now(ptr, c), new_size) } {
                             return std::ptr::null_mut();
                         }
                         let before = made_for(c, layout.size()) - layout.size();

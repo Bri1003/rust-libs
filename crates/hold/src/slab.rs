@@ -620,18 +620,27 @@ fn collect(p: &Page) -> usize {
     n
 }
 
+/// The first block of `p`'s own free list, if any: the owner's alone.
+#[inline(always)]
+fn pop_local(p: &Page) -> Option<usize> {
+    let block = p.local.load(Relaxed);
+    if block == 0 {
+        return None;
+    }
+    // SAFETY: a block on the free list is free; its first word is the next.
+    p.local
+        .store(unsafe { (block as *const usize).read() }, Relaxed);
+    p.used.store(p.used.load(Relaxed) + 1, Relaxed);
+    Some(block)
+}
+
 /// A block from `p`, if it has room.
 fn take_from(p: &Page) -> Option<usize> {
-    let mut block = p.local.load(Relaxed);
-    if block == 0 && collect(p) > 0 {
-        block = p.local.load(Relaxed);
-    }
-    if block != 0 {
-        // SAFETY: a block on the free list is free; its first word is the next.
-        p.local
-            .store(unsafe { (block as *const usize).read() }, Relaxed);
-        p.used.store(p.used.load(Relaxed) + 1, Relaxed);
+    if let Some(block) = pop_local(p) {
         return Some(block);
+    }
+    if collect(p) > 0 {
+        return pop_local(p);
     }
     let size = class_size(p.class.load(Relaxed));
     let bump = p.bump.load(Relaxed);
@@ -692,18 +701,11 @@ pub(crate) fn alloc_for(class: usize, waste: i64) -> *mut u8 {
     HEAP.with(|h| {
         // The common take, from the free list of the first page with room.
         let at = h.avail[class].first();
-        if at != 0 {
-            let p = page(at);
-            let block = p.local.load(Relaxed);
-            if block != 0 {
-                // SAFETY: a block on the free list is free; its first word
-                // is the next.
-                p.local
-                    .store(unsafe { (block as *const usize).read() }, Relaxed);
-                p.used.store(p.used.load(Relaxed) + 1, Relaxed);
-                note(h, waste);
-                return block as *mut u8;
-            }
+        if at != 0
+            && let Some(block) = pop_local(page(at))
+        {
+            note(h, waste);
+            return block as *mut u8;
         }
         alloc_slow(h, class, waste)
     })
@@ -826,7 +828,7 @@ fn start(h: &Heap) {
 /// Frees `block`, a block from [`alloc`].
 ///
 /// # Safety
-/// `block` came from [`alloc`] and nothing uses it any more.
+/// `block` came from [`alloc_for`] and nothing uses it any more.
 #[inline]
 pub(crate) unsafe fn free_for(block: *mut u8, waste: i64) {
     let at = block as usize;
@@ -856,7 +858,7 @@ pub(crate) unsafe fn free_for(block: *mut u8, waste: i64) {
 /// Frees `block` of page `p`, which another heap owns.
 ///
 /// # Safety
-/// As [`free`].
+/// As [`free_for`].
 #[inline(never)]
 unsafe fn remote_free(p: &Page, block: *mut u8) {
     let at = block as usize;
