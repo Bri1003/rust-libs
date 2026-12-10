@@ -1,0 +1,311 @@
+//! Hold against mimalloc and the system allocator, one process per case so
+//! that neither time nor memory of one leaks into the next.
+//!
+//! `cargo bench -p hold` runs every case of every allocator; `cargo bench
+//! -p hold -- <case>` only the cases whose name contains it.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
+use std::sync::mpsc::sync_channel;
+use std::time::Instant;
+
+const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
+
+const CASES: [&str; 10] = [
+    "small-pair",
+    "small-churn",
+    "medium-churn",
+    "large-reuse",
+    "mt-churn",
+    "cross-thread",
+    "larson",
+    "thread-turnover",
+    "realloc-grow",
+    "burst",
+];
+
+#[derive(Clone, Copy)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 as usize
+    }
+
+    /// A size in `lo .. hi`, each doubling as likely as the next.
+    fn size(&mut self, lo: usize, hi: usize) -> usize {
+        let doublings = (hi / lo).ilog2() as usize;
+        let base = lo << (self.next() % doublings);
+        base + self.next() % base
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Block {
+    at: usize,
+    size: usize,
+}
+
+const NONE: Block = Block { at: 0, size: 0 };
+
+fn layout(size: usize) -> Layout {
+    Layout::from_size_align(size, 8).unwrap()
+}
+
+/// A block, one byte written every 4 KiB as a user of it would.
+fn take<A: GlobalAlloc>(a: &A, size: usize) -> Block {
+    // SAFETY: a non-zero size.
+    let at = unsafe { a.alloc(layout(size)) };
+    assert!(!at.is_null());
+    for i in (0..size).step_by(4096) {
+        // SAFETY: inside the block.
+        unsafe { at.add(i).write(1) };
+    }
+    Block {
+        at: black_box(at) as usize,
+        size,
+    }
+}
+
+fn give<A: GlobalAlloc>(a: &A, b: Block) {
+    if b.at != 0 {
+        // SAFETY: taken with this layout and given back once.
+        unsafe { a.dealloc(b.at as *mut u8, layout(b.size)) };
+    }
+}
+
+/// `ops` replacements of a random block of a working set of `live`.
+fn churn<A: GlobalAlloc>(a: &A, set: &mut [Block], ops: usize, lo: usize, hi: usize, rng: &mut Rng) {
+    for _ in 0..ops {
+        let i = rng.next() % set.len();
+        give(a, set[i]);
+        set[i] = take(a, rng.size(lo, hi));
+    }
+}
+
+/// Runs the case and says how many operations it did.
+fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
+    let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    match case {
+        "small-pair" => {
+            let n = 20_000_000;
+            for _ in 0..n {
+                give(a, take(a, black_box(64)));
+            }
+            n
+        }
+        "small-churn" => {
+            let mut set = vec![NONE; 10_000];
+            churn(a, &mut set, 10_000_000, 16, 1024, &mut rng);
+            set.into_iter().for_each(|b| give(a, b));
+            10_000_000
+        }
+        "medium-churn" => {
+            let mut set = vec![NONE; 500];
+            churn(a, &mut set, 1_000_000, 4096, 128 << 10, &mut rng);
+            set.into_iter().for_each(|b| give(a, b));
+            1_000_000
+        }
+        "large-reuse" => {
+            let n = 100_000;
+            for i in 0..n {
+                give(a, take(a, (192 << 10) + (i % 7) * 1000));
+            }
+            n
+        }
+        "mt-churn" => {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    s.spawn(move || {
+                        let mut rng = Rng(t as u64 * 7919 + 1);
+                        let mut set = vec![NONE; 2000];
+                        churn(a, &mut set, 2_000_000, 16, 2048, &mut rng);
+                        set.into_iter().for_each(|b| give(a, b));
+                    });
+                }
+            });
+            2_000_000 * threads
+        }
+        "cross-thread" => {
+            let pairs = (threads / 2).max(1);
+            std::thread::scope(|s| {
+                for t in 0..pairs {
+                    let (tx, rx) = sync_channel::<Vec<Block>>(4);
+                    s.spawn(move || {
+                        let mut rng = Rng(t as u64 * 7919 + 1);
+                        for _ in 0..1000 {
+                            let batch = (0..1000).map(|_| take(a, rng.size(16, 1024))).collect();
+                            tx.send(batch).unwrap();
+                        }
+                    });
+                    s.spawn(move || {
+                        for batch in rx {
+                            batch.into_iter().for_each(|b| give(a, b));
+                        }
+                    });
+                }
+            });
+            1_000_000 * pairs
+        }
+        "larson" => {
+            // A working set handed from a thread that ends to the next one.
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    s.spawn(move || {
+                        let mut set = vec![NONE; 1000];
+                        for generation in 0..20 {
+                            set = std::thread::scope(|g| {
+                                g.spawn(move || {
+                                    let mut rng = Rng((t * 31 + generation) as u64 + 1);
+                                    churn(a, &mut set, 50_000, 16, 2048, &mut rng);
+                                    set
+                                })
+                                .join()
+                                .unwrap()
+                            });
+                        }
+                        set.into_iter().for_each(|b| give(a, b));
+                    });
+                }
+            });
+            1_000_000 * threads
+        }
+        "thread-turnover" => {
+            let n = 2000;
+            for _ in 0..n {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let set: Vec<Block> = (0..100)
+                            .map(|i| take(a, 32 << (i % 8)))
+                            .collect();
+                        set.into_iter().for_each(|b| give(a, b));
+                    });
+                });
+            }
+            n * 100
+        }
+        "realloc-grow" => {
+            let n = 3000;
+            for _ in 0..n {
+                let mut size = 16;
+                let mut b = take(a, size);
+                while size < 1 << 20 {
+                    // SAFETY: the block has this layout; the new size is not 0.
+                    let at = unsafe { a.realloc(b.at as *mut u8, layout(size), size * 2) };
+                    assert!(!at.is_null());
+                    for i in (size..size * 2).step_by(4096) {
+                        // SAFETY: inside the grown block.
+                        unsafe { at.add(i).write(1) };
+                    }
+                    size *= 2;
+                    b = Block {
+                        at: at as usize,
+                        size,
+                    };
+                }
+                give(a, b);
+            }
+            n * 16
+        }
+        "burst" => {
+            let rounds = 200;
+            let mut set = Vec::with_capacity(5000);
+            for _ in 0..rounds {
+                let mut rng = Rng(42);
+                for i in 0..5000 {
+                    let size = if i % 50 == 0 {
+                        rng.size(4096, 512 << 10)
+                    } else {
+                        rng.size(16, 2048)
+                    };
+                    set.push(take(a, size));
+                }
+                set.drain(..).for_each(|b| give(a, b));
+            }
+            rounds * 5000
+        }
+        _ => panic!("no case {case}"),
+    }
+}
+
+/// Peak resident and current private bytes of the process.
+#[cfg(windows)]
+fn memory() -> (usize, usize) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a struct of integers, filled by the call.
+    unsafe {
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size);
+        (c.PeakWorkingSetSize, c.PagefileUsage)
+    }
+}
+
+#[cfg(not(windows))]
+fn memory() -> (usize, usize) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next()?.parse::<usize>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    (kib("VmHWM:"), kib("VmRSS:"))
+}
+
+fn child(allocator: &str, case: &str) {
+    let start = Instant::now();
+    let ops = match allocator {
+        "hold" => run(&hold::Hold, case),
+        "mimalloc" => run(&mimalloc::MiMalloc, case),
+        "system" => run(&System, case),
+        _ => panic!("no allocator {allocator}"),
+    };
+    let ns = start.elapsed().as_secs_f64() * 1e9 / ops as f64;
+    let (peak, kept) = memory();    println!("{ns} {} {}", peak >> 20, kept >> 20);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--bench").collect();
+    if args.first().is_some_and(|a| a == "--child") {
+        child(&args[1], &args[2]);
+        return;
+    }
+    let runs: usize = std::env::var("RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(3);
+    let exe = std::env::current_exe().unwrap();
+    println!("{:16} {:9} {:>10} {:>9} {:>9}", "case", "allocator", "ns/op", "peak MiB", "kept MiB");
+    for case in CASES {
+        if !args.is_empty() && !args.iter().any(|f| case.contains(f.as_str())) {
+            continue;
+        }
+        // The allocators take turns, so a change of the machine's pace
+        // falls on all of them; the median run of each is shown.
+        let mut results = [const { Vec::new() }; ALLOCATORS.len()];
+        for _ in 0..runs {
+            for (i, allocator) in ALLOCATORS.iter().enumerate() {
+                let out = std::process::Command::new(&exe)
+                    .args(["--child", allocator, case])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{allocator} {case}: {out:?}");
+                let text = String::from_utf8(out.stdout).unwrap();
+                let v: Vec<f64> = text.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                results[i].push((v[0], v[1], v[2]));
+            }
+        }
+        for (allocator, mut r) in ALLOCATORS.iter().zip(results) {
+            r.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (ns, peak, kept) = r[r.len() / 2];
+            println!("{case:16} {allocator:9} {ns:10.1} {peak:9} {kept:9}");
+        }
+    }
+}

@@ -63,7 +63,24 @@ const SLACK: usize = 16;
 
 /// The class of a block of `size` bytes (`1 ..= 4095`).
 #[must_use]
+#[inline]
 pub const fn class_of(size: usize) -> usize {
+    // Every class is a multiple of 16: the sizes of a step share theirs.
+    CLASS_OF[size.div_ceil(16)] as usize
+}
+
+/// The class of each multiple of 16 up to 4 KiB.
+const CLASS_OF: [u8; 257] = {
+    let mut table = [0; 257];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = computed_class(i * 16) as u8;
+        i += 1;
+    }
+    table
+};
+
+const fn computed_class(size: usize) -> usize {
     if size <= 64 {
         (if size == 0 { 1 } else { size }).div_ceil(16) - 1
     } else {
@@ -78,7 +95,23 @@ pub const fn class_of(size: usize) -> usize {
 
 /// The size of the blocks of `class`.
 #[must_use]
+#[inline]
 pub const fn class_size(class: usize) -> usize {
+    SIZES[class] as usize
+}
+
+/// [`class_size`] of every class.
+const SIZES: [u16; CLASSES] = {
+    let mut table = [0; CLASSES];
+    let mut class = 0;
+    while class < CLASSES {
+        table[class] = computed_size(class) as u16;
+        class += 1;
+    }
+    table
+};
+
+const fn computed_size(class: usize) -> usize {
     if class < 4 {
         (class + 1) * 16
     } else {
@@ -195,6 +228,8 @@ struct Heap {
     segments: Cell<usize>,
     /// Owned segments that may have free pages (some may have none left).
     with_free: Cell<usize>,
+    /// Rounding of the small blocks this thread has not sent yet.
+    unsent: Cell<i64>,
 }
 
 thread_local! {
@@ -207,6 +242,7 @@ thread_local! {
             delayed: Cell::new(0),
             segments: Cell::new(0),
             with_free: Cell::new(0),
+            unsent: Cell::new(0),
         }
     };
     /// Its destructor runs when the thread ends: the heap abandons then.
@@ -452,6 +488,7 @@ impl List {
         }
     }
 
+    #[inline]
     fn first(&self) -> usize {
         self.head.get()
     }
@@ -562,7 +599,7 @@ fn collect(p: &Page) -> usize {
         (list as *mut usize).write(p.local.load(Relaxed));
     }
     p.local.store(first, Relaxed);
-    p.used.fetch_sub(n, Relaxed);
+    p.used.store(p.used.load(Relaxed) - n, Relaxed);
     n
 }
 
@@ -576,14 +613,14 @@ fn take_from(p: &Page) -> Option<usize> {
         // SAFETY: a block on the free list is free; its first word is the next.
         p.local
             .store(unsafe { (block as *const usize).read() }, Relaxed);
-        p.used.fetch_add(1, Relaxed);
+        p.used.store(p.used.load(Relaxed) + 1, Relaxed);
         return Some(block);
     }
     let size = class_size(p.class.load(Relaxed));
     let bump = p.bump.load(Relaxed);
     if bump + size <= PAGE {
         p.bump.store(bump + size, Relaxed);
-        p.used.fetch_add(1, Relaxed);
+        p.used.store(p.used.load(Relaxed) + 1, Relaxed);
         let seg = segment_of(addr(p));
         return Some(page_start(seg, page_of(seg, p)) + bump);
     }
@@ -621,18 +658,76 @@ fn mark_full(h: &Heap, p: &Page) -> bool {
 
 /// A block of `class` for the calling thread, null if the system has no
 /// memory.
-pub(crate) fn alloc(class: usize) -> *mut u8 {
+#[cfg(test)]
+fn alloc(class: usize) -> *mut u8 {
+    alloc_for(class, 0)
+}
+
+#[cfg(test)]
+unsafe fn free(block: *mut u8) {
+    // SAFETY: by the caller.
+    unsafe { free_for(block, 0) }
+}
+
+/// `waste` is what the block has past the bytes asked for ([`note_rounding`]).
+#[inline]
+pub(crate) fn alloc_for(class: usize, waste: i64) -> *mut u8 {
     HEAP.with(|h| {
-        let block = take(h, class);
-        // A thread past its end (a destructor that allocates after ours)
-        // gives its segment up at once: the block stays good, the segment
-        // waits for a thread to adopt it, nothing stays with a heap that
-        // no destructor will abandon.
-        if h.ended.get() {
-            give_up(h);
+        note(h, waste);
+        // The common take, from the free list of the first page with room.
+        let at = h.avail[class].first();
+        if at != 0 {
+            let p = page(at);
+            let block = p.local.load(Relaxed);
+            if block != 0 {
+                // SAFETY: a block on the free list is free; its first word
+                // is the next.
+                p.local
+                    .store(unsafe { (block as *const usize).read() }, Relaxed);
+                p.used.store(p.used.load(Relaxed) + 1, Relaxed);
+                return block as *mut u8;
+            }
         }
-        block
+        alloc_slow(h, class)
     })
+}
+
+#[inline(never)]
+fn alloc_slow(h: &Heap, class: usize) -> *mut u8 {
+    let block = take(h, class);
+    // A thread past its end (a destructor that allocates after ours) gives
+    // its segment up at once: the block stays good, the segment waits for a
+    // thread to adopt it, nothing stays with a heap that no destructor will
+    // abandon. (Its lists are then empty, so its takes all come here.)
+    if h.ended.get() {
+        give_up(h);
+    }
+    block
+}
+
+/// Bytes of the live small blocks' classes past what they asked for, sent
+/// by every thread in steps of 64 KiB.
+static ROUNDING: AtomicI64 = AtomicI64::new(0);
+
+#[inline]
+fn note(h: &Heap, bytes: i64) {
+    let now = h.unsent.get() + bytes;
+    if now.unsigned_abs() >= 64 << 10 {
+        ROUNDING.fetch_add(now, Relaxed);
+        h.unsent.set(0);
+    } else {
+        h.unsent.set(now);
+    }
+}
+
+/// A live block's rounding changed by `bytes` (resized in place).
+pub(crate) fn note_rounding(bytes: i64) {
+    let _ = HEAP.try_with(|h| note(h, bytes));
+}
+
+/// The rounding of the live small blocks, as far as the threads have sent it.
+pub(crate) fn rounding() -> i64 {
+    ROUNDING.load(Relaxed)
 }
 
 /// A block of `class` from heap `h`.
@@ -712,26 +807,39 @@ fn start(h: &Heap) {
 ///
 /// # Safety
 /// `block` came from [`alloc`] and nothing uses it any more.
-pub(crate) unsafe fn free(block: *mut u8) {
+#[inline]
+pub(crate) unsafe fn free_for(block: *mut u8, waste: i64) {
     let at = block as usize;
     let seg = segment_of(at);
     let p = &seg.pages[page_index(at)];
     let local = HEAP
         .try_with(|h| {
-            // A thread that only frees starts its heap too: its end then
-            // sends the rounding it has not sent yet.
-            start(h);
-            let mine = h.id.get();
-            let local = p.owner.load(Acquire) == mine;
+            note(h, -waste);
+            // A heap not started has id 0, which owns no page with blocks.
+            let local = p.owner.load(Acquire) == h.id.get();
             if local {
                 local_free(h, seg, p, at);
+            } else {
+                // A thread that only frees starts its heap too: its end then
+                // sends the rounding it has not sent yet.
+                start(h);
             }
             local
         })
         .unwrap_or(false);
-    if local {
-        return;
+    if !local {
+        // SAFETY: by the caller.
+        unsafe { remote_free(p, block) };
     }
+}
+
+/// Frees `block` of page `p`, which another heap owns.
+///
+/// # Safety
+/// As [`free`].
+#[inline(never)]
+unsafe fn remote_free(p: &Page, block: *mut u8) {
+    let at = block as usize;
     let mut w = p.remote.load(Relaxed);
     loop {
         match w & MARKS {
@@ -796,15 +904,27 @@ pub(crate) unsafe fn free(block: *mut u8) {
     }
 }
 
+#[inline]
 fn local_free(h: &Heap, seg: &Segment, p: &Page, at: usize) {
     // SAFETY: the block is free and ours; its first word links the list.
     unsafe { (at as *mut usize).write(p.local.load(Relaxed)) };
     p.local.store(at, Relaxed);
-    let used = p.used.fetch_sub(1, Relaxed) - 1;
+    let used = p.used.load(Relaxed) - 1;
+    p.used.store(used, Relaxed);
+    if used == 0 || p.state.load(Relaxed) == FULL {
+        moved(h, seg, p, used);
+    }
+}
+
+/// `p` was full, or has its last block back.
+#[inline(never)]
+fn moved(h: &Heap, seg: &Segment, p: &Page, used: usize) {
     let class = p.class.load(Relaxed);
     if p.state.load(Relaxed) == FULL {
         h.full[class].unlink(p);
-        h.avail[class].push_front(p);
+        // Behind the pages with room: it gathers more freed blocks before
+        // its turn, instead of being full again at the next take.
+        h.avail[class].push_back(p);
         p.state.store(AVAIL, Relaxed);
     }
     // Every block back: to the segment, unless it is the only page of the
@@ -1283,7 +1403,7 @@ pub(crate) fn abandon() {
 }
 
 fn give_up(h: &Heap) {
-    crate::hold::send_small_rounding();
+    ROUNDING.fetch_add(h.unsent.replace(0), Relaxed);
     // The heap's pages, wherever they are: in its lists.
     let pages = |f: &mut dyn FnMut(&'static Page)| {
         for list in h.avail.iter().chain(h.full.iter()) {
