@@ -10,7 +10,7 @@
 //! them out again with their pages already made.
 //!
 //! - A block is *large* from [`MIN`] to [`MAX`] bytes with an alignment up
-//!   to [`ALIGN`]; a block under a page with an alignment up to 16 is
+//!   to [`ALIGN`]; a block under a page with an alignment up to a page is
 //!   small (below); the rest is the system's as it is.
 //! - A large block is rounded up to its class: four classes per doubling,
 //!   so at most a quarter of it is room it was not asked for, and a block
@@ -325,7 +325,17 @@ fn mine() -> usize {
 
 /// Adds `bytes` to the rounding of the live large blocks.
 fn note_large_rounding(bytes: i64) {
-    SHARD[mine()].rounding.fetch_add(bytes, Relaxed);
+    match SLOT.try_with(Cell::get) {
+        // Only the thread that has the cache writes its count: no locked
+        // instruction.
+        Ok(i) if i < CACHES => {
+            let count = &CACHE[i].rounding;
+            count.store(count.load(Relaxed) + bytes, Relaxed);
+        }
+        _ => {
+            SHARD[mine()].rounding.fetch_add(bytes, Relaxed);
+        }
+    }
 }
 
 /// Ticks of the caller's clock between two decays, once it reports them
@@ -673,7 +683,9 @@ impl Class {
 /// in [`held`]; the small blocks' part lags by up to 64 KiB per thread.
 #[must_use]
 pub fn rounding() -> u64 {
-    let large: i64 = SHARD.iter().map(|s| s.rounding.load(Relaxed)).sum();
+    let shards = SHARD.iter().map(|s| s.rounding.load(Relaxed));
+    let caches = CACHE.iter().map(|c| c.rounding.load(Relaxed));
+    let large: i64 = shards.chain(caches).sum();
     u64::try_from(large + slab::rounding()).unwrap_or(0)
 }
 
@@ -1007,6 +1019,9 @@ struct Cache {
     bytes: AtomicI64,
     /// What of them [`CACHED`] counts, under the lock.
     counted: AtomicI64,
+    /// Bytes made for the live large blocks past what they asked for, as
+    /// far as the threads that had this cache took and gave them.
+    rounding: AtomicI64,
 }
 
 impl Cache {
@@ -1085,6 +1100,7 @@ static CACHE: [Cache; CACHES] = [const {
         lists: Mutex::new([Free::EMPTY; CLASSES]),
         bytes: AtomicI64::new(0),
         counted: AtomicI64::new(0),
+        rounding: AtomicI64::new(0),
     }
 }; CACHES];
 

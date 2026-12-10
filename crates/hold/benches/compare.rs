@@ -118,7 +118,7 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             1_000_000
         }
         "large-reuse" => {
-            let n = 100_000;
+            let n = 2_000_000;
             for i in 0..n {
                 give(a, take(a, (192 << 10) + (i % 7) * 1000));
             }
