@@ -40,6 +40,7 @@
 ))]
 compile_error!("hold does not support this target: its locks might allocate from itself");
 
+mod bias;
 mod hold;
 mod lock;
 mod slab;
@@ -54,6 +55,10 @@ pub use slab::{PAGE, SEGMENT};
 /// Bytes of the machine's physical memory, `None` where the system does
 /// not say: what [`hold_limit`] takes its share of.
 fn physical_bytes() -> Option<u64> {
+    // Miri knows no such `sysconf`.
+    if cfg!(miri) {
+        return None;
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};

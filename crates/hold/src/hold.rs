@@ -42,6 +42,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 
+use crate::bias::Biased;
 use crate::lock::{Mutex, lock, try_lock};
 use crate::slab;
 use std::cell::Cell;
@@ -490,7 +491,21 @@ fn maybe_decay() {
         })
         .unwrap_or(false);
     if due {
+        rebias();
         tick();
+    }
+}
+
+/// The calling thread's cache goes back to its thread alone now and then,
+/// after others have been in it.
+fn rebias() {
+    let often = TURNS.try_with(|t| t.get().is_multiple_of(16 * LOOK_EVERY));
+    if often.unwrap_or(false)
+        && let Ok(i) = SLOT.try_with(Cell::get)
+        && i < CACHES
+    {
+        // SAFETY: the calling thread's cache, not inside it.
+        unsafe { CACHE[i].lists.rebias() };
     }
 }
 
@@ -726,6 +741,10 @@ unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
     }
 }
 
+/// The pages made past what a block now needs go back from this many bytes
+/// on; under it they stay, and are not counted.
+const TRIM_FROM: usize = 64 << 10;
+
 /// Makes `block` of `class` good for `size` bytes, `made` made so far;
 /// false if the system has no memory.
 ///
@@ -734,7 +753,12 @@ unsafe fn fresh(class: usize, size: usize, zeroed: bool) -> *mut u8 {
 unsafe fn grow(block: *mut u8, class: usize, made: usize, size: usize) -> bool {
     let need = made_for(class, size);
     // SAFETY: by the caller; the range is inside the block's reservation.
-    need <= made || unsafe { os::make(block, need) }
+    unsafe {
+        if reserved(class) && made >= need + TRIM_FROM {
+            os::trim(block, need, made);
+        }
+        need <= made || os::make(block, need)
+    }
 }
 
 /// Gives `block` of `class` back to the system.
@@ -780,6 +804,17 @@ mod os {
         // making pages already made changes nothing.
         !unsafe { VirtualAlloc(at.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null()
     }
+
+    /// The pages of `at + from .. at + to` back to the system.
+    #[cfg(windows)]
+    pub(super) unsafe fn trim(at: *mut u8, from: usize, to: usize) {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        // SAFETY: by the caller, a range of a reservation that nobody uses.
+        unsafe { VirtualFree(at.add(from).cast(), to - from, MEM_DECOMMIT) };
+    }
+
+    #[cfg(not(windows))]
+    pub(super) unsafe fn trim(_at: *mut u8, _from: usize, _to: usize) {}
 
     #[cfg(windows)]
     pub(super) unsafe fn release(at: *mut u8) {
@@ -845,7 +880,10 @@ fn take(class: usize, size: usize) -> Option<*mut u8> {
     maybe_decay();
     let own = my_cache();
     let block = own
-        .and_then(|(i, cache)| cache.pop(i, class, &mut lock(&cache.lists), true))
+        .and_then(|(i, cache)| {
+            // SAFETY: the calling thread's cache; the list only is touched.
+            unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, true)) }
+        })
         .or_else(|| take_shared(class))
         .or_else(|| take_cached(class, own.map(|(i, _)| i)));
     if let Some(block) = block {
@@ -875,34 +913,40 @@ unsafe fn give(block: *mut u8, class: usize, size: usize) {
     let made = made_for(class, size);
     let limit = limit_bytes();
     if let Some((i, cache)) = my_cache() {
-        let mut lists = lock(&cache.lists);
-        let size = made as i64;
-        let bytes = cache.bytes.load(Relaxed);
-        let unsent = bytes - cache.counted.load(Relaxed);
-        if bytes + size <= limit / CACHE_SHARE as i64 {
-            // A block of a step or more is counted before it is judged, so
-            // that two threads giving at once cannot both fit in the same
-            // room. A smaller one writes nothing shared here: it stays
-            // within what `unsent_reserve` keeps aside.
-            let early = if size >= step(limit) { size } else { 0 };
-            if early != 0 {
-                cache.count(early);
-            }
-            if held_bytes() + unsent + (size - early) + unsent_reserve(limit, 1) <= limit {
-                // SAFETY: by the caller.
-                unsafe { lists[class].push(block, made) };
-                // Set only if it is not: a block given and taken in turn
-                // writes nothing shared (see `CACHE_HAS`).
-                let bit = 1 << i;
-                if CACHE_HAS[class].load(Relaxed) & bit == 0 {
-                    CACHE_HAS[class].fetch_or(bit, Relaxed);
+        let push = |lists: &mut [Free; CLASSES]| {
+            let size = made as i64;
+            let bytes = cache.bytes.load(Relaxed);
+            let unsent = bytes - cache.counted.load(Relaxed);
+            if bytes + size <= limit / CACHE_SHARE as i64 {
+                // A block of a step or more is counted before it is judged, so
+                // that two threads giving at once cannot both fit in the same
+                // room. A smaller one writes nothing shared here: it stays
+                // within what `unsent_reserve` keeps aside.
+                let early = if size >= step(limit) { size } else { 0 };
+                if early != 0 {
+                    cache.count(early);
                 }
-                cache.add(size, false, limit);
-                return;
+                if held_bytes() + unsent + (size - early) + unsent_reserve(limit, 1) <= limit {
+                    // SAFETY: by the caller.
+                    unsafe { lists[class].push(block, made) };
+                    // Set only if it is not: a block given and taken in turn
+                    // writes nothing shared (see `CACHE_HAS`).
+                    let bit = 1 << i;
+                    if CACHE_HAS[class].load(Relaxed) & bit == 0 {
+                        CACHE_HAS[class].fetch_or(bit, Relaxed);
+                    }
+                    cache.add(size, false, limit);
+                    return true;
+                }
+                if early != 0 {
+                    cache.count(-early);
+                }
             }
-            if early != 0 {
-                cache.count(-early);
-            }
+            false
+        };
+        // SAFETY: the calling thread's cache; `push` takes no cache.
+        if unsafe { cache.lists.own(push) } {
+            return;
         }
     }
     // SAFETY: by the caller.
@@ -938,7 +982,10 @@ fn take_cached(class: usize, own: Option<usize>) -> Option<usize> {
         let i = others.trailing_zeros() as usize;
         others &= others - 1;
         let cache = &CACHE[i];
-        if let Some(block) = cache.pop(i, class, &mut lock(&cache.lists), false) {
+        if let Some(block) = cache
+            .lists
+            .remote(|lists| cache.pop(i, class, lists, false))
+        {
             return Some(block);
         }
     }
@@ -1014,7 +1061,7 @@ fn unsent_reserve(limit: i64, mine: usize) -> i64 {
 struct Cache {
     /// A thread has it.
     taken: AtomicBool,
-    lists: Mutex<[Free; CLASSES]>,
+    lists: Biased<[Free; CLASSES]>,
     /// Bytes made of the blocks in it, written under the lock.
     bytes: AtomicI64,
     /// What of them [`CACHED`] counts, under the lock.
@@ -1044,7 +1091,10 @@ impl Cache {
     /// now: the chains of blocks to give back, per class, out of the lists
     /// (the caller gives them back after the lock).
     fn decay(&self, i: usize) -> Option<[usize; CLASSES]> {
-        let mut lists = try_lock(&self.lists)?;
+        self.lists.try_remote(|lists| self.decay_lists(i, lists))
+    }
+
+    fn decay_lists(&self, i: usize, lists: &mut [Free; CLASSES]) -> [usize; CLASSES] {
         let mut chains = [0usize; CLASSES];
         let mut made = 0;
         for (class, free) in lists.iter_mut().enumerate() {
@@ -1057,14 +1107,17 @@ impl Cache {
             }
         }
         self.add(-made, true, limit_bytes());
-        Some(chains)
+        chains
     }
 
     /// Every list of this cache (number `i`), taken out under its lock,
     /// unmarked and no longer counted.
     fn drain(&self, i: usize) -> [Free; CLASSES] {
-        let mut lists = lock(&self.lists);
-        let out = std::mem::replace(&mut *lists, [Free::EMPTY; CLASSES]);
+        self.lists.remote(|lists| self.drain_lists(i, lists))
+    }
+
+    fn drain_lists(&self, i: usize, lists: &mut [Free; CLASSES]) -> [Free; CLASSES] {
+        let out = std::mem::replace(lists, [Free::EMPTY; CLASSES]);
         for has in &CACHE_HAS {
             has.fetch_and(!(1 << i), Relaxed);
         }
@@ -1097,7 +1150,7 @@ impl Cache {
 static CACHE: [Cache; CACHES] = [const {
     Cache {
         taken: AtomicBool::new(false),
-        lists: Mutex::new([Free::EMPTY; CLASSES]),
+        lists: Biased::new([Free::EMPTY; CLASSES]),
         bytes: AtomicI64::new(0),
         counted: AtomicI64::new(0),
         rounding: AtomicI64::new(0),
@@ -1151,6 +1204,7 @@ fn my_cache() -> Option<(usize, &'static Cache)> {
                             .is_ok()
                     })
                 {
+                    CACHE[i].lists.adopt();
                     TAKEN_CACHES.fetch_add(1, Relaxed);
                     slot.set(i);
                 }
@@ -1177,7 +1231,8 @@ fn leave_cache() {
     let limit = limit_bytes();
     for class in 0..CLASSES {
         loop {
-            let popped = cache.pop(i, class, &mut lock(&cache.lists), false);
+            // SAFETY: the calling thread had this cache, and has it still.
+            let popped = unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, false)) };
             let Some(block) = popped else {
                 break;
             };
@@ -1187,8 +1242,8 @@ fn leave_cache() {
     }
     {
         // What the steps had not sent.
-        let _lists = lock(&cache.lists);
-        cache.add(0, true, limit);
+        // SAFETY: as above.
+        unsafe { cache.lists.own(|_| cache.add(0, true, limit)) };
     }
     TAKEN_CACHES.fetch_sub(1, Relaxed);
     cache.taken.store(false, Release);
@@ -1373,7 +1428,7 @@ mod tests {
                 s.spawn(move || {
                     // No cache: the storm goes by the parts.
                     flush_thread();
-                    for round in 0..200 {
+                    for round in 0..if cfg!(miri) { 6 } else { 200 } {
                         // SAFETY: nonzero sizes; each block given back as taken.
                         let held: Vec<*mut u8> = (0..1 + (t + round) % 3)
                             .map(|_| unsafe { Hold.alloc(layout) })
@@ -1407,7 +1462,7 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 std::thread::spawn(move || {
-                    for round in 0..200 {
+                    for round in 0..if cfg!(miri) { 6 } else { 200 } {
                         // SAFETY: nonzero sizes; each block given back as taken.
                         let held: Vec<*mut u8> = (0..1 + (t + round) % 3)
                             .map(|_| unsafe { Hold.alloc(layout) })
@@ -1418,7 +1473,7 @@ mod tests {
                         }
                     }
                     let (i, cache) = my_cache().expect("a cache");
-                    let has = lock(&cache.lists)[c].len > 0;
+                    let has = cache.lists.remote(|lists| lists[c].len) > 0;
                     // A list with a block is marked (a mark may be stale).
                     assert!(
                         !has || CACHE_HAS[c].load(Relaxed) & (1 << i) != 0,
@@ -1449,7 +1504,7 @@ mod tests {
             let first = unsafe { Hold.alloc(layout) };
             // SAFETY: taken just above with this layout.
             unsafe { Hold.dealloc(first, layout) };
-            for _ in 0..1000 {
+            for _ in 0..if cfg!(miri) { 20 } else { 1000 } {
                 // SAFETY: a nonzero size.
                 let b = unsafe { Hold.alloc(layout) };
                 assert_eq!(b, first, "not taken again");
@@ -1535,7 +1590,7 @@ mod tests {
     fn a_release_during_a_threads_end_counts_each_block_once() {
         // A class nothing else here takes.
         let layout = Layout::from_size_align(40_000, 8).unwrap();
-        for _ in 0..500 {
+        for _ in 0..if cfg!(miri) { 3 } else { 500 } {
             let done = std::sync::Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel::<usize>();
             let end = std::sync::Arc::clone(&done);

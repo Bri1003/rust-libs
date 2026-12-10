@@ -1629,6 +1629,10 @@ mod os {
 
     #[cfg(unix)]
     pub fn unmake(at: usize, bytes: usize) -> bool {
+        // Miri has no `madvise`.
+        if cfg!(miri) {
+            return false;
+        }
         // Linux frees at once (`MADV_DONTNEED`); the other unixes take the
         // pages when they need them (`MADV_FREE`).
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1692,7 +1696,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         let class = class_of(500);
         let size = class_size(class);
-        for _ in 0..300 {
+        for _ in 0..if cfg!(miri) { 3 } else { 300 } {
             let out: Vec<usize> =
                 std::thread::spawn(move || (0..300).map(|_| alloc(class) as usize).collect())
                     .join()
@@ -1800,7 +1804,7 @@ mod tests {
         let (a, b) = (class_of(1500), class_of(3000));
         assert!(class_of(1000) != a && class_of(700) != a && class_of(500) != a);
         let per = PAGE / class_size(a);
-        for _ in 0..200 {
+        for _ in 0..if cfg!(miri) { 3 } else { 200 } {
             let (give, take) = std::sync::mpsc::channel::<Vec<usize>>();
             let (done, wait) = std::sync::mpsc::channel::<()>();
             let owner = std::thread::spawn(move || {
@@ -1971,11 +1975,11 @@ mod tests {
                 out
             })
         };
-        for _ in 0..200 {
+        for _ in 0..if cfg!(miri) { 3 } else { 200 } {
             // Orphans: pages with blocks out, their heap ended.
             // Orphans on most pages of a segment, so the two overlap.
             let out: Vec<usize> =
-                std::thread::spawn(move || (0..60 * 127).map(|_| alloc(class) as usize).collect())
+                std::thread::spawn(move || (0..if cfg!(miri) { 5 * 127 } else { 60 * 127 }).map(|_| alloc(class) as usize).collect())
                     .join()
                     .unwrap();
             let go = Arc::new(Barrier::new(2));
@@ -2022,7 +2026,7 @@ mod tests {
     /// has pages its heap never takes.
     #[test]
     fn an_owned_segment_with_free_pages_is_listed() {
-        for _ in 0..20 {
+        for _ in 0..if cfg!(miri) { 3 } else { 20 } {
             std::thread::spawn(|| {
                 HEAP.with(|h| {
                     start(h);
@@ -2067,7 +2071,7 @@ mod tests {
     #[test]
     fn a_decay_takes_back_the_emptied_orphans() {
         let class = class_of(3500);
-        for _ in 0..50 {
+        for _ in 0..if cfg!(miri) { 3 } else { 50 } {
             let out: Vec<usize> =
                 std::thread::spawn(move || (0..40).map(|_| alloc(class) as usize).collect())
                     .join()
