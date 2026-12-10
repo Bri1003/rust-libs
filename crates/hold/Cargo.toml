@@ -1,0 +1,21 @@
+[package]
+name = "hold"
+description = "A global allocator that keeps the large blocks it frees and makes the small ones in pages of its own."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# madvise for the free pages, sysconf for the machine's memory.
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+# VirtualAlloc for segments and reserved classes, GlobalMemoryStatusEx for the machine's memory.
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }
+
+[lints]
+workspace = true
