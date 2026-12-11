@@ -163,12 +163,244 @@ pub(crate) struct State {
     pub(crate) ix: [[u8; 16]; 2],
 }
 
+/// What a block's control fixes, worked out once per control code: which
+/// lanes the endpoint bytes come from, the masks of the prediction, and where
+/// every field lands in the block.
+#[derive(Clone, Default)]
+struct Plan {
+    subsets: u8,
+    /// Per row: the bytes of the reference's endpoints the block builds on.
+    ep_mask: [u64; 3],
+    /// Per row: the endpoint bytes that get a residual.
+    ep: [[EpField; 8]; 3],
+    ep_count: [u8; 3],
+    /// Bits of the two index sets, 0 for a set the mode lacks.
+    ix_bits: [u8; 2],
+    /// Per set: the bits of the reference's indices the block builds on.
+    ix_keep: [u128; 2],
+    /// The bits the mode, partition, rotation and index selection write.
+    header: u128,
+    /// The fields of the state, in the block.
+    puts: Vec<Put>,
+}
+
+/// An endpoint byte of a row and the lane symbol that moves it.
+#[derive(Clone, Copy, Default)]
+struct EpField {
+    col: u8,
+    lane: u8,
+    /// 0 for the E symbol, 1 for O.
+    end: u8,
+    shift: u8,
+}
+
+/// Bits of the state in the block: byte `src` of the flat state (24
+/// endpoint bytes, 16 indices of set 0, 16 of set 1) shifted right by `sh`,
+/// masked, at bit `dst`.
+#[derive(Clone, Copy, Default)]
+struct Put {
+    src: u8,
+    sh: u8,
+    mask: u8,
+    dst: u8,
+}
+
+impl Plan {
+    fn new(c: Control) -> Plan {
+        let mode = usize::from(c.mode);
+        let subsets = c.subsets();
+        let prec = c.precision();
+        let mut plan = Plan {
+            subsets: subsets as u8,
+            ..Plan::default()
+        };
+        for row in 0..subsets {
+            for (ch, &p) in prec.iter().enumerate() {
+                if p == 0 {
+                    continue;
+                }
+                let shift = 8 - u32::from(p);
+                for end in 0..2 {
+                    let col = 2 * ch + end;
+                    plan.ep_mask[row] |= u64::from(0xFFu8 << shift) << (8 * col);
+                    if let Some(lane) = endpoint_lane(subsets, row, ch) {
+                        plan.ep[row][usize::from(plan.ep_count[row])] = EpField {
+                            col: col as u8,
+                            lane: lane as u8,
+                            end: end as u8,
+                            shift: shift as u8,
+                        };
+                        plan.ep_count[row] += 1;
+                    }
+                }
+            }
+        }
+        let bits = INDEX_BITS[mode];
+        for (set, &b) in bits.iter().enumerate() {
+            if b != 0 {
+                let keep = (0xF << (4 - b)) & 0xF;
+                plan.ix_bits[set] = b;
+                plan.ix_keep[set] = u128::from_le_bytes([keep; 16]);
+            }
+        }
+
+        // Where the fields go, in the order the format writes them.
+        let mut at = 0u32;
+        let mut put_const = |plan: &mut Plan, value: u32, n: u32| {
+            plan.header |= (u128::from(value) & ((1u128 << n) - 1)) << at;
+            at += n;
+        };
+        put_const(&mut plan, 1 << mode, mode as u32 + 1);
+        put_const(
+            &mut plan,
+            u32::from(c.partition),
+            u32::from(PARTITION_BITS[mode]),
+        );
+        if mode == 4 || mode == 5 {
+            put_const(&mut plan, u32::from(c.rotation), 2);
+        }
+        if mode == 4 {
+            put_const(&mut plan, u32::from(c.index_selection), 1);
+        }
+        let mut put = |plan: &mut Plan, src: usize, sh: u32, n: u32| {
+            if n > 0 && at < 128 {
+                plan.puts.push(Put {
+                    src: src as u8,
+                    sh: sh as u8,
+                    mask: ((1u32 << n) - 1) as u8,
+                    dst: at as u8,
+                });
+            }
+            at += n;
+        };
+        for ch in channel_order(c.rotation) {
+            let p = u32::from(prec[ch]);
+            if p == 0 {
+                continue;
+            }
+            // Red's lowest bit is the p-bit, written after the colours.
+            let drop = u32::from(ch == 0 && c.has_pbits());
+            for e in 0..2 * subsets {
+                put(
+                    &mut plan,
+                    e / 2 * 8 + 2 * ch + e % 2,
+                    8 - p + drop,
+                    p - drop,
+                );
+            }
+        }
+        let p0 = u32::from(prec[0]);
+        if mode == 1 {
+            // One p-bit shared by the two endpoints of a subset.
+            for row in 0..subsets {
+                put(&mut plan, row * 8, 8 - p0, 1);
+            }
+        } else if c.has_pbits() {
+            for e in 0..2 * subsets {
+                put(&mut plan, e / 2 * 8 + e % 2, 8 - p0, 1);
+            }
+        }
+        let anchors = c.anchors();
+        let mut set = |plan: &mut Plan, s: usize| {
+            let b = u32::from(bits[s]);
+            for p in 0..16 {
+                let anchor = u32::from(anchors >> p & 1);
+                put(plan, 24 + 16 * s + p, 4 - b, b - anchor);
+            }
+        };
+        match mode {
+            4 => {
+                set(&mut plan, 1);
+                set(&mut plan, 0);
+            }
+            5 => {
+                set(&mut plan, 0);
+                set(&mut plan, 1);
+            }
+            _ => set(&mut plan, 0),
+        }
+        plan
+    }
+}
+
 /// The constant tables of BC7.
 pub(crate) struct Tables {
     /// Control code to control; `None` for the codes the format does not use.
-    pub(crate) control: Vec<Option<Control>>,
+    control: Vec<Option<Control>>,
+    plans: Vec<Plan>,
     /// Dictionary entry k stands for the block -1 - k.
-    pub(crate) dictionary: Vec<State>,
+    dictionary: Vec<State>,
+}
+
+impl Tables {
+    pub(crate) fn new(control: Vec<Option<Control>>, dictionary: Vec<State>) -> Tables {
+        let plans = control
+            .iter()
+            .map(|c| c.map_or_else(Plan::default, Plan::new))
+            .collect();
+        Tables {
+            control,
+            plans,
+            dictionary,
+        }
+    }
+}
+
+/// The residual of an endpoint byte for each lane symbol: the zigzag value
+/// at the position of the field's lowest bit.
+const EP_LUT: [[u8; 256]; 8] = {
+    let mut t = [[0u8; 256]; 8];
+    let mut shift = 0;
+    while shift < 8 {
+        let mut v = 0;
+        while v < 256 {
+            let z = (v >> 1) as i32 ^ -((v & 1) as i32);
+            t[shift][v] = (z << shift) as u8;
+            v += 1;
+        }
+        shift += 1;
+    }
+    t
+};
+
+const fn ix_residual(code: usize, bi: usize) -> u16 {
+    let z = (code >> 1) as i32 ^ -((code & 1) as i32);
+    ((z << (2 - bi)) & 0xF) as u16
+}
+
+/// The two residuals of an index symbol, left pixel in the low byte, for
+/// indices of 2, 3 and 4 bits, and for the rows 0-2 and the row 3.
+const IX_LUT: [[[u16; 256]; 2]; 3] = {
+    let mut t = [[[0u16; 256]; 2]; 3];
+    let mut bi = 0;
+    while bi < 3 {
+        let mut row3 = 0;
+        while row3 < 2 {
+            let mut sym = 0;
+            while sym < 256 {
+                let (mut even, mut odd) = (0usize, 0usize);
+                let mut i = 0;
+                while i < 4 {
+                    even |= (sym >> (2 * i) & 1) << i;
+                    odd |= (sym >> (2 * i + 1) & 1) << i;
+                    i += 1;
+                }
+                let (left, right) = if row3 == 0 { (odd, even) } else { (even, odd) };
+                t[bi][row3][sym] = ix_residual(left, bi) | ix_residual(right, bi) << 8;
+                sym += 1;
+            }
+            row3 += 1;
+        }
+        bi += 1;
+    }
+    t
+};
+
+/// Bytewise addition modulo 256.
+#[inline]
+fn add_bytes(a: u64, b: u64) -> u64 {
+    const LOW: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    ((a & LOW) + (b & LOW)) ^ ((a ^ b) & !LOW)
 }
 
 /// The control code of a block: lane 15's E in its low 5 bits, O's 4 above.
@@ -201,9 +433,13 @@ fn endpoint_lane(subsets: usize, row: usize, ch: usize) -> Option<usize> {
     }
 }
 
-/// The residual a 4-bit index symbol half carries, as a top-aligned nibble.
-fn index_residual(code: u8, bits: u32) -> u8 {
-    ((format::unzigzag(code) << (4 - bits)) & 0xF) as u8
+/// The channel each stored position holds: a rotation swaps alpha with one.
+fn channel_order(rotation: u8) -> [usize; 4] {
+    let mut o = [0, 1, 2, 3];
+    if rotation != 0 {
+        o.swap(3, usize::from(rotation) - 1);
+    }
+    o
 }
 
 /// Rebuilds the blocks of `out`. Every control must exist (see [`validate`]).
@@ -215,12 +451,11 @@ pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
     let zero = State::default();
     for (i, block) in out.chunks_exact_mut(16).enumerate() {
         let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
-        let eo = |lane: usize, h: usize| if h == 0 { even[lane] } else { odd[lane] };
         let (er, xr) = format::references(
-            format::interleave(eo(0, 0), eo(0, 1)),
-            format::interleave(eo(1, 0), eo(1, 1)),
+            format::interleave(even[0], odd[0]),
+            format::interleave(even[1], odd[1]),
         );
-        let c = t.control[control_code(eo(15, 0), eo(15, 1))].expect("validated");
+        let plan = &t.plans[control_code(even[15], odd[15])];
         let e = if er == 0 {
             &zero
         } else {
@@ -231,135 +466,305 @@ pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
         } else {
             &ring[i.wrapping_sub(xr) & 255]
         };
-        let subsets = c.subsets();
-        let prec = c.precision();
+        let subsets = usize::from(plan.subsets);
+        let common = subsets.min(usize::from(e.subsets));
         let mut st = State {
-            subsets: subsets as u8,
+            subsets: plan.subsets,
             ..State::default()
         };
-        let common = subsets.min(usize::from(e.subsets));
         for row in 0..subsets {
+            // A subset the reference lacks is predicted from its subset 0.
             let from = if row < common { row } else { 0 };
-            for (ch, &p) in prec.iter().enumerate() {
-                if p == 0 {
-                    continue;
-                }
-                let shift = 8 - u32::from(p);
-                let lane = endpoint_lane(subsets, row, ch);
-                for end in 0..2 {
-                    let col = 2 * ch + end;
-                    let base = e.ep[from][col] & (0xFF << shift);
-                    let res =
-                        lane.map_or(0, |lane| (format::unzigzag(eo(lane, end)) << shift) as u8);
-                    st.ep[row][col] = base.wrapping_add(res);
-                }
+            let mut res = 0u64;
+            for f in &plan.ep[row][..usize::from(plan.ep_count[row])] {
+                let lane = usize::from(f.lane);
+                let sym = if f.end == 0 { even[lane] } else { odd[lane] };
+                res |= u64::from(EP_LUT[usize::from(f.shift)][usize::from(sym)])
+                    << (8 * u32::from(f.col));
             }
+            let base = u64::from_le_bytes(e.ep[from]) & plan.ep_mask[row];
+            st.ep[row] = add_bytes(base, res).to_le_bytes();
         }
-        for set in 0..2 {
-            let b = u32::from(INDEX_BITS[usize::from(c.mode)][set]);
+        for (set, lanes) in INDEX_LANES.iter().enumerate() {
+            let b = usize::from(plan.ix_bits[set]);
             if b == 0 {
                 continue;
             }
-            let keep = (0xF << (4 - b)) & 0xF;
-            for (row, &lane) in INDEX_LANES[set].iter().enumerate() {
-                for half in 0..2 {
-                    let (even, odd) = format::deinterleave(eo(lane, half));
-                    let (left, right) = if row < 3 { (odd, even) } else { (even, odd) };
-                    for (h, code) in [left, right].into_iter().enumerate() {
-                        let p = 4 * row + 2 * half + h;
-                        let base = x.ix[set][p] & keep;
-                        st.ix[set][p] = base.wrapping_add(index_residual(code, b)) & 0xF;
-                    }
-                }
+            let lut = &IX_LUT[b - 2];
+            let mut res = [0u16; 8];
+            for (row, &lane) in lanes.iter().enumerate() {
+                let lut = &lut[usize::from(row == 3)];
+                res[2 * row] = lut[usize::from(even[lane])];
+                res[2 * row + 1] = lut[usize::from(odd[lane])];
             }
+            let res =
+                u128::from_le_bytes(std::array::from_fn(|k| (res[k / 2] >> (8 * (k % 2))) as u8));
+            let base = u128::from_le_bytes(x.ix[set]) & plan.ix_keep[set];
+            st.ix[set] = ((base + res) & NIBBLES).to_le_bytes();
         }
-        pack(c, &st, block);
+        pack(plan, &st, block);
         ring[i & 255] = st;
     }
 }
 
-/// Little-endian bit writer for one 128-bit block.
-struct Bits {
-    v: u128,
-    at: u32,
-}
-
-impl Bits {
-    fn put(&mut self, value: u32, n: u32) {
-        if n > 0 && self.at < 128 {
-            self.v |= (u128::from(value) & ((1u128 << n) - 1)) << self.at;
-        }
-        self.at += n;
-    }
-}
-
-/// The channel each stored position holds: a rotation swaps alpha with one.
-fn channel_order(rotation: u8) -> [usize; 4] {
-    let mut o = [0, 1, 2, 3];
-    if rotation != 0 {
-        o.swap(3, usize::from(rotation) - 1);
-    }
-    o
-}
+/// The low four bits of every byte.
+const NIBBLES: u128 = u128::from_le_bytes([0x0F; 16]);
 
 /// A state as BC7 block bytes.
-fn pack(c: Control, st: &State, out: &mut [u8]) {
-    let mode = u32::from(c.mode);
-    let subsets = c.subsets();
-    let prec = c.precision();
-    let mut w = Bits { v: 0, at: 0 };
-    w.put(1 << mode, mode + 1);
-    w.put(
-        u32::from(c.partition),
-        u32::from(PARTITION_BITS[usize::from(c.mode)]),
-    );
-    if mode == 4 || mode == 5 {
-        w.put(u32::from(c.rotation), 2);
+#[inline]
+fn pack(plan: &Plan, st: &State, out: &mut [u8]) {
+    let mut flat = [0u8; 56];
+    flat[..24].copy_from_slice(st.ep.as_flattened());
+    flat[24..].copy_from_slice(st.ix.as_flattened());
+    let mut v = plan.header;
+    for p in &plan.puts {
+        v |= u128::from((flat[usize::from(p.src)] >> p.sh) & p.mask) << p.dst;
     }
-    if mode == 4 {
-        w.put(u32::from(c.index_selection), 1);
+    out[..16].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod reference {
+    //! The straightforward rebuild, field by field, that `assemble` is held to.
+    use super::*;
+
+    /// The residual a 4-bit index symbol half carries, as a top-aligned nibble.
+    fn index_residual(code: u8, bits: u32) -> u8 {
+        ((format::unzigzag(code) << (4 - bits)) & 0xF) as u8
     }
-    let field = |row: usize, col: usize, p: u8| u32::from(st.ep[row][col] >> (8 - p));
-    for ch in channel_order(c.rotation) {
-        let p = prec[ch];
-        if p == 0 {
-            continue;
+
+    /// Rebuilds the blocks of `out`. Every control must exist (see [`validate`]).
+    pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
+        let mut ring = [State::default(); 256];
+        for (k, st) in t.dictionary.iter().enumerate() {
+            ring[255 - k] = *st;
         }
-        // Red's lowest bit is the p-bit, written after the colours.
-        let drop = u32::from(ch == 0 && c.has_pbits());
-        for e in 0..2 * subsets {
-            w.put(field(e / 2, 2 * ch + e % 2, p) >> drop, u32::from(p) - drop);
+        let zero = State::default();
+        for (i, block) in out.chunks_exact_mut(16).enumerate() {
+            let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
+            let eo = |lane: usize, h: usize| if h == 0 { even[lane] } else { odd[lane] };
+            let (er, xr) = format::references(
+                format::interleave(eo(0, 0), eo(0, 1)),
+                format::interleave(eo(1, 0), eo(1, 1)),
+            );
+            let c = t.control[control_code(eo(15, 0), eo(15, 1))].expect("validated");
+            let e = if er == 0 {
+                &zero
+            } else {
+                &ring[i.wrapping_sub(er) & 255]
+            };
+            let x = if xr == 0 {
+                &zero
+            } else {
+                &ring[i.wrapping_sub(xr) & 255]
+            };
+            let subsets = c.subsets();
+            let prec = c.precision();
+            let mut st = State {
+                subsets: subsets as u8,
+                ..State::default()
+            };
+            let common = subsets.min(usize::from(e.subsets));
+            for row in 0..subsets {
+                let from = if row < common { row } else { 0 };
+                for (ch, &p) in prec.iter().enumerate() {
+                    if p == 0 {
+                        continue;
+                    }
+                    let shift = 8 - u32::from(p);
+                    let lane = endpoint_lane(subsets, row, ch);
+                    for end in 0..2 {
+                        let col = 2 * ch + end;
+                        let base = e.ep[from][col] & (0xFF << shift);
+                        let res =
+                            lane.map_or(0, |lane| (format::unzigzag(eo(lane, end)) << shift) as u8);
+                        st.ep[row][col] = base.wrapping_add(res);
+                    }
+                }
+            }
+            for set in 0..2 {
+                let b = u32::from(INDEX_BITS[usize::from(c.mode)][set]);
+                if b == 0 {
+                    continue;
+                }
+                let keep = (0xF << (4 - b)) & 0xF;
+                for (row, &lane) in INDEX_LANES[set].iter().enumerate() {
+                    for half in 0..2 {
+                        let (even, odd) = format::deinterleave(eo(lane, half));
+                        let (left, right) = if row < 3 { (odd, even) } else { (even, odd) };
+                        for (h, code) in [left, right].into_iter().enumerate() {
+                            let p = 4 * row + 2 * half + h;
+                            let base = x.ix[set][p] & keep;
+                            st.ix[set][p] = base.wrapping_add(index_residual(code, b)) & 0xF;
+                        }
+                    }
+                }
+            }
+            pack(c, &st, block);
+            ring[i & 255] = st;
         }
     }
-    if mode == 1 {
-        // One p-bit shared by the two endpoints of a subset.
-        for row in 0..subsets {
-            w.put(field(row, 0, prec[0]) & 1, 1);
-        }
-    } else if c.has_pbits() {
-        for e in 0..2 * subsets {
-            w.put(field(e / 2, e % 2, prec[0]) & 1, 1);
+
+    /// Little-endian bit writer for one 128-bit block.
+    struct Bits {
+        v: u128,
+        at: u32,
+    }
+
+    impl Bits {
+        fn put(&mut self, value: u32, n: u32) {
+            if n > 0 && self.at < 128 {
+                self.v |= (u128::from(value) & ((1u128 << n) - 1)) << self.at;
+            }
+            self.at += n;
         }
     }
-    let anchors = c.anchors();
-    let bits = INDEX_BITS[usize::from(c.mode)];
-    let mut set = |s: usize| {
-        let b = u32::from(bits[s]);
-        for p in 0..16 {
-            let anchor = u32::from(anchors >> p & 1);
-            w.put(u32::from(st.ix[s][p] >> (4 - b)), b - anchor);
+
+    /// A state as BC7 block bytes.
+    fn pack(c: Control, st: &State, out: &mut [u8]) {
+        let mode = u32::from(c.mode);
+        let subsets = c.subsets();
+        let prec = c.precision();
+        let mut w = Bits { v: 0, at: 0 };
+        w.put(1 << mode, mode + 1);
+        w.put(
+            u32::from(c.partition),
+            u32::from(PARTITION_BITS[usize::from(c.mode)]),
+        );
+        if mode == 4 || mode == 5 {
+            w.put(u32::from(c.rotation), 2);
         }
-    };
-    match mode {
-        4 => {
-            set(1);
-            set(0);
+        if mode == 4 {
+            w.put(u32::from(c.index_selection), 1);
         }
-        5 => {
-            set(0);
-            set(1);
+        let field = |row: usize, col: usize, p: u8| u32::from(st.ep[row][col] >> (8 - p));
+        for ch in channel_order(c.rotation) {
+            let p = prec[ch];
+            if p == 0 {
+                continue;
+            }
+            // Red's lowest bit is the p-bit, written after the colours.
+            let drop = u32::from(ch == 0 && c.has_pbits());
+            for e in 0..2 * subsets {
+                w.put(field(e / 2, 2 * ch + e % 2, p) >> drop, u32::from(p) - drop);
+            }
         }
-        _ => set(0),
+        if mode == 1 {
+            // One p-bit shared by the two endpoints of a subset.
+            for row in 0..subsets {
+                w.put(field(row, 0, prec[0]) & 1, 1);
+            }
+        } else if c.has_pbits() {
+            for e in 0..2 * subsets {
+                w.put(field(e / 2, e % 2, prec[0]) & 1, 1);
+            }
+        }
+        let anchors = c.anchors();
+        let bits = INDEX_BITS[usize::from(c.mode)];
+        let mut set = |s: usize| {
+            let b = u32::from(bits[s]);
+            for p in 0..16 {
+                let anchor = u32::from(anchors >> p & 1);
+                w.put(u32::from(st.ix[s][p] >> (4 - b)), b - anchor);
+            }
+        };
+        match mode {
+            4 => {
+                set(1);
+                set(0);
+            }
+            5 => {
+                set(0);
+                set(1);
+            }
+            _ => set(0),
+        }
+        out[..16].copy_from_slice(&w.v.to_le_bytes());
     }
-    out[..16].copy_from_slice(&w.v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    /// Every control a BC7 header can hold, on the codes from 0 up.
+    fn all_controls() -> Vec<Option<Control>> {
+        let mut control = Vec::new();
+        for mode in 0..8u8 {
+            for partition in 0..1u16 << PARTITION_BITS[usize::from(mode)] {
+                for rotation in 0..4 {
+                    for index_selection in 0..2 {
+                        let c = Control {
+                            mode,
+                            partition: partition as u8,
+                            rotation,
+                            index_selection,
+                        };
+                        if Control::from_word(c.word()) == Some(c) {
+                            control.push(Some(c));
+                        }
+                    }
+                }
+            }
+        }
+        control.resize(512, None);
+        control
+    }
+
+    fn random_state(r: &mut Rng) -> State {
+        State {
+            subsets: 1 + (r.next() % 3) as u8,
+            ep: std::array::from_fn(|_| std::array::from_fn(|_| r.next() as u8)),
+            ix: std::array::from_fn(|_| std::array::from_fn(|_| r.next() as u8 & 0xF)),
+        }
+    }
+
+    #[test]
+    fn the_plans_rebuild_what_the_field_by_field_code_does() {
+        let controls = all_controls();
+        assert_eq!(controls.iter().flatten().count(), 285);
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..6 {
+            let dictionary = (0..255).map(|_| random_state(&mut r)).collect();
+            let t = Tables::new(controls.clone(), dictionary);
+            let blocks = 3000;
+            let mut data = vec![0u8; blocks * 32];
+            for b in data.iter_mut() {
+                *b = r.next() as u8;
+            }
+            for block in 0..blocks {
+                // References that reach the zero state, the chunk and the dictionary.
+                let code = (r.next() % 285) as usize;
+                data[block * 32 + 15] = (code & 31) as u8;
+                data[block * 32 + 16 + 15] = (code >> 5) as u8;
+                if round % 2 == 1 {
+                    for lane in 0..2 {
+                        data[block * 32 + lane] &= 0x0F;
+                        data[block * 32 + 16 + lane] &= 0x03;
+                    }
+                }
+            }
+            let rec = Records::new(&data);
+            let (mut fast, mut slow) = (vec![0u8; blocks * 16], vec![0u8; blocks * 16]);
+            assemble(&rec, &t, &mut fast);
+            reference::assemble(&rec, &t, &mut slow);
+            let first = fast.iter().zip(&slow).position(|(a, b)| a != b);
+            assert!(
+                first.is_none(),
+                "round {round}: block {:?} differs",
+                first.map(|k| k / 16)
+            );
+        }
+    }
 }

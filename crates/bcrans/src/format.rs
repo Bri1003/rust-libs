@@ -109,6 +109,7 @@ pub(crate) fn interleave(even: u8, odd: u8) -> u8 {
 }
 
 /// A byte split back into its even-bit and odd-bit nibbles.
+#[cfg(test)]
 #[inline]
 pub(crate) fn deinterleave(b: u8) -> (u8, u8) {
     let gather = |v: u8| {

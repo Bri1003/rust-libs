@@ -180,10 +180,7 @@ impl Tables {
             models: ModelSet::new(&models),
             bc1,
             bcn,
-            bc7: bc7::Tables {
-                control,
-                dictionary,
-            },
+            bc7: bc7::Tables::new(control, dictionary),
         })
     }
 }
