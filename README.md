@@ -13,7 +13,7 @@ tag.
 
 ```toml
 [dependencies]
-hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.2.0" }
+hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.3.0" }
 ```
 
 Each crate is versioned on its own; its tags are named

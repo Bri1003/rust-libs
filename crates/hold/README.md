@@ -11,9 +11,10 @@ cache per thread, then 16 shared shards), and serves blocks under 4 KiB from
 per-thread pages on the plan of mimalloc. The large blocks it holds free are
 bounded (a 32nd of the machine's memory, 64-384 MiB), and what stays unused
 for a whole period (10 s, or a number of ticks of your own clock) goes back
-to the system. With the limit full, the blocks nobody took for a hundredth of
-the period (100 ms) give their place to the ones being freed, so the limit
-holds what the program uses now.
+to the system. With the limit full, blocks nobody took for a hundredth of
+the period (100 ms) give their place to the ones being freed, about as many
+bytes as are needed or an eighth of the limit at a time, so the limit holds
+what the program uses now.
 
 ```rust
 #[global_allocator]
@@ -28,38 +29,58 @@ large blocks back.
 A process that ends its other threads where they are on the way out
 (`TerminateThread`) calls `process_exiting` first, from the thread that goes
 on: a thread ended inside the allocator leaves a lock taken for ever. From
-then on hold waits for nothing, frees are ignored and new blocks are pages of
-their own from the system. A thread ended that way at any other time is not
-covered.
+then on hold waits for nothing: frees are ignored and new blocks come from new
+pages of the system (small ones share them). The memory is not given back: the
+call is for a process about to end, and a thread ended that way at any other
+time is not covered.
 
 ## Measurements
 
 `cargo bench -p hold` runs Hold, mimalloc and the system allocator on the
 same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
-9800X3D, median of 7 runs, with other builds loading the machine: compare
-the allocators within a row, not the times with those of another run.
+9800X3D, 32 GB, median of 7 runs, machine otherwise idle.
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 8.3 | 7.6 | 34.1 | 1 / 3 / 1 |
-| `small-churn` | 19.5 | 21.5 | 75.4 | 5 / 6 / 2 |
-| `medium-churn` | 79.6 | 85.8 | 1183.3 | 38 / 57 / 5 |
-| `large-reuse` | 261.9 | 251.2 | 350.8 | 1 / 7 / 1 |
-| `large-staggered` | 36.6 | 34.6 | 116.6 | 1 / 7 / 1 |
-| `large-vary` | 2243.4 | 2493.7 | 157109.8 | 3 / 4 / 1 |
-| `realloc-large` | 24569.1 | 44451.9 | 212383.6 | 29 / 30 / 2 |
-| `mt-churn` | 1.5 | 1.7 | 5.9 | 36 / 47 / 4 |
-| `cross-thread` | 4.2 | 4 | 10.7 | 16 / 18 / 4 |
-| `larson` | 2.3 | 2.6 | 6.6 | 37 / 55 / 10 |
-| `thread-turnover` | 802.7 | 854.7 | 869.9 | 1 / 3 / 1 |
-| `realloc-grow` | 1099.1 | 1369 | 12358.1 | 3 / 18 / 2 |
-| `burst` | 22.7 | 28.2 | 298.4 | 14 / 61 / 14 |
+| `small-pair` | 3.8 | 3.7 | 19.9 | 1 / 3 / 1 |
+| `small-churn` | 11.2 | 13.3 | 41.7 | 5 / 6 / 2 |
+| `medium-churn` | 49.2 | 61.7 | 695.7 | 38 / 57 / 5 |
+| `large-reuse` | 267.1 | 216.0 | 256.4 | 1 / 7 / 1 |
+| `large-staggered` | 22.1 | 22.7 | 78.1 | 1 / 7 / 1 |
+| `large-vary` | 1749.3 | 1902.5 | 113784.6 | 3 / 4 / 1 |
+| `realloc-large` | 17181.3 | 29941.2 | 137291.4 | 29 / 30 / 3 |
+| `mt-churn` | 1.3 | 1.5 | 5.0 | 36 / 47 / 6 |
+| `cross-thread` | 3.5 | 3.3 | 7.9 | 15 / 17 / 4 |
+| `larson` | 1.7 | 1.9 | 5.2 | 38 / 32 / 10 |
+| `thread-turnover` | 450.3 | 440.3 | 511.3 | 1 / 3 / 1 |
+| `realloc-grow` | 837.2 | 992.4 | 7562.0 | 3 / 18 / 2 |
+| `burst` | 13.9 | 15.4 | 170.9 | 14 / 61 / 14 |
 
-`large-reuse` writes a byte of each block every 4 KiB exactly, so all its
-writes fall in one set of the first cache, and there Hold is behind. The
-same case with the writes 4160 bytes apart is `large-staggered`, where it is
-not; why the first costs Hold more than mimalloc was not found. Nothing was
-measured on Linux or macOS.
+`large-reuse` is the case of the table where Hold is behind. It writes a byte
+of each block every 4 KiB exactly, so all its writes fall in one set of the
+first cache. Writing to one block costs the same whoever gave it (Hold,
+mimalloc, the system or `VirtualAlloc`), and a take and a give back with no
+write costs Hold 17 ns against mimalloc's 14 up to 224 KiB (22 against 14
+from 300 KiB; from 1 MiB mimalloc takes about 200). What is left moves with
+the addresses the blocks get: in a second harness with the same loop Hold came
+out ahead (about 250 ns against 300). With the writes 4160 bytes apart
+(`large-staggered`) the two are level.
+
+### A whole program
+
+A program that translates shaders on 8 threads (about 90 s of wall time and
+720 s of CPU, most of its memory in large blocks that come and go), same
+machine, medians of 5 runs of each build, taking turns:
+
+| Allocator | Wall s | Peak working set MB | Peak commit MB | Page faults |
+| --- | --- | --- | --- | --- |
+| mimalloc | 91.4 | 1618 | 1783 | 5.7 million |
+| hold 0.2.0 | 91.1 | 1762 | 1896 | 3.3 million |
+| hold 0.3.0 | 90.8 | 1553 | 1681 | 2.5 million |
+
+The time does not change: that work is not bound by its allocator. Nothing
+was measured on Linux or macOS, or on a program where a stall of one frame
+matters.
 
 ## Unsafe and limits
 
@@ -95,6 +116,12 @@ measured on Linux or macOS.
 - On Windows each large block from 256 KiB commits one page more, where it
   keeps the count of its pages: `held`, `rounding` and the limit do not see
   it.
+- With the limit full, blocks unused for a hundredth of the period are given
+  up for the ones being freed. A program with more than the limit between
+  phases that take turns more slowly than that makes some of its blocks anew
+  at each turn, up to an eighth of the limit at a step. With a clock of your
+  own (`advance_ticks`), a step comes 12 ticks after the last at the earliest,
+  however fast the ticks are.
 - State is process-wide: the limits, the decay period and the counters are
   shared by every thread. Up to 64 threads have a cache of large blocks of
   their own; the others go by the shared shards.
