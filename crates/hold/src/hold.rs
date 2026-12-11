@@ -25,8 +25,8 @@
 //!   of the machine's memory between a floor and a ceiling, unless
 //!   [`set_hold_limit`] says otherwise). When a freed block does not fit,
 //!   held blocks nobody took for a hundredth of the decay period make room
-//!   for it, about as many bytes as it needs or an eighth of the limit at a
-//!   time; with none, it goes back to the system.
+//!   for it, up to an eighth of the limit at a time (more for a block larger
+//!   than that); with none, it goes back to the system.
 //!   [`held`] says how many bytes the process holds this way, so an account
 //!   of the process's memory still adds up, and [`release`] gives them all
 //!   back. They also decay, once per period ([`DECAY`], or
@@ -432,14 +432,26 @@ pub fn set_decay(every: Duration) {
 /// decay period make room (10 s: 100 ms; [`DECAY_TICKS`]: 12 ticks).
 const ROOM_SHARE: u64 = 100;
 
-/// A step for room gives back about this share of the limit at most, or the
-/// block it makes room for if that is more: so two phases of a program that
-/// take turns do not empty each other.
+/// A step for room gives back this share of the limit, or the size of the
+/// block it makes room for if that is more, and the last block it takes can
+/// pass it: so two phases of a program that take turns do not empty each
+/// other. The smallest classes go first, whatever their age.
 const ROOM_BYTES_SHARE: usize = 8;
 
 /// When a step was last made for room, in ns of [`clock_ns`] and in ticks.
 static LAST_ROOM_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_ROOM_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `every` has passed on `clock` since the step `last` records, which
+/// it then records: one winner a period. `last` is read before the clock: a
+/// time read first could be older than another thread's record, and the
+/// difference would wrap round.
+fn step_due(last: &AtomicU64, every: u64, clock: impl FnOnce() -> u64) -> bool {
+    let at = last.load(Acquire);
+    let now = clock();
+    // The ticks may wrap round (`advance_ticks` takes any count).
+    now.wrapping_sub(at) >= every && last.compare_exchange(at, now, Release, Relaxed).is_ok()
+}
 
 /// The limit turned a block away: a step of the large blocks' decay now, if
 /// the last one made for room is old enough, so the blocks nobody took since
@@ -451,16 +463,15 @@ static LAST_ROOM_TICKS: AtomicU64 = AtomicU64::new(0);
 /// held.
 #[cold]
 fn make_room(block: usize, limit: i64) -> bool {
-    let (now, every, last) = if ticking() {
-        let every = DECAY_TICKS / ROOM_SHARE;
-        (TICKS.load(Relaxed), every, &LAST_ROOM_TICKS)
+    let due = if ticking() {
+        step_due(&LAST_ROOM_TICKS, DECAY_TICKS / ROOM_SHARE, || {
+            TICKS.load(Relaxed)
+        })
     } else {
         let every = DECAY_NS.load(Relaxed) / ROOM_SHARE;
-        (clock_ns(), every, &LAST_ROOM_NS)
+        step_due(&LAST_ROOM_NS, every, clock_ns)
     };
-    let at = last.load(Relaxed);
-    // The ticks may wrap round (`advance_ticks` takes any count).
-    if now.wrapping_sub(at) < every || last.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
+    if !due {
         return false;
     }
     let share = usize::try_from(limit).unwrap_or(0) / ROOM_BYTES_SHARE;
@@ -1866,6 +1877,21 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    /// Requirement: with several threads, one step for room a period: a
+    /// thread whose time is older than the last step's makes none.
+    #[test]
+    fn a_time_older_than_the_last_step_makes_no_step() {
+        let last = AtomicU64::new(1000);
+        // Another thread's step while this one reads the clock: its time is
+        // later than the one this thread gets.
+        let due = step_due(&last, 10, || {
+            last.store(2000, Relaxed);
+            1500
+        });
+        assert!(!due, "a second step in the same period");
+        assert_eq!(last.load(Relaxed), 2000, "the last step went back");
     }
 
     /// A list of `blocks`, nothing made of them.

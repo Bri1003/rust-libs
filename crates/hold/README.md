@@ -12,9 +12,9 @@ per-thread pages on the plan of mimalloc. The large blocks it holds free are
 bounded (a 32nd of the machine's memory, 64-384 MiB), and what stays unused
 for a whole period (10 s, or a number of ticks of your own clock) goes back
 to the system. With the limit full, blocks nobody took for a hundredth of
-the period (100 ms) give their place to the ones being freed, about as many
-bytes as are needed or an eighth of the limit at a time, so the limit holds
-what the program uses now.
+the period (100 ms) give their place to the ones being freed, up to an eighth
+of the limit at a time (more for a block larger than that), so the limit
+holds what the program uses now.
 
 ```rust
 #[global_allocator]

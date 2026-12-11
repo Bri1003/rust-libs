@@ -1,7 +1,7 @@
-//! Requirement: a block that does not fit makes the unused ones give back
-//! only about as much as it needs, so two phases of a program that take
-//! turns do not empty each other. Its own binary: the limit is the
-//! process's.
+//! Requirement: a block that does not fit makes only a share of the unused
+//! ones give back (an eighth of the limit, or its own size if larger), so two
+//! phases of a program that take turns do not empty each other. Its own
+//! binary: the limit is the process's.
 
 use std::hint::black_box;
 use std::time::Duration;
