@@ -63,19 +63,25 @@ impl Mode {
     }
 }
 
-/// The decoded symbols of a chunk, lane after lane.
-pub(crate) struct Lanes {
+/// The decoded symbols of a chunk: one record of 16 bytes per element, byte
+/// `l` of the record of element `e` being lane `l`'s `e`-th symbol. A block of
+/// 8 bytes is one element, a block of 16 bytes two (E, then O).
+pub(crate) struct Records {
     data: Vec<u8>,
-    stride: usize,
 }
 
-impl Lanes {
-    pub(crate) fn new(data: Vec<u8>, stride: usize) -> Lanes {
-        Lanes { data, stride }
+impl Records {
+    pub(crate) fn new(data: Vec<u8>) -> Records {
+        Records { data }
     }
 
-    pub(crate) fn lane(&self, lane: usize) -> &[u8] {
-        &self.data[lane * self.stride..(lane + 1) * self.stride]
+    pub(crate) fn elements(&self) -> usize {
+        self.data.len() / 16
+    }
+
+    #[inline]
+    pub(crate) fn element(&self, e: usize) -> &[u8; 16] {
+        self.data[e * 16..][..16].try_into().expect("16 bytes")
     }
 }
 

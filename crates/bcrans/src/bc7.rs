@@ -35,7 +35,7 @@
 
 use crate::{
     error::Error,
-    format::{self, Lanes},
+    format::{self, Records},
 };
 
 /// Subsets per mode.
@@ -178,10 +178,10 @@ fn control_code(e: u8, o: u8) -> usize {
 }
 
 /// Checks that every block's control exists, before anything is written.
-pub(crate) fn validate(lanes: &Lanes, t: &Tables) -> Result<(), Error> {
-    let l = lanes.lane(15);
-    for (block, eo) in l.chunks_exact(2).enumerate() {
-        if eo[1] & 16 != 0 || t.control[control_code(eo[0], eo[1])].is_none() {
+pub(crate) fn validate(rec: &Records, t: &Tables) -> Result<(), Error> {
+    for block in 0..rec.elements() / 2 {
+        let (e, o) = (rec.element(2 * block)[15], rec.element(2 * block + 1)[15]);
+        if o & 16 != 0 || t.control[control_code(e, o)].is_none() {
             return Err(Error::Control { block });
         }
     }
@@ -207,15 +207,15 @@ fn index_residual(code: u8, bits: u32) -> u8 {
 }
 
 /// Rebuilds the blocks of `out`. Every control must exist (see [`validate`]).
-pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
-    let l: [&[u8]; 16] = std::array::from_fn(|k| lanes.lane(k));
+pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
     let mut ring = [State::default(); 256];
     for (k, st) in t.dictionary.iter().enumerate() {
         ring[255 - k] = *st;
     }
     let zero = State::default();
     for (i, block) in out.chunks_exact_mut(16).enumerate() {
-        let eo = |lane: usize, h: usize| l[lane][2 * i + h];
+        let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
+        let eo = |lane: usize, h: usize| if h == 0 { even[lane] } else { odd[lane] };
         let (er, xr) = format::references(
             format::interleave(eo(0, 0), eo(0, 1)),
             format::interleave(eo(1, 0), eo(1, 1)),

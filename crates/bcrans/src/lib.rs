@@ -22,16 +22,16 @@
 mod bc1;
 mod bc7;
 mod bcn;
+mod engine;
 mod error;
 mod format;
 mod model;
-mod rans;
 mod table_file;
 
 pub use error::Error;
 pub use table_file::{TABLES_SIZE, Tables};
 
-use format::{Lanes, Mode};
+use format::{Mode, Records};
 
 /// The crate's version. Decoded blocks depend on it and on the tables alone, so
 /// the two can key a cache of them.
@@ -54,20 +54,20 @@ pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(
         });
     }
     let alphabet_bits = mode.alphabet_bits();
-    let mut symbols = vec![0u8; alphabet_bits.len() * target];
-    let consumed = rans::decode(&tables.models, alphabet_bits, target, chunk, &mut symbols)?;
+    let mut symbols = vec![0u8; target * 16];
+    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, &mut symbols)?;
     if chunk[consumed..].iter().any(|&b| b != 0) {
         return Err(Error::TrailingBytes);
     }
-    let lanes = Lanes::new(symbols, target);
+    let records = Records::new(symbols);
     match mode {
-        Mode::Bc1 => bc1::assemble(&lanes, &tables.bc1, out),
-        Mode::Bc3 => bcn::assemble(&lanes, &tables.bcn[0], out),
-        Mode::Bc4 => bcn::assemble(&lanes, &tables.bcn[1], out),
-        Mode::Bc5 => bcn::assemble(&lanes, &tables.bcn[2], out),
+        Mode::Bc1 => bc1::assemble(&records, &tables.bc1, out),
+        Mode::Bc3 => bcn::assemble(&records, &tables.bcn[0], out),
+        Mode::Bc4 => bcn::assemble(&records, &tables.bcn[1], out),
+        Mode::Bc5 => bcn::assemble(&records, &tables.bcn[2], out),
         Mode::Bc7 => {
-            bc7::validate(&lanes, &tables.bc7)?;
-            bc7::assemble(&lanes, &tables.bc7, out);
+            bc7::validate(&records, &tables.bc7)?;
+            bc7::assemble(&records, &tables.bc7, out);
         }
     }
     Ok(())

@@ -1,0 +1,80 @@
+Third-party notices for bcrans
+
+bcrans is licensed MIT OR Apache-2.0 (see the LICENSE files at the root of the
+repository). It owes the following to the work of others.
+
+1. silicon-rans, by Microsoft (MIT)
+   https://github.com/microsoft/silicon-rans
+
+   The lane decoder in src/rans.rs follows the `decoder` module of
+   mdu_minirans.v: the fragment headers, the two-phase state machine, the
+   renormalisation, the reserved slot of the cumulative range, the inverse and
+   forward distributions. No file of silicon-rans is copied and none of its
+   tables is embedded: the segment frequencies of the models are read from the
+   table file the caller supplies, and the rest of a model follows from them.
+
+   MIT License
+
+   Copyright (c) Microsoft Corporation.
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE
+
+2. bcpack-rs, by Ahmet Dedeler (MIT)
+   https://github.com/Ahmet-Dedeler/bcpack-rs
+
+   The source of the format: its specification (docs/BCPACK_SPEC.md) and
+   findings (docs/findings) give the lane layouts, the feeder and the lockstep
+   of the lanes, the references, and the rules by which the symbols rebuild
+   BC1, BC3, BC4, BC5 and BC7 blocks. bcrans is written from that description;
+   no source file of bcpack-rs is copied.
+
+   MIT License
+
+   Copyright (c) 2026 Ahmet Dedeler
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in all
+   copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+3. Microsoft's BC7 format description
+   https://learn.microsoft.com/en-us/windows/win32/direct3d11/bc7-format
+
+   The BC7 block layouts and the anchor indices of its partitions in
+   src/bc7.rs are the public format's.
+
+4. fast-bcpack, by Sergey Aksenov (MIT OR Apache-2.0)
+   https://github.com/SergeAx/fast-bcpack
+
+   A development dependency only: the tests and the benchmark use its
+   synthetic-stream encoder, and check that bcrans decodes what it decodes,
+   byte for byte. None of its code is part of bcrans.

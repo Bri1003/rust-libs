@@ -15,7 +15,7 @@
 //! pixel's position is the same pixel's position in the index reference's
 //! block plus the residual, modulo 4.
 
-use crate::format::{self, Lanes};
+use crate::format::{self, Records};
 
 /// Bits of the endpoint fields R0 G0 B0 R1 G1 B1.
 const WIDTHS: [u32; 6] = [5, 6, 5, 5, 6, 5];
@@ -31,8 +31,7 @@ pub(crate) struct Tables {
     pub(crate) dictionary: Vec<([u8; 6], [u8; 16])>,
 }
 
-pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
-    let l: [&[u8]; 12] = std::array::from_fn(|k| lanes.lane(k));
+pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
     // A reference reaches back at most 255 blocks: a ring of 256. Its slots
     // that no block of the chunk has taken yet hold the dictionary.
     let mut endpoints = [[0u8; 6]; 256];
@@ -42,7 +41,8 @@ pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
         positions[255 - k] = *p;
     }
     for (i, block) in out.chunks_exact_mut(8).enumerate() {
-        let (er, xr) = format::references(l[0][i], l[1][i]);
+        let r = rec.element(i);
+        let (er, xr) = format::references(r[0], r[1]);
         let from = if er == 0 {
             [0; 6]
         } else {
@@ -50,8 +50,7 @@ pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
         };
         let mut e = [0u8; 6];
         for k in 0..6 {
-            e[k] =
-                from[k].wrapping_add(format::unzigzag(l[2 + k][i]) as u8) & ((1 << WIDTHS[k]) - 1);
+            e[k] = from[k].wrapping_add(format::unzigzag(r[2 + k]) as u8) & ((1 << WIDTHS[k]) - 1);
         }
         let reference = if xr == 0 {
             [0; 16]
@@ -60,7 +59,7 @@ pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
         };
         let mut p = [0u8; 16];
         for q in 0..4 {
-            let res = &t.quads[usize::from(l[8 + q][i])];
+            let res = &t.quads[usize::from(r[8 + q])];
             let (ox, oy) = ((q & 1) * 2, (q >> 1) * 2);
             for (k, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
                 let px = 4 * (oy + dy) + ox + dx;

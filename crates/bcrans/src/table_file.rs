@@ -6,7 +6,7 @@ use crate::{
     bc1, bc7,
     bcn::{self, Layout, State as BcnState},
     error::Error,
-    model::{MAX_SEGMENTS, Model},
+    model::{MAX_SEGMENTS, Model, ModelSet},
 };
 
 /// Models in the file: alphabets of 1 to 8 bits, 16 each.
@@ -30,7 +30,7 @@ pub const TABLES_SIZE: usize = MODELS * MAX_SEGMENTS * 2
 /// the BC7 control codes, and the dictionaries that stand in for the blocks
 /// before a chunk. Build it once and share it between threads.
 pub struct Tables {
-    pub(crate) models: Vec<Model>,
+    pub(crate) models: ModelSet,
     pub(crate) bc1: bc1::Tables,
     pub(crate) bcn: [bcn::Tables; 3],
     pub(crate) bc7: bc7::Tables,
@@ -179,7 +179,7 @@ impl Tables {
         }
         debug_assert_eq!(r.at, TABLES_SIZE);
         Ok(Tables {
-            models,
+            models: ModelSet::new(&models),
             bc1,
             bcn,
             bc7: bc7::Tables {

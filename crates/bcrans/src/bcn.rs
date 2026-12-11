@@ -23,7 +23,7 @@
 //! | BC5 | E and O interleaved | lane 2 = red e0 (E), e1 (O); lane 3 = green | lanes 4-7 red, 8-11 green: a lane's E = pixels 4k, 4k + 1, O = 4k + 2, 4k + 3 |
 //! | BC3 | E and O interleaved | lane 2 = alpha e0, e1; lanes 7, 8, 9 = R, G, B of colour 0 (E) and 1 (O) | lanes 3-6 alpha as BC5; lane 10 = quadrants TL (E), TR (O), lane 11 = BL, BR |
 
-use crate::format::{self, Lanes, Mode};
+use crate::format::{self, Mode, Records};
 
 /// Position on the alpha line to BC4 3-bit code.
 const ALPHA_CODE: [u8; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
@@ -99,7 +99,7 @@ pub(crate) struct Tables {
 }
 
 /// A block's references and the residual part of its state.
-fn record(layout: &Layout, l: &[&[u8]], i: usize, t: &Tables) -> (usize, usize, State) {
+fn record(layout: &Layout, rec: &Records, i: usize, t: &Tables) -> (usize, usize, State) {
     let mut st = State::default();
     let pair = |st: &mut State, base: usize, k: usize, sym: u8| {
         let r = t.pairs[usize::from(sym) & 63];
@@ -107,15 +107,17 @@ fn record(layout: &Layout, l: &[&[u8]], i: usize, t: &Tables) -> (usize, usize, 
         st.ix[base + 2 * k + 1] = r[1];
     };
     if layout.mode == Mode::Bc4 {
-        let (e, x) = format::references(l[0][i], l[1][i]);
-        st.ep[0] = format::residual(l[2][i], 8);
-        st.ep[1] = format::residual(l[3][i], 8);
+        let r = rec.element(i);
+        let (e, x) = format::references(r[0], r[1]);
+        st.ep[0] = format::residual(r[2], 8);
+        st.ep[1] = format::residual(r[3], 8);
         for k in 0..8 {
-            pair(&mut st, 0, k, l[4 + k][i]);
+            pair(&mut st, 0, k, r[4 + k]);
         }
         return (e, x, st);
     }
-    let eo = |lane: usize| (l[lane][2 * i], l[lane][2 * i + 1]);
+    let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
+    let eo = |lane: usize| (even[lane], odd[lane]);
     let (d, x) = (eo(0), eo(1));
     let (e, x) = format::references(format::interleave(d.0, d.1), format::interleave(x.0, x.1));
     if layout.mode == Mode::Bc5 {
@@ -190,9 +192,8 @@ fn pack(layout: &Layout, st: &State, out: &mut [u8]) {
     }
 }
 
-pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
+pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
     let layout = t.layout;
-    let l: Vec<&[u8]> = (0..12).map(|k| lanes.lane(k)).collect();
     let block_bytes = layout.mode.block_bytes();
     let mut ring = [State::default(); 256];
     for (k, st) in t.dictionary.iter().enumerate() {
@@ -201,7 +202,7 @@ pub(crate) fn assemble(lanes: &Lanes, t: &Tables, out: &mut [u8]) {
     let zero = State::default();
     let (ne, ni) = (layout.endpoints(), layout.indices());
     for (i, block) in out.chunks_exact_mut(block_bytes).enumerate() {
-        let (er, xr, mut st) = record(layout, &l, i, t);
+        let (er, xr, mut st) = record(layout, rec, i, t);
         let e = if er == 0 {
             &zero
         } else {
