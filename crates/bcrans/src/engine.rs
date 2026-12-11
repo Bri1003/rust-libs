@@ -30,6 +30,10 @@ use crate::{Path, error::Error, model::ModelSet};
 #[cfg(target_arch = "x86_64")]
 use lanes::Lanes;
 
+/// What a machine has moved: position, slots, and the sums of the counters.
+#[cfg(target_arch = "x86_64")]
+type Progress = (usize, u32, u32, u32, u32);
+
 /// How far the lanes are run in vector registers.
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +64,7 @@ fn has_avx2() -> bool {
 #[cfg(target_arch = "x86_64")]
 fn has_avx512() -> bool {
     has_avx2()
+        && is_x86_feature_detected!("bmi2")
         && is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512bw")
         && is_x86_feature_detected!("avx512vl")
@@ -283,35 +288,53 @@ impl<'a> Machine<'a> {
         })
     }
 
-    /// Runs the vector kernel for as long as it may, and the end of the last
-    /// clock it ran as the scalar clock does. Returns the clocks run, and
-    /// whether the lanes moved at all: lanes that cannot move are stuck.
+    /// The lanes' hand-over to a vector kernel, if they are fit for one: the
+    /// lanes, and what the machine had moved before.
     #[cfg(target_arch = "x86_64")]
-    fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
+    fn burst_begin(&mut self, rec: &[u8]) -> Option<(Lanes, Progress)> {
         if self.level == Level::Scalar || !self.burst_ready() {
-            return Ok((0, false));
+            return None;
         }
-        let progress = |m: &Self| {
-            let sum = |r: &Row| r.0[..m.n].iter().fold(0u32, |a, &v| a.wrapping_add(v));
-            (
-                m.pos,
-                m.slots,
-                sum(&m.in_rem),
-                sum(&m.out_rem),
-                sum(&m.written),
-            )
-        };
-        let before = progress(self);
-        let Some(mut lanes) = Lanes::enter(self, rec) else {
-            return Ok((0, false));
-        };
-        let (ran, ended) = match self.level {
+        let before = self.progress();
+        Lanes::enter(self, rec).map(|lanes| (lanes, before))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn progress(&self) -> Progress {
+        let sum = |r: &Row| r.0[..self.n].iter().fold(0u32, |a, &v| a.wrapping_add(v));
+        (
+            self.pos,
+            self.slots,
+            sum(&self.in_rem),
+            sum(&self.out_rem),
+            sum(&self.written),
+        )
+    }
+
+    /// The kernel of the machine's level on its lanes.
+    #[cfg(target_arch = "x86_64")]
+    fn kernel(&self, lanes: &mut Lanes, rec: &mut [u8]) -> (usize, u32) {
+        match self.level {
             // SAFETY: the level is only Avx512 where the CPU has what the
             // kernel enables, and the lanes are in PROC or DRAIN.
-            Level::Avx512 => unsafe { avx512::run(&mut lanes, &self.rows, self.stream, rec) },
+            Level::Avx512 => unsafe { avx512::run(lanes, &self.rows, self.stream, rec) },
             // SAFETY: as above, for AVX2 and POPCNT.
-            _ => unsafe { avx2::run(&mut lanes, &self.rows, self.stream, rec) },
-        };
+            _ => unsafe { avx2::run(lanes, &self.rows, self.stream, rec) },
+        }
+    }
+
+    /// Takes the lanes back from a kernel that ran `ran` clocks, and does
+    /// the end of the last clock as the scalar clock does. Returns the clocks
+    /// run, and whether the lanes moved at all: lanes that cannot move are
+    /// stuck.
+    #[cfg(target_arch = "x86_64")]
+    fn burst_end(
+        &mut self,
+        lanes: Lanes,
+        before: Progress,
+        (ran, ended): (usize, u32),
+        rec: &mut [u8],
+    ) -> Result<(usize, bool), Error> {
         lanes.leave(self, rec);
         if ended != 0 {
             // A lane that has read its last byte, or whose state has run
@@ -321,7 +344,17 @@ impl<'a> Machine<'a> {
             }
             self.release();
         }
-        Ok((ran, ended != 0 || progress(self) != before))
+        Ok((ran, ended != 0 || self.progress() != before))
+    }
+
+    /// Runs the vector kernel for as long as it may.
+    #[cfg(all(test, target_arch = "x86_64"))]
+    fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
+        let Some((mut lanes, before)) = self.burst_begin(rec) else {
+            return Ok((0, false));
+        };
+        let ran = self.kernel(&mut lanes, rec);
+        self.burst_end(lanes, before, ran, rec)
     }
 
     /// The element the lanes are on: lanes whose slot is full have written it.
@@ -457,56 +490,186 @@ impl<'a> Machine<'a> {
     }
 }
 
-/// Decodes `alphabet_bits.len()` lanes of `target` symbols each from
-/// `stream` into `rec`, `target` records of 16 bytes. Returns the bytes of
-/// the stream that the lanes consumed.
+/// A chunk on its way to its records: `alphabet_bits.len()` lanes of `target`
+/// symbols each, from `stream` into `rec`, `target` records of 16 bytes.
 ///
 /// On a path with vector registers the lanes run in them wherever they are in
 /// step; the result is the same on every path.
-pub(crate) fn decode(
-    models: &ModelSet,
-    alphabet_bits: &[u8],
+pub(crate) struct Job<'a> {
+    m: Machine<'a>,
+    rec: Vec<u8>,
     target: usize,
-    stream: &[u8],
-    rec: &mut [u8],
-    path: Path,
-) -> Result<usize, Error> {
-    let n = alphabet_bits.len();
-    assert!(
-        (1..=MAX_LANES).contains(&n) && rec.len() == target * 16,
-        "lanes and records disagree"
-    );
-    // A model is chosen by the alphabet less what a header narrows: it must
-    // stay among the 128 the tables hold.
-    assert!(
-        alphabet_bits.iter().all(|&b| (3..=7).contains(&b)),
-        "alphabets of 3 to 7 bits"
-    );
-    let mut m = Machine::new(models, alphabet_bits, target, stream, path);
-    let mut quiet = 0;
-    loop {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let (ran, moved) = m.burst(rec)?;
-            if moved {
-                quiet = 0;
-            } else if ran > 0 {
-                quiet += 1;
-            }
+    quiet: u32,
+    result: Option<Result<usize, Error>>,
+}
+
+impl<'a> Job<'a> {
+    /// `rec` is the working memory of the job, `target * 16` bytes at least.
+    pub(crate) fn new(
+        models: &'a ModelSet,
+        alphabet_bits: &'a [u8],
+        target: usize,
+        stream: &'a [u8],
+        rec: Vec<u8>,
+        path: Path,
+    ) -> Job<'a> {
+        let n = alphabet_bits.len();
+        assert!(
+            (1..=MAX_LANES).contains(&n) && rec.len() >= target * 16,
+            "lanes and records disagree"
+        );
+        // A model is chosen by the alphabet less what a header narrows: it
+        // must stay among the 128 the tables hold.
+        assert!(
+            alphabet_bits.iter().all(|&b| (3..=7).contains(&b)),
+            "alphabets of 3 to 7 bits"
+        );
+        Job {
+            m: Machine::new(models, alphabet_bits, target, stream, path),
+            rec,
+            target,
+            quiet: 0,
+            result: None,
         }
-        let changed = m.clock(rec)?;
-        if m.finished() {
-            if let Some(lane) = (0..n).find(|&j| !legal_end_state(m.final_state[j])) {
-                return Err(Error::EndState { lane });
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.result.is_some()
+    }
+
+    /// The bytes of the stream the lanes consumed, or what stopped them, and
+    /// the working memory, whose first `target` records are the symbols.
+    pub(crate) fn into_parts(self) -> (Result<usize, Error>, Vec<u8>) {
+        (self.result.expect("a finished job"), self.rec)
+    }
+
+    /// The scalar clocks that bring the lanes to where a vector kernel can
+    /// take them over, and the lanes handed over; `None` if the job is done
+    /// first, or has no kernel.
+    #[cfg(target_arch = "x86_64")]
+    fn ready(&mut self) -> Option<(Lanes, Progress)> {
+        loop {
+            if self.result.is_some() {
+                return None;
             }
-            return Ok(m.pos);
+            if let Some(taken) = self.m.burst_begin(&self.rec[..self.target * 16]) {
+                return Some(taken);
+            }
+            self.scalar(Ok((0, false)));
+        }
+    }
+
+    /// The scalar clock that follows a burst, and what tells a chunk that is
+    /// done or stuck.
+    fn scalar(&mut self, burst: Result<(usize, bool), Error>) {
+        let result = self.scalar_clock(burst);
+        if let Some(r) = result {
+            self.result = Some(r);
+        }
+    }
+
+    fn scalar_clock(
+        &mut self,
+        burst: Result<(usize, bool), Error>,
+    ) -> Option<Result<usize, Error>> {
+        let (ran, moved) = match burst {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if moved {
+            self.quiet = 0;
+        } else if ran > 0 {
+            self.quiet += 1;
+        }
+        let rec = &mut self.rec[..self.target * 16];
+        let changed = match self.m.clock(rec) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.m.finished() {
+            return Some(
+                match (0..self.m.n).find(|&j| !legal_end_state(self.m.final_state[j])) {
+                    Some(lane) => Err(Error::EndState { lane }),
+                    None => Ok(self.m.pos),
+                },
+            );
         }
         if changed {
-            quiet = 0;
+            self.quiet = 0;
         } else {
-            quiet += 1;
-            if quiet >= PATIENCE {
-                return Err(Error::Truncated);
+            self.quiet += 1;
+            if self.quiet >= PATIENCE {
+                return Some(Err(Error::Truncated));
+            }
+        }
+        None
+    }
+}
+
+/// A round for one or two jobs that are not finished: the scalar clocks that
+/// bring each one's lanes in step, a burst of the vector kernel (two chunks
+/// in one loop where there are two and the CPU has AVX-512), and a scalar
+/// clock of each.
+pub(crate) fn step(a: &mut Job<'_>, mut b: Option<&mut Job<'_>>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let ta = a.ready();
+        let tb = b.as_deref_mut().and_then(Job::ready);
+        let rec_a = &mut a.rec[..a.target * 16];
+        match (ta, tb, b) {
+            (Some((mut la, before_a)), Some((mut lb, before_b)), Some(b))
+                if a.m.level == Level::Avx512 && b.m.level == Level::Avx512 =>
+            {
+                let rec_b = &mut b.rec[..b.target * 16];
+                // SAFETY: both jobs are at the level Avx512, which is only set
+                // where the CPU has what the kernel enables, and the lanes are
+                // in PROC or DRAIN.
+                let [ran_a, ran_b] = unsafe {
+                    avx512::run_pair(
+                        avx512::Side {
+                            lanes: &mut la,
+                            rows: &a.m.rows,
+                            stream: a.m.stream,
+                            rec: rec_a,
+                        },
+                        avx512::Side {
+                            lanes: &mut lb,
+                            rows: &b.m.rows,
+                            stream: b.m.stream,
+                            rec: rec_b,
+                        },
+                    )
+                };
+                let (ra, rb) = (
+                    a.m.burst_end(la, before_a, ran_a, rec_a),
+                    b.m.burst_end(lb, before_b, ran_b, rec_b),
+                );
+                a.scalar(ra);
+                b.scalar(rb);
+            }
+            (ta, tb, b) => {
+                let ra = ta.map(|(mut lanes, before)| {
+                    let ran = a.m.kernel(&mut lanes, rec_a);
+                    a.m.burst_end(lanes, before, ran, rec_a)
+                });
+                if let Some(ra) = ra {
+                    a.scalar(ra);
+                }
+                if let (Some(b), Some((mut lanes, before))) = (b, tb) {
+                    let rec_b = &mut b.rec[..b.target * 16];
+                    let ran = b.m.kernel(&mut lanes, rec_b);
+                    let rb = b.m.burst_end(lanes, before, ran, rec_b);
+                    b.scalar(rb);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // No vector kernels: the clocks of each job, to the end.
+        for job in std::iter::once(a).chain(b) {
+            while !job.is_finished() {
+                job.scalar(Ok((0, false)));
             }
         }
     }

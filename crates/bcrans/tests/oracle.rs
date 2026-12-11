@@ -2,7 +2,7 @@
 //! encoder: every mode, headers of two and three bytes, fragments of every
 //! size, padding, truncation, damage. Same bytes out, same streams refused.
 
-use bcrans::Path;
+use bcrans::{Path, Request};
 use fast_bcpack::{
     encode::{self, Fragment},
     format::Mode,
@@ -313,6 +313,71 @@ fn extreme_symbols_wrap_the_same_way() {
                 &format!("BC{bc} pattern {pattern}"),
             );
             assert!(ok, "BC{bc} pattern {pattern} was refused");
+        }
+    }
+}
+
+#[test]
+fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
+    let p = pair(11);
+    // Chunks of every mode, short and long, some damaged: a batch of them
+    // runs two at a time and each one must give what fast-bcpack gives.
+    let mut chunks: Vec<(u8, Vec<u8>, usize)> = Vec::new();
+    for round in 0..14u64 {
+        let (mode, bc, bytes) = MODES[(round as usize * 3) % MODES.len()];
+        let blocks = [1usize, 40, 700, 5_000, 300, 19_000, 2][round as usize % 7];
+        let (mut stream, _) = encode::synthetic(
+            mode,
+            500 + round,
+            blocks,
+            [3usize, 90, 4_000][round as usize % 3],
+            &p.theirs,
+        );
+        if round % 5 == 4 {
+            // Cut short: the same refusal, and nothing written.
+            stream.truncate(stream.len() / 2);
+        }
+        chunks.push((bc, stream, blocks * bytes));
+    }
+    chunks.push((9, vec![0; 8], 64));
+    for take in [1usize, 2, 3, 5, chunks.len()] {
+        for path in [Path::Best, Path::Scalar, Path::Avx2, Path::Avx512] {
+            if !path.supported() {
+                continue;
+            }
+            let mut outs: Vec<Vec<u8>> = chunks[..take].iter().map(|c| vec![0xA5u8; c.2]).collect();
+            let mut requests: Vec<Request<'_>> = chunks[..take]
+                .iter()
+                .zip(outs.iter_mut())
+                .map(|(c, out)| Request {
+                    bc: c.0,
+                    chunk: &c.1,
+                    out,
+                })
+                .collect();
+            let results =
+                bcrans::decode_many_on(path, &mut requests, &p.ours, &mut bcrans::Scratch::new());
+            drop(requests);
+            assert_eq!(results.len(), take);
+            for (k, ((bc, stream, size), out)) in chunks[..take].iter().zip(&outs).enumerate() {
+                let mut theirs = vec![0xA5u8; *size];
+                let t = fast_bcpack::decode(*bc, stream, &mut theirs, &p.theirs);
+                let what = format!("{path:?} of {take}: chunk {k} (BC{bc})");
+                assert_eq!(
+                    t.is_ok(),
+                    results[k].is_ok(),
+                    "{what}: {t:?} against {:?}",
+                    results[k]
+                );
+                if t.is_ok() {
+                    assert!(&theirs == out, "{what}: the blocks differ");
+                } else {
+                    assert!(
+                        out.iter().all(|&b| b == 0xA5),
+                        "{what}: out touched on an error"
+                    );
+                }
+            }
         }
     }
 }

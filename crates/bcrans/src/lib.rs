@@ -48,16 +48,17 @@ pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(
     SCRATCH.with(|s| decode_in(&mut s.borrow_mut(), bc, chunk, out, tables))
 }
 
-/// Working memory of [`decode_in`]: sixteen bytes per element of the chunk
-/// being decoded, kept between calls so that a stream of chunks does not
-/// ask the system for fresh pages each time.
+/// Working memory of [`decode_in`] and [`decode_many`]: sixteen bytes per
+/// element of the chunks being decoded, kept between calls so that a stream of
+/// chunks does not ask the system for fresh pages each time.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    records: Vec<u8>,
+    /// One buffer for each of the two chunks [`decode_many`] decodes at once.
+    records: Vec<Vec<u8>>,
 }
 
 impl Scratch {
-    /// Empty working memory; it grows to the largest chunk it is used on.
+    /// Empty working memory; it grows to the largest chunks it is used on.
     pub const fn new() -> Scratch {
         Scratch {
             records: Vec::new(),
@@ -73,7 +74,31 @@ pub fn decode_in(
     out: &mut [u8],
     tables: &Tables,
 ) -> Result<(), Error> {
-    decode_with(scratch, bc, chunk, out, tables, Path::Best)
+    decode_on(Path::Best, scratch, bc, chunk, out, tables)
+}
+
+/// A chunk of [`decode_many`]: what [`decode`] takes.
+#[derive(Debug)]
+pub struct Request<'a> {
+    /// The BC format: 1, 3, 4, 5 or 7.
+    pub bc: u8,
+    /// The stream of the chunk.
+    pub chunk: &'a [u8],
+    /// Where its blocks go; its length gives the block count.
+    pub out: &'a mut [u8],
+}
+
+/// [`decode`] on several chunks, two of them at a time: the lanes of a chunk
+/// are one chain of clocks, and the clocks of a second chunk fill what the
+/// first waits for. Each chunk is decoded as it would be alone, and gets its
+/// own result, in the order of `requests`; the `out` of one that fails is left
+/// untouched. A request needs no relation to the others.
+pub fn decode_many(
+    requests: &mut [Request<'_>],
+    tables: &Tables,
+    scratch: &mut Scratch,
+) -> Vec<Result<(), Error>> {
+    decode_many_on(Path::Best, requests, tables, scratch)
 }
 
 /// The code a chunk is decoded with: the vector registers of the CPU, or one
@@ -110,35 +135,123 @@ pub fn decode_on(
     out: &mut [u8],
     tables: &Tables,
 ) -> Result<(), Error> {
-    decode_with(scratch, bc, chunk, out, tables, path)
+    let mut result = Ok(());
+    drive(
+        path,
+        &mut [Request { bc, chunk, out }],
+        tables,
+        scratch,
+        |_, r| result = r,
+    );
+    result
 }
 
-fn decode_with(
-    scratch: &mut Scratch,
-    bc: u8,
-    chunk: &[u8],
-    out: &mut [u8],
-    tables: &Tables,
+/// [`decode_many`] on a path of the caller's choosing.
+#[doc(hidden)]
+pub fn decode_many_on(
     path: Path,
-) -> Result<(), Error> {
-    let mode = Mode::from_bc(bc).ok_or(Error::UnsupportedFormat(bc))?;
+    requests: &mut [Request<'_>],
+    tables: &Tables,
+    scratch: &mut Scratch,
+) -> Vec<Result<(), Error>> {
+    let mut results = vec![Ok(()); requests.len()];
+    drive(path, requests, tables, scratch, |i, r| results[i] = r);
+    results
+}
+
+/// What a request needs before its lanes run: its mode and its symbols.
+fn prepare(r: &Request<'_>) -> Result<(Mode, usize), Error> {
+    let mode = Mode::from_bc(r.bc).ok_or(Error::UnsupportedFormat(r.bc))?;
     let block_bytes = mode.block_bytes();
-    let blocks = out.len() / block_bytes;
-    let target = blocks * mode.symbols_per_block();
-    if out.is_empty() || !out.len().is_multiple_of(block_bytes) || target > (u32::MAX / 2) as usize
+    let target = r.out.len() / block_bytes * mode.symbols_per_block();
+    if r.out.is_empty()
+        || !r.out.len().is_multiple_of(block_bytes)
+        || target > (u32::MAX / 2) as usize
     {
         return Err(Error::OutputSize {
-            len: out.len(),
+            len: r.out.len(),
             block_bytes,
         });
     }
-    let alphabet_bits = mode.alphabet_bits();
-    if scratch.records.len() < target * 16 {
-        scratch.records.resize(target * 16, 0);
+    Ok((mode, target))
+}
+
+/// Runs the requests, two at a time, and hands each one's result to `done`.
+fn drive(
+    path: Path,
+    requests: &mut [Request<'_>],
+    tables: &Tables,
+    scratch: &mut Scratch,
+    mut done: impl FnMut(usize, Result<(), Error>),
+) {
+    let mut pool = std::mem::take(&mut scratch.records);
+    pool.resize_with(2, Vec::new);
+    let mut slots: [Option<(usize, Mode, engine::Job<'_>)>; 2] = [None, None];
+    let mut next = 0;
+    loop {
+        for slot in &mut slots {
+            while slot.is_none() && next < requests.len() {
+                let i = next;
+                next += 1;
+                match prepare(&requests[i]) {
+                    Ok((mode, target)) => {
+                        let mut rec = pool.pop().expect("a buffer for each slot");
+                        if rec.len() < target * 16 {
+                            rec.resize(target * 16, 0);
+                        }
+                        let job = engine::Job::new(
+                            &tables.models,
+                            mode.alphabet_bits(),
+                            target,
+                            requests[i].chunk,
+                            rec,
+                            path,
+                        );
+                        *slot = Some((i, mode, job));
+                    }
+                    Err(e) => done(i, Err(e)),
+                }
+            }
+        }
+        match &mut slots {
+            [None, None] => break,
+            [Some((_, _, a)), Some((_, _, b))] => engine::step(a, Some(b)),
+            [Some((_, _, a)), None] | [None, Some((_, _, a))] => engine::step(a, None),
+        }
+        for slot in &mut slots {
+            if slot.as_ref().is_some_and(|(_, _, job)| job.is_finished()) {
+                let (i, mode, job) = slot.take().expect("a finished job");
+                let (entropy, rec) = job.into_parts();
+                let r = &mut requests[i];
+                let target = r.out.len() / mode.block_bytes() * mode.symbols_per_block();
+                done(
+                    i,
+                    entropy.and_then(|consumed| {
+                        assemble(
+                            mode,
+                            &rec[..target * 16],
+                            &r.chunk[consumed..],
+                            r.out,
+                            tables,
+                        )
+                    }),
+                );
+                pool.push(rec);
+            }
+        }
     }
-    let symbols = &mut scratch.records[..target * 16];
-    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, symbols, path)?;
-    if chunk[consumed..].iter().any(|&b| b != 0) {
+    scratch.records = pool;
+}
+
+/// The blocks of a chunk's symbols, `rest` being what followed its stream.
+fn assemble(
+    mode: Mode,
+    symbols: &[u8],
+    rest: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    if rest.iter().any(|&b| b != 0) {
         return Err(Error::TrailingBytes);
     }
     let records = Records::new(symbols);
