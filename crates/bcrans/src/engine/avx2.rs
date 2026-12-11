@@ -41,9 +41,6 @@ const fn deal() -> [[u8; 8]; 256] {
     table
 }
 
-/// The first symbol of a segment, by the segment: 0, then 1, 2, 4, ... 128.
-pub(super) const FIRST: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
-
 #[inline]
 #[target_feature(enable = "avx2")]
 pub(super) fn load(a: &[u16; 16]) -> V {
@@ -121,15 +118,6 @@ fn bytes_of_masks(v: V) -> __m128i {
     _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
 }
 
-/// The sum of eight vectors.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn sum8(v: [V; 8]) -> V {
-    let a = _mm256_add_epi16(_mm256_add_epi16(v[0], v[1]), _mm256_add_epi16(v[2], v[3]));
-    let b = _mm256_add_epi16(_mm256_add_epi16(v[4], v[5]), _mm256_add_epi16(v[6], v[7]));
-    _mm256_add_epi16(a, b)
-}
-
 /// The bytes the feeder serves to the lanes of `lo` and `hi` (the two bytes
 /// of a set of 16 lanes), as a vector of 16-bit lanes.
 ///
@@ -179,20 +167,12 @@ pub(super) unsafe fn run(
     let draining = masks(l.draining);
     let live = _mm256_or_si256(in_payload, draining);
     let out_clamped = masks(l.out_clamped);
-    let starts: [V; 8] = std::array::from_fn(|k| load(&rows.starts[k]));
-    let d_base: [V; 8] = std::array::from_fn(|k| load(&rows.d_base[k]));
-    let d_freq: [V; 8] = std::array::from_fn(|k| load(&rows.d_freq[k]));
-    let d_magic: [V; 8] = std::array::from_fn(|k| load(&rows.d_magic[k]));
-    let freq0 = load(&rows.freq0);
-    let magic0 = load(&rows.magic0);
 
     let zero = _mm256_setzero_si256();
     let sign = _mm256_set1_epi16(i16::MIN);
     let one = _mm256_set1_epi16(1);
     let above_floor = _mm256_set1_epi16(0x101);
     let at_floor = _mm256_set1_epi16(0x100);
-    // SAFETY: `FIRST` is 16 readable bytes.
-    let first_of = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(FIRST.as_ptr().cast()) });
 
     let mut xh = load(&l.xh);
     let mut xl = load(&l.xl);
@@ -267,36 +247,44 @@ pub(super) unsafe fn run(
             break;
         }
 
-        // The search: segment, and what the segment holds.
+        // The search: the segment's row of each table, picked by blends on the
+        // compares with the segments' starts.
         let slot = _mm256_xor_si256(nxl, sign);
-        let past: [V; 8] = std::array::from_fn(|k| _mm256_cmpgt_epi16(slot, starts[k]));
-        let segment = _mm256_sub_epi16(zero, sum8(past));
-        let base = sum8(std::array::from_fn(|k| {
-            _mm256_and_si256(past[k], d_base[k])
-        }));
-        let freq = _mm256_add_epi16(
-            freq0,
-            sum8(std::array::from_fn(|k| {
-                _mm256_and_si256(past[k], d_freq[k])
-            })),
-        );
-        let magic = _mm256_add_epi16(
-            magic0,
-            sum8(std::array::from_fn(|k| {
-                _mm256_and_si256(past[k], d_magic[k])
-            })),
-        );
+        let past: [V; 9] = [
+            zero,
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[0])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[1])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[2])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[3])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[4])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[5])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[6])),
+            _mm256_cmpgt_epi16(slot, load(&rows.starts[7])),
+        ];
+        let pick = |t: &[[u16; 16]; 9]| {
+            let a01 = _mm256_blendv_epi8(load(&t[0]), load(&t[1]), past[1]);
+            let a23 = _mm256_blendv_epi8(load(&t[2]), load(&t[3]), past[3]);
+            let a45 = _mm256_blendv_epi8(load(&t[4]), load(&t[5]), past[5]);
+            let a67 = _mm256_blendv_epi8(load(&t[6]), load(&t[7]), past[7]);
+            let a68 = _mm256_blendv_epi8(a67, load(&t[8]), past[8]);
+            let b03 = _mm256_blendv_epi8(a01, a23, past[2]);
+            let b48 = _mm256_blendv_epi8(a45, a68, past[6]);
+            _mm256_blendv_epi8(b03, b48, past[4])
+        };
+        let base = pick(&rows.at_base);
+        let freq = pick(&rows.at_freq);
+        let magic = pick(&rows.at_magic);
+        let first = pick(&rows.at_first);
         let offset = _mm256_sub_epi16(nxl, base);
         let quotient = _mm256_mulhi_epu16(offset, magic);
         let rest = _mm256_sub_epi16(offset, _mm256_mullo_epi16(quotient, freq));
-        let more = _mm256_cmpeq_epi16(_mm256_min_epu16(rest, freq), freq);
-        let quotient = _mm256_sub_epi16(quotient, more);
-        let rest = _mm256_sub_epi16(rest, _mm256_and_si256(freq, more));
-        let found = _mm256_add_epi16(_mm256_shuffle_epi8(first_of, segment), quotient);
-        // The symbol 0 is one slot narrower.
-        let first = _mm256_cmpeq_epi16(past[0], zero);
-        let update_f = _mm256_add_epi16(freq, first);
-        let update_r = _mm256_add_epi16(rest, first);
+        // The quotient is the symbol's or one less: the rest is then a
+        // frequency too large, and `min` of it and the rest less the frequency
+        // (which wraps when it is the right one) is the rest.
+        let more = _mm256_cmpeq_epi16(_mm256_max_epu16(rest, freq), rest);
+        let found = _mm256_sub_epi16(_mm256_add_epi16(first, quotient), more);
+        let update_f = freq;
+        let update_r = _mm256_min_epu16(rest, _mm256_sub_epi16(rest, freq));
 
         // The record the lanes' symbols go to, and the slots they fill.
         let next_cur = _mm_blendv_epi8(cur, bytes_of_symbols(sym), bytes_of_masks(hand));

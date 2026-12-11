@@ -548,7 +548,16 @@ fn bc2_needs_its_tables_and_checks_them() {
     let mut bad = rank;
     bad[255][3] = 4;
     assert!(!with(&bad, &dictionary));
-    for (field, value) in [(0, 16), (16, 32), (17, 64), (21, 32), (22, 4)] {
+    for (field, value) in [
+        (0, 16),
+        (16, 32),
+        (17, 64),
+        (18, 32),
+        (19, 32),
+        (20, 64),
+        (21, 32),
+        (22, 4),
+    ] {
         for (v, ok) in [(value - 1, true), (value, false)] {
             let mut d = dictionary;
             let e = &mut d[254];

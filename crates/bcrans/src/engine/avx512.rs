@@ -11,7 +11,7 @@ use core::arch::x86_64::*;
 
 use super::{
     FEED_WINDOW,
-    avx2::{FIRST, load, store},
+    avx2::{load, store},
     lanes::{Lanes, Rows},
 };
 
@@ -21,12 +21,12 @@ type V = __m256i;
 struct Consts {
     /// `start - 1` of each segment: the slot must exceed it to be past it.
     past_of: [V; 8],
-    d_base: [V; 8],
-    d_freq: [V; 8],
-    d_magic: [V; 8],
-    freq0: V,
-    magic0: V,
-    first_of: V,
+    /// Segment k's row of each table: the base, the frequency, its
+    /// reciprocal and the first symbol.
+    at_base: [V; 9],
+    at_freq: [V; 9],
+    at_magic: [V; 9],
+    at_first: [V; 9],
     valid: u16,
     in_payload: u16,
     draining: u16,
@@ -65,16 +65,12 @@ enum Flow {
 #[target_feature(enable = "avx2,popcnt,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 fn consts(l: &Lanes, rows: &Rows) -> Consts {
     let sign = _mm256_set1_epi16(i16::MIN);
-    // SAFETY: `FIRST` is 16 readable bytes.
-    let first_of = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(FIRST.as_ptr().cast()) });
     Consts {
         past_of: std::array::from_fn(|k| _mm256_xor_si256(load(&rows.starts[k]), sign)),
-        d_base: std::array::from_fn(|k| load(&rows.d_base[k])),
-        d_freq: std::array::from_fn(|k| load(&rows.d_freq[k])),
-        d_magic: std::array::from_fn(|k| load(&rows.d_magic[k])),
-        freq0: load(&rows.freq0),
-        magic0: load(&rows.magic0),
-        first_of,
+        at_base: std::array::from_fn(|k| load(&rows.at_base[k])),
+        at_freq: std::array::from_fn(|k| load(&rows.at_freq[k])),
+        at_magic: std::array::from_fn(|k| load(&rows.at_magic[k])),
+        at_first: std::array::from_fn(|k| _mm256_set1_epi16([0, 1, 2, 4, 8, 16, 32, 64, 128][k])),
         valid: l.valid,
         in_payload: l.in_payload,
         draining: l.draining,
@@ -128,6 +124,25 @@ fn give_back(l: &mut Lanes, s: &State) {
     unsafe { _mm_storeu_si128(l.cur.as_mut_ptr().cast(), s.cur) };
 }
 
+/// A mask's AND in the mask registers: the compiler would move a mask that
+/// a compare made to a general register to AND it with one that is there.
+macro_rules! kand {
+    ($a:expr, $b:expr) => {{
+        let r: u16;
+        // SAFETY: only mask registers are read and written.
+        unsafe {
+            core::arch::asm!(
+                "kandw {0}, {1}, {2}",
+                lateout(kreg) r,
+                in(kreg) $a,
+                in(kreg) $b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        r
+    }};
+}
+
 /// One clock of every lane of a chunk, as a [`Flow`]. A macro, because the
 /// clocks of two chunks must be in one loop and a function with target
 /// features is not inlined for sure.
@@ -171,7 +186,8 @@ macro_rules! clock {
 
             // Phase 1: the renormalisation, and the symbol the state holds.
             let below = _mm256_cmplt_epu16_mask(x0h, floor_high);
-            let reads = below & go & $c.in_payload;
+            let go_payload = go & $c.in_payload;
+            let reads = kand!(below, go_payload);
             let shifted_l = _mm256_or_si256(_mm256_slli_epi16::<8>(x0l), next_ib);
             let shifted_h =
                 _mm256_or_si256(_mm256_slli_epi16::<8>(x0h), _mm256_srli_epi16::<8>(x0l));
@@ -192,32 +208,44 @@ macro_rules! clock {
                 break 'clock Flow::Halt;
             }
 
-            // The search: segment, and what the segment holds.
-            let mut segment = zero;
-            let mut base = zero;
-            let mut freq = $c.freq0;
-            let mut magic = $c.magic0;
-            let mut past_first = 0;
-            for k in 0..8 {
-                let past = _mm256_cmpgt_epu16_mask(nxl, $c.past_of[k]);
-                if k == 0 {
-                    past_first = past;
-                }
-                segment = _mm256_mask_add_epi16(segment, past, segment, one);
-                base = _mm256_mask_add_epi16(base, past, base, $c.d_base[k]);
-                freq = _mm256_mask_add_epi16(freq, past, freq, $c.d_freq[k]);
-                magic = _mm256_mask_add_epi16(magic, past, magic, $c.d_magic[k]);
-            }
+            // The search: the segment's row of each table, picked by blends on
+            // the compares with the segments' starts: a lane is in segment s
+            // if its slot is past the start of s and not of s + 1.
+            let past: [__mmask16; 9] = [
+                0,
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[0]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[1]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[2]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[3]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[4]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[5]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[6]),
+                _mm256_cmpgt_epu16_mask(nxl, $c.past_of[7]),
+            ];
+            let pick = |t: &[V; 9]| {
+                let a01 = _mm256_mask_blend_epi16(past[1], t[0], t[1]);
+                let a23 = _mm256_mask_blend_epi16(past[3], t[2], t[3]);
+                let a45 = _mm256_mask_blend_epi16(past[5], t[4], t[5]);
+                let a67 = _mm256_mask_blend_epi16(past[7], t[6], t[7]);
+                let a68 = _mm256_mask_blend_epi16(past[8], a67, t[8]);
+                let b03 = _mm256_mask_blend_epi16(past[2], a01, a23);
+                let b48 = _mm256_mask_blend_epi16(past[6], a45, a68);
+                _mm256_mask_blend_epi16(past[4], b03, b48)
+            };
+            let base = pick(&$c.at_base);
+            let freq = pick(&$c.at_freq);
+            let magic = pick(&$c.at_magic);
+            let first = pick(&$c.at_first);
             let offset = _mm256_sub_epi16(nxl, base);
             let quotient = _mm256_mulhi_epu16(offset, magic);
             let rest = _mm256_sub_epi16(offset, _mm256_mullo_epi16(quotient, freq));
-            let more = _mm256_cmple_epu16_mask(freq, rest);
-            let quotient = _mm256_mask_add_epi16(quotient, more, quotient, one);
-            let rest = _mm256_mask_sub_epi16(rest, more, rest, freq);
-            let found = _mm256_add_epi16(_mm256_shuffle_epi8($c.first_of, segment), quotient);
-            // The symbol 0 is one slot narrower.
-            let update_f = _mm256_mask_sub_epi16(freq, !past_first, freq, one);
-            let update_r = _mm256_mask_sub_epi16(rest, !past_first, rest, one);
+            // The quotient is the symbol's or one less: the rest is then a
+            // frequency too large, and `min` of it and the rest less the
+            // frequency (which wraps when it is the right one) is the rest.
+            let more = _mm256_cmpeq_epi16(_mm256_max_epu16(rest, freq), rest);
+            let found = _mm256_sub_epi16(_mm256_add_epi16(first, quotient), more);
+            let update_f = freq;
+            let update_r = _mm256_min_epu16(rest, _mm256_sub_epi16(rest, freq));
 
             // The record the lanes' symbols go to, and the slots they fill.
             let next_cur = _mm_mask_blend_epi8(hand, $s.cur, _mm256_cvtepi16_epi8($s.sym));

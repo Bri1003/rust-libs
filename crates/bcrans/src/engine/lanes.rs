@@ -14,11 +14,12 @@ pub(super) const COUNT_MAX: u32 = if cfg!(test) { 0x100 } else { 0xFFFF };
 #[repr(C, align(32))]
 pub(super) struct Rows {
     pub(super) starts: [[u16; 16]; 8],
-    pub(super) d_base: [[u16; 16]; 8],
-    pub(super) d_freq: [[u16; 16]; 8],
-    pub(super) d_magic: [[u16; 16]; 8],
-    pub(super) freq0: [u16; 16],
-    pub(super) magic0: [u16; 16],
+    /// Segment k's row of the base, frequency and reciprocal tables.
+    pub(super) at_base: [[u16; 16]; 9],
+    pub(super) at_freq: [[u16; 16]; 9],
+    pub(super) at_magic: [[u16; 16]; 9],
+    /// The first symbol of each segment: the same in every column.
+    pub(super) at_first: [[u16; 16]; 9],
     /// The model each column holds.
     model: [u32; 16],
 }
@@ -27,11 +28,10 @@ impl Rows {
     pub(super) fn new() -> Box<Rows> {
         Box::new(Rows {
             starts: [[0; 16]; 8],
-            d_base: [[0; 16]; 8],
-            d_freq: [[0; 16]; 8],
-            d_magic: [[0; 16]; 8],
-            freq0: [0; 16],
-            magic0: [0; 16],
+            at_base: [[0; 16]; 9],
+            at_freq: [[0; 16]; 9],
+            at_magic: [[0; 16]; 9],
+            at_first: std::array::from_fn(|k| [[0, 1, 2, 4, 8, 16, 32, 64, 128][k]; 16]),
             model: [u32::MAX; 16],
         })
     }
@@ -39,12 +39,12 @@ impl Rows {
     fn fill(&mut self, lane: usize, model: u32, s: &Segments) {
         for k in 0..8 {
             self.starts[k][lane] = s.starts[k];
-            self.d_base[k][lane] = s.d_base[k];
-            self.d_freq[k][lane] = s.d_freq[k];
-            self.d_magic[k][lane] = s.d_magic[k];
         }
-        self.freq0[lane] = s.freq0;
-        self.magic0[lane] = s.magic0;
+        for k in 0..9 {
+            self.at_base[k][lane] = s.at_base[k];
+            self.at_freq[k][lane] = s.at_freq[k];
+            self.at_magic[k][lane] = s.at_magic[k];
+        }
         self.model[lane] = model;
     }
 }

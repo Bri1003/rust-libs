@@ -64,8 +64,7 @@ pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
             r[2 * l + 1] = x[l];
         }
         let (mode, part) = control(rec, i).expect("a defined control");
-        // One-region modes have no partition; the SDK decoder ignores the field.
-        let part = if mode >= 10 { 0 } else { part };
+        // One-region modes have no partition: nothing below reads the field.
         let (ep, ix) = format::references(
             format::interleave(r[0], r[1]),
             format::interleave(r[2], r[3]),

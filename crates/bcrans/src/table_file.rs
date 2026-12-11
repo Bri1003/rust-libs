@@ -118,10 +118,7 @@ impl Tables {
             }
             bc1_dictionary.push((e, p));
         }
-        let bc1 = bc1::Tables {
-            quads: std::array::from_fn(|s| std::array::from_fn(|k| rank1[s] >> (2 * k) & 3)),
-            dictionary: bc1_dictionary,
-        };
+        let bc1 = bc1::Tables::new(&rank1, &bc1_dictionary);
 
         let mut tables = Vec::with_capacity(3);
         for (layout, rank) in [&bcn::BC3, &bcn::BC4, &bcn::BC5].into_iter().zip(ranks) {

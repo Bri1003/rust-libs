@@ -247,16 +247,26 @@ impl Tables {
     }
 }
 
+/// The residuals of a colour half from the symbols of its two endpoints (R, G,
+/// B each) and of its quadrants (TL, TR, BL, BR).
+#[inline]
+pub(crate) fn colour_word(quads: &[u32; 256], ends: [[u8; 3]; 2], ranks: [u8; 4]) -> u64 {
+    let c = |r: [u8; 3]| (zigzag(r[0]) & 31) << 11 | (zigzag(r[1]) & 63) << 5 | zigzag(r[2]) & 31;
+    let q = |r: u8, shift: u32| u64::from(quads[usize::from(r)]) << shift;
+    let quads = q(ranks[0], 0) | q(ranks[1], 4) | q(ranks[2], 16) | q(ranks[3], 20);
+    c(ends[0]) | c(ends[1]) << 16 | quads << 32
+}
+
 /// The colour half's residuals from the E and O symbols: the endpoints from
 /// lanes `lane` to `lane` + 2, the quadrants from `lane` + 3 and + 4.
 #[inline]
 pub(crate) fn colour_residuals(quads: &[u32; 256], e: &[u8; 16], o: &[u8; 16], lane: usize) -> u64 {
-    let c = |r: &[u8; 16]| {
-        (zigzag(r[lane]) & 31) << 11 | (zigzag(r[lane + 1]) & 63) << 5 | zigzag(r[lane + 2]) & 31
-    };
-    let q = |r: u8, shift: u32| u64::from(quads[usize::from(r)]) << shift;
-    let quads = q(e[lane + 3], 0) | q(o[lane + 3], 4) | q(e[lane + 4], 16) | q(o[lane + 4], 20);
-    c(e) | c(o) << 16 | quads << 32
+    let ends = |r: &[u8; 16]| [r[lane], r[lane + 1], r[lane + 2]];
+    colour_word(
+        quads,
+        [ends(e), ends(o)],
+        [e[lane + 3], o[lane + 3], e[lane + 4], o[lane + 4]],
+    )
 }
 
 /// Rebuilds the blocks of `out`, `8 * H` bytes each, from the references and
