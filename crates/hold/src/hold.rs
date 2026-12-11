@@ -24,8 +24,9 @@
 //! - The large blocks held free are at most [`hold_limit`] bytes (a share
 //!   of the machine's memory between a floor and a ceiling, unless
 //!   [`set_hold_limit`] says otherwise). When a freed block does not fit,
-//!   the held blocks nobody took for a hundredth of the decay period make
-//!   room for it ([`make_room`]); with none, it goes back to the system.
+//!   held blocks nobody took for a hundredth of the decay period make room
+//!   for it, about as many bytes as it needs or an eighth of the limit at a
+//!   time; with none, it goes back to the system.
 //!   [`held`] says how many bytes the process holds this way, so an account
 //!   of the process's memory still adds up, and [`release`] gives them all
 //!   back. They also decay, once per period ([`DECAY`], or
@@ -167,13 +168,14 @@ impl Free {
     }
 
     /// Takes out the blocks the list kept the whole time since the last
-    /// step of this kind (its low-water mark), linked through their first
-    /// word, and starts that mark again.
-    fn take_low(&mut self, step: Step) -> usize {
+    /// step of this kind (its low-water mark), `most` at most, linked
+    /// through their first word, and starts that mark again.
+    fn take_low(&mut self, step: Step, most: usize) -> usize {
         let n = match step {
             Step::Period => self.low,
             Step::Room => self.room,
-        };
+        }
+        .min(most);
         let mut out = 0;
         for _ in 0..n {
             let block = self.head;
@@ -186,12 +188,17 @@ impl Free {
             out = block;
         }
         self.len -= n;
-        // The other kind's mark is at most what is left.
-        self.low = self.low.min(self.len);
-        self.room = self.room.min(self.len);
+        // The blocks gone were unused ones: the other kind's mark counts
+        // them no more.
         match step {
-            Step::Period => self.low = self.len,
-            Step::Room => self.room = self.len,
+            Step::Period => {
+                self.low = self.len;
+                self.room = self.room.saturating_sub(n);
+            }
+            Step::Room => {
+                self.room = self.len;
+                self.low = self.low.saturating_sub(n);
+            }
         }
         out
     }
@@ -445,6 +452,11 @@ pub fn set_decay(every: Duration) {
 /// decay period make room (10 s: 100 ms; [`DECAY_TICKS`]: 12 ticks).
 const ROOM_SHARE: u64 = 100;
 
+/// A step for room gives back about this share of the limit at most, or the
+/// block it makes room for if that is more: so two phases of a program that
+/// take turns do not empty each other.
+const ROOM_BYTES_SHARE: usize = 8;
+
 /// When a step was last made for room, in ns of [`clock_ns`] and in ticks.
 static LAST_ROOM_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_ROOM_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -458,7 +470,7 @@ static LAST_ROOM_TICKS: AtomicU64 = AtomicU64::new(0);
 /// with the clock's decay stopped ([`set_decay`]). No lock of hold may be
 /// held.
 #[cold]
-fn make_room() -> bool {
+fn make_room(block: usize, limit: i64) -> bool {
     let (now, every, last) = if ticking() {
         let every = DECAY_TICKS / ROOM_SHARE;
         (TICKS.load(Relaxed), every, &LAST_ROOM_TICKS)
@@ -467,10 +479,12 @@ fn make_room() -> bool {
         (clock_ns(), every, &LAST_ROOM_NS)
     };
     let at = last.load(Relaxed);
-    if now.saturating_sub(at) < every || last.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
+    // The ticks may wrap round (`advance_ticks` takes any count).
+    if now.wrapping_sub(at) < every || last.compare_exchange(at, now, Relaxed, Relaxed).is_err() {
         return false;
     }
-    decay_large(Step::Room);
+    let share = usize::try_from(limit).unwrap_or(0) / ROOM_BYTES_SHARE;
+    decay_large(Step::Room, share.max(block));
     true
 }
 
@@ -491,48 +505,51 @@ pub fn decay() {
         return;
     }
     slab::decay();
-    decay_large(Step::Period);
+    decay_large(Step::Period, usize::MAX);
 }
 
 /// The large blocks' part of [`decay`]: the parts' lists with a block, and
 /// the threads' caches.
-fn decay_large(step: Step) {
-    decay_parts(step);
-    decay_caches(step);
+fn decay_large(step: Step, mut most: usize) {
+    decay_parts(step, &mut most);
+    decay_caches(step, &mut most);
 }
 
 /// The parts' lists with a block, by their low-water marks.
-fn decay_parts(step: Step) {
+fn decay_parts(step: Step, most: &mut usize) {
     for (class, has) in HAS.iter().enumerate() {
         let mut parts = has.load(Relaxed);
         while parts != 0 {
             let k = parts.trailing_zeros() as usize;
             parts &= parts - 1;
-            decay_part(class, k, step);
+            decay_part(class, k, step, most);
         }
     }
 }
 
 /// The list of `class` in part `k`, by its low-water mark.
-fn decay_part(class: usize, k: usize, step: Step) {
+fn decay_part(class: usize, k: usize, step: Step, most: &mut usize) {
     let out = {
         let mut free = lock(&SHARD[k].lists[class]);
-        let out = free.take_low(step);
+        // At least what is left of `most`, whatever is made of each.
+        let out = free.take_low(step, most.div_ceil(class_size(class)));
         mark(class, k, &free);
         out
     };
-    HELD.fetch_sub(forget_chain(out, class), Relaxed);
+    let made = forget_chain(out, class);
+    HELD.fetch_sub(made, Relaxed);
+    *most = most.saturating_sub(made as usize);
 }
 
 /// The threads' caches, by the same rule: one lock each, skipped this time
 /// if its thread holds it.
-fn decay_caches(step: Step) {
+fn decay_caches(step: Step, most: &mut usize) {
     for (i, cache) in CACHE.iter().enumerate() {
         // A cache nobody has, or empty, has nothing to give.
         if cache.bytes.load(Relaxed) == 0 {
             continue;
         }
-        if let Some(chains) = cache.decay(i, step) {
+        if let Some(chains) = cache.decay(i, step, most) {
             for (class, chain) in chains.into_iter().enumerate() {
                 forget_chain(chain, class);
             }
@@ -637,8 +654,8 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// be ended where they are (`TerminateThread`): one ended inside the
 /// allocator leaves a lock taken for ever, and whoever asks for it waits for
 /// ever. From this call on hold waits for nothing: a free is ignored, a new
-/// block is pages of its own from the system, and nothing is given back or
-/// decayed. There is no way back. Call it before the first thread is ended,
+/// block comes from new pages of the system (small ones share them), and
+/// nothing is given back or decayed. There is no way back. Call it before the first thread is ended,
 /// from the thread that goes on.
 pub fn process_exiting() {
     EXITING.store(true, Relaxed);
@@ -1205,7 +1222,7 @@ unsafe fn give_shared(block: *mut u8, class: usize, made: usize, limit: i64) {
     // One that can never fit asks for no room: the others would go for
     // nothing.
     let fits = || made as i64 + unsent_reserve(limit, 0) <= limit;
-    if full() && !(fits() && make_room() && !full()) {
+    if full() && !(fits() && make_room(made, limit) && !full()) {
         HELD.fetch_sub(made as i64, SeqCst);
         // SAFETY: by the caller.
         unsafe { unmake(block, class) };
@@ -1294,18 +1311,26 @@ impl Cache {
     /// The decay of this cache (number `i`), if its thread does not hold it
     /// now: the chains of blocks to give back, per class, out of the lists
     /// (the caller gives them back after the lock).
-    fn decay(&self, i: usize, step: Step) -> Option<[usize; CLASSES]> {
+    fn decay(&self, i: usize, step: Step, most: &mut usize) -> Option<[usize; CLASSES]> {
         self.lists
-            .try_remote(|lists| self.decay_lists(i, lists, step))
+            .try_remote(|lists| self.decay_lists(i, lists, step, most))
     }
 
-    fn decay_lists(&self, i: usize, lists: &mut [Free; CLASSES], step: Step) -> [usize; CLASSES] {
+    fn decay_lists(
+        &self,
+        i: usize,
+        lists: &mut [Free; CLASSES],
+        step: Step,
+        most: &mut usize,
+    ) -> [usize; CLASSES] {
         let mut chains = [0usize; CLASSES];
         let mut made = 0;
         for (class, free) in lists.iter_mut().enumerate() {
             if free.len > 0 {
-                chains[class] = free.take_low(step);
-                made += chain_made(chains[class]);
+                chains[class] = free.take_low(step, most.div_ceil(class_size(class)));
+                let gone = chain_made(chains[class]);
+                *most = most.saturating_sub(gone as usize);
+                made += gone;
             }
             if free.len == 0 {
                 CACHE_HAS[class].fetch_and(!(1 << i), Relaxed);
@@ -1631,8 +1656,8 @@ mod tests {
             );
             // The first decay sets the low-water mark at one, the second
             // takes it (its list only: the others are the other tests').
-            decay_part(c, k, Step::Period);
-            decay_part(c, k, Step::Period);
+            decay_part(c, k, Step::Period, &mut { usize::MAX });
+            decay_part(c, k, Step::Period, &mut { usize::MAX });
             assert_eq!(
                 HAS[c].load(Relaxed) & (1 << k),
                 0,
@@ -1883,16 +1908,54 @@ mod tests {
             // SAFETY: two words, which is all a push writes.
             unsafe { free.push(block.as_mut_ptr().cast(), 0) };
         }
-        assert_eq!(free.take_low(Step::Period), 0);
-        assert_eq!(free.take_low(Step::Room), 0, "another kind's mark was used");
+        assert_eq!(free.take_low(Step::Period, usize::MAX), 0);
+        assert_eq!(
+            free.take_low(Step::Room, usize::MAX),
+            0,
+            "another kind's mark was used"
+        );
         assert_eq!(free.len, 3);
         assert_ne!(
-            free.take_low(Step::Room),
+            free.take_low(Step::Room, usize::MAX),
             0,
             "unused since the last for room"
         );
         assert_eq!(free.len, 0);
-        assert_eq!(free.take_low(Step::Period), 0, "more than the list holds");
+        assert_eq!(
+            free.take_low(Step::Period, usize::MAX),
+            0,
+            "more than the list holds"
+        );
+    }
+
+    /// Requirement: a block one step gave back as unused is not counted
+    /// unused again by the other: the two never give back, between them,
+    /// more than what stayed unused.
+    #[test]
+    fn a_block_given_back_by_one_step_is_not_counted_by_the_other() {
+        let mut blocks = [[0usize; 2]; 10];
+        let mut free = Free::EMPTY;
+        for block in &mut blocks {
+            // SAFETY: two words, which is all a push writes.
+            unsafe { free.push(block.as_mut_ptr().cast(), 0) };
+        }
+        // `n` taken and given back at once: `n` used.
+        let use_blocks = |free: &mut Free, n: usize| {
+            let taken: Vec<usize> = (0..n).map(|_| free.pop().unwrap()).collect();
+            for at in taken {
+                // SAFETY: as above, just popped.
+                unsafe { free.push(at as *mut u8, 0) };
+            }
+        };
+        free.take_low(Step::Period, usize::MAX);
+        use_blocks(&mut free, 8);
+        free.take_low(Step::Room, usize::MAX);
+        use_blocks(&mut free, 5);
+        // Five unused for the room's mark, two of them all along the period.
+        free.take_low(Step::Room, usize::MAX);
+        assert_eq!(free.len, 5);
+        free.take_low(Step::Period, usize::MAX);
+        assert_eq!(free.len, 5, "counted unused twice");
     }
 
     /// Requirement: unless set, the limit is a `HOLD_SHARE`th of the
