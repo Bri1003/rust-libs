@@ -181,8 +181,9 @@ macro_rules! clock {
             let sum = _mm256_add_epi16(low, $s.rp);
             let carry = _mm256_cmplt_epu16_mask(sum, low);
             let carried = _mm256_mask_add_epi16(high, carry, high, one);
-            let x0l = _mm256_mask_mov_epi16($s.xl, $s.symf, sum);
-            let x0h = _mm256_mask_mov_epi16($s.xh, $s.symf, carried);
+            // A lane that waits keeps its state, and its symbol's update with it.
+            let x0l = _mm256_mask_mov_epi16($s.xl, hand, sum);
+            let x0h = _mm256_mask_mov_epi16($s.xh, hand, carried);
 
             // Phase 1: the renormalisation, and the symbol the state holds.
             let below = _mm256_cmplt_epu16_mask(x0h, floor_high);
@@ -258,8 +259,8 @@ macro_rules! clock {
 
             $s.ib = next_ib;
             $s.ibf = next_ibf & !reads;
-            $s.xl = _mm256_mask_mov_epi16($s.xl, go, nxl);
-            $s.xh = _mm256_mask_mov_epi16($s.xh, go, nxh);
+            $s.xl = nxl;
+            $s.xh = nxh;
             $s.sym = _mm256_mask_mov_epi16($s.sym, produces, found);
             $s.fp = _mm256_mask_mov_epi16($s.fp, produces, update_f);
             $s.rp = _mm256_mask_mov_epi16($s.rp, produces, update_r);

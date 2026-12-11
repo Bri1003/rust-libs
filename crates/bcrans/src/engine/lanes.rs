@@ -1,8 +1,20 @@
 //! The lanes of a chunk as the vector kernels take them over and hand them
 //! back: sixteen lanes of 16 bits, with the flags as sets of lanes.
 
-use super::{DRAIN, Machine, PROC};
+use super::{DRAIN, FEED_WINDOW, Machine, PROC};
+#[cfg(target_arch = "x86_64")]
 use crate::model::Segments;
+
+/// The first `FEED_WINDOW` lanes of a set.
+#[inline]
+pub(super) fn first_lanes(mut set: u32) -> u32 {
+    let mut kept = 0;
+    for _ in 0..FEED_WINDOW {
+        kept |= set & set.wrapping_neg();
+        set &= set.wrapping_sub(1);
+    }
+    kept
+}
 
 /// What a counter of a lane stands for when it is larger than the kernel's
 /// 16 bits count: the kernel counts it down from here, and stops when it is
@@ -11,6 +23,7 @@ use crate::model::Segments;
 pub(super) const COUNT_MAX: u32 = if cfg!(test) { 0x100 } else { 0xFFFF };
 
 /// The constants of every lane's model, a lane a column.
+#[cfg(target_arch = "x86_64")]
 #[repr(C, align(32))]
 pub(super) struct Rows {
     pub(super) starts: [[u16; 16]; 8],
@@ -21,9 +34,10 @@ pub(super) struct Rows {
     /// The first symbol of each segment: the same in every column.
     pub(super) at_first: [[u16; 16]; 9],
     /// The model each column holds.
-    model: [u32; 16],
+    pub(super) model: [u32; 16],
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Rows {
     pub(super) fn new() -> Box<Rows> {
         Box::new(Rows {
@@ -65,6 +79,8 @@ pub(super) struct Lanes {
     pub(super) rp: [u16; 16],
     pub(super) in16: [u16; 16],
     pub(super) out16: [u16; 16],
+    /// The model of each lane.
+    pub(super) model: [u32; 16],
     /// Sets of lanes, a bit a lane.
     pub(super) ibf: u16,
     pub(super) symf: u16,
@@ -97,6 +113,7 @@ impl Lanes {
             rp: [0; 16],
             in16: [0; 16],
             out16: [0; 16],
+            model: [0; 16],
             ibf: 0,
             symf: 0,
             slots: 0,
@@ -143,6 +160,8 @@ impl Lanes {
                 l.fp[j] = (fc >> 16) as u16;
                 l.rp[j] = ((x & 0xFFFF) - c) as u16;
             }
+            l.model[j] = m.model.0[j];
+            #[cfg(target_arch = "x86_64")]
             if m.rows.model[j] != m.model.0[j] {
                 let model = m.model.0[j];
                 m.rows.fill(j, model, &m.models.segments[model as usize]);

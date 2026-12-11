@@ -5,7 +5,7 @@
 //! adapted, through fast-bcpack, from Xbox2Windows (MIT); see NOTICE.
 //!
 //! A BC2 block is 16 explicit 4-bit alpha values and a BC1 colour half. Its
-//! state, like BC3's ([`crate::bcn`]), is the sum of a reference state and the
+//! state, like BC3's, is the sum of a reference state and the
 //! residuals in the lanes, but the alpha values come with the endpoints from
 //! the endpoint reference. Alpha is held 8 below its stored value
 //! (`stored = state ^ 8`), so the zero state is the flat value 8.

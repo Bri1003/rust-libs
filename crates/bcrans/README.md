@@ -56,8 +56,9 @@ It builds with Rust 1.89 or newer, the first with stable AVX-512 intrinsics.
 ## Speed
 
 The kernel that runs the lanes is picked when a chunk starts: AVX-512 (F, BW, VL,
-VBMI2, BMI2) where the CPU has it, AVX2 (with POPCNT) where it does not, scalar
-code otherwise. Every path gives the same bytes and the same errors.
+VBMI2, BMI2) where the CPU has it, AVX2 (with POPCNT) where it does not, plain
+scalar code otherwise, which is also what every other target runs. Every path
+gives the same bytes and the same errors.
 
 The lanes of a chunk are one chain of clocks, and on AVX-512 the chain is longer
 than the work in it: `decode_many` runs the clocks of a second chunk in the same
@@ -70,17 +71,28 @@ blocks a second, median of five; a Zen 5 desktop CPU, AVX-512 path):
 
 | Format | fast-bcpack 0.1.2 | `decode` | `decode_many` |
 | --- | ---: | ---: | ---: |
-| BC1 | 388 | 289 | 372 |
-| BC3 | 372 | 200 | 233 |
-| BC4 | 370 | 198 | 234 |
-| BC5 | 375 | 197 | 232 |
-| BC7 | 160 | 133 | 157 |
+| BC1 | 382 | 353 | 457 |
+| BC2 | 379 | 348 | 451 |
+| BC3 | 370 | 357 | 445 |
+| BC4 | 383 | 372 | 476 |
+| BC5 | 337 | 371 | 392 |
+| BC6H | 215 | 204 | 242 |
+| BC7 | 162 | 162 | 186 |
 
 The symbols of these streams are random, which real textures' are not: a real
 stream is smaller and decodes faster, and the figures are for comparing the
-columns. On a corpus of real streams, `decode` on one chunk at a time ran at 0.8
-times fast-bcpack's speed (BC1 0.83, BC7 0.88, BC3 to BC5 about 0.6), and
-`decode_many` on chunks of similar size at 1.0 times (BC1 1.01, BC7 0.94).
+columns. On a corpus of real streams, on the same CPU and one thread, the speed
+of this crate over fast-bcpack's, by path:
+
+| Path | BC1 | BC3 | BC5 | BC6H | BC7 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AVX-512, `decode` | 1.04 | 1.11 | 1.15 | 1.02 | 1.19 |
+| AVX-512, `decode_many` | 1.21 | 1.06 | 1.35 | 1.04 | 1.22 |
+| AVX2 | 0.77 | 0.82 | 0.76 | 0.80 | 0.93 |
+| scalar (against its scalar path) | 0.76 | | 0.97 | 0.85 | 0.89 |
+
+Without AVX-512 this crate is slower than fast-bcpack, on BC7 less so, and its
+scalar path is as slow on BC1.
 
 ## Tests
 
@@ -92,7 +104,7 @@ The tests decode synthetic streams and tables, made by the encoder of
 [fast-bcpack](https://github.com/SergeAx/fast-bcpack) 0.1.2, with both crates and
 demand the same bytes and the same refusals: every format, headers of two and
 three bytes, fragments of every size, padding, truncation, damage, on every path
-the CPU has and with chunks decoded together. The vector kernels are also held to
+the CPU has and with chunks decoded together. The kernels are also held to
 the scalar clocks from arbitrary states of the lanes, and the BC7 rebuild to the
 field-by-field one for every control. The repository holds no game data and none
 of the format's tables.

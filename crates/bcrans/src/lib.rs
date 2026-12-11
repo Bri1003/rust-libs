@@ -115,7 +115,7 @@ pub fn decode_many(
 pub enum Path {
     /// The widest path the CPU has.
     Best,
-    /// Clock by clock, a lane at a time.
+    /// Plain registers: a lane at a time, without vector instructions.
     Scalar,
     /// Sixteen lanes in AVX2 registers.
     Avx2,

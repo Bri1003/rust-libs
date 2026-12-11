@@ -13,7 +13,7 @@ use core::arch::x86_64::*;
 
 use super::{
     FEED_WINDOW,
-    lanes::{Lanes, Rows},
+    lanes::{Lanes, Rows, first_lanes},
 };
 
 type V = __m256i;
@@ -89,17 +89,6 @@ fn mask_of(set: u32) -> V {
         i16::MIN,
     );
     _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16(set as i16), bits), bits)
-}
-
-/// The first `FEED_WINDOW` lanes of a set.
-#[inline]
-pub(super) fn first_lanes(mut set: u32) -> u32 {
-    let mut kept = 0;
-    for _ in 0..FEED_WINDOW {
-        kept |= set & set.wrapping_neg();
-        set &= set.wrapping_sub(1);
-    }
-    kept
 }
 
 /// Sixteen symbols, a `u16` each, as sixteen bytes.
@@ -222,8 +211,9 @@ pub(super) unsafe fn run(
         let sum = _mm256_add_epi16(low, rp);
         let no_carry = _mm256_cmpeq_epi16(_mm256_subs_epu16(low, sum), zero);
         let carried = _mm256_add_epi16(_mm256_add_epi16(high, one), no_carry);
-        let x0l = _mm256_blendv_epi8(xl, sum, symf);
-        let x0h = _mm256_blendv_epi8(xh, carried, symf);
+        // A lane that waits keeps its state, and its symbol's update with it.
+        let x0l = _mm256_blendv_epi8(xl, sum, hand);
+        let x0h = _mm256_blendv_epi8(xh, carried, hand);
 
         // Phase 1: the renormalisation, and the symbol the state holds.
         let below = _mm256_cmpeq_epi16(_mm256_srli_epi16::<8>(x0h), zero);
@@ -303,8 +293,8 @@ pub(super) unsafe fn run(
         ran += 1;
         ib = next_ib;
         ibf = _mm256_andnot_si256(reads, next_ibf);
-        xl = _mm256_blendv_epi8(xl, nxl, go);
-        xh = _mm256_blendv_epi8(xh, nxh, go);
+        xl = nxl;
+        xh = nxh;
         sym = _mm256_blendv_epi8(sym, found, produces);
         fp = _mm256_blendv_epi8(fp, update_f, produces);
         rp = _mm256_blendv_epi8(rp, update_r, produces);

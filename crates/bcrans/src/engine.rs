@@ -22,24 +22,23 @@
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
-#[cfg(target_arch = "x86_64")]
 mod lanes;
+mod plain;
 
 use crate::{Path, error::Error, model::ModelSet};
 
-#[cfg(target_arch = "x86_64")]
 use lanes::Lanes;
 
 /// What a machine has moved: position, slots, and the sums of the counters.
-#[cfg(target_arch = "x86_64")]
 type Progress = (usize, u32, u32, u32, u32);
 
-/// How far the lanes are run in vector registers.
-#[cfg(target_arch = "x86_64")]
+/// What the lanes are run in once they are in step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Level {
-    Scalar,
+    Plain,
+    #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "x86_64")]
     Avx512,
 }
 
@@ -71,17 +70,21 @@ fn has_avx512() -> bool {
         && is_x86_feature_detected!("avx512vbmi2")
 }
 
-/// The level a path runs at on this CPU: a path the CPU lacks runs scalar.
+/// The level a path runs at on this CPU: a path the CPU lacks runs plain.
 #[cfg(target_arch = "x86_64")]
 fn level_of(path: Path) -> Level {
     match path {
-        Path::Scalar => Level::Scalar,
         Path::Avx2 if has_avx2() => Level::Avx2,
         Path::Avx512 if has_avx512() => Level::Avx512,
         Path::Best if has_avx512() => Level::Avx512,
         Path::Best if has_avx2() => Level::Avx2,
-        _ => Level::Scalar,
+        _ => Level::Plain,
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn level_of(_: Path) -> Level {
+    Level::Plain
 }
 
 /// The lower bound of the state: it renormalises up to it a byte at a time.
@@ -153,13 +156,11 @@ struct Machine<'a> {
     /// kernel to run.
     #[cfg(target_arch = "x86_64")]
     rows: Box<lanes::Rows>,
-    #[cfg(target_arch = "x86_64")]
     level: Level,
 }
 
 impl<'a> Machine<'a> {
     /// Lanes that have read nothing, with `target` symbols to produce.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     fn new(
         models: &'a ModelSet,
         alphabet_bits: &'a [u8],
@@ -194,7 +195,6 @@ impl<'a> Machine<'a> {
             pos: 0,
             #[cfg(target_arch = "x86_64")]
             rows: lanes::Rows::new(),
-            #[cfg(target_arch = "x86_64")]
             level: level_of(path),
         }
     }
@@ -276,9 +276,8 @@ impl<'a> Machine<'a> {
         released
     }
 
-    /// Whether the vector kernel may take over: every lane is in PROC, with
-    /// payload to read, or in DRAIN.
-    #[cfg(target_arch = "x86_64")]
+    /// Whether a kernel may take over: every lane is in PROC, with payload to
+    /// read, or in DRAIN.
     fn burst_ready(&self) -> bool {
         let lanes = self.ctrl.0[..self.n].iter().zip(&self.in_rem.0);
         lanes.into_iter().all(|(&ctrl, &in_rem)| match ctrl {
@@ -288,18 +287,16 @@ impl<'a> Machine<'a> {
         })
     }
 
-    /// The lanes' hand-over to a vector kernel, if they are fit for one: the
-    /// lanes, and what the machine had moved before.
-    #[cfg(target_arch = "x86_64")]
+    /// The lanes' hand-over to a kernel, if they are fit for one: the lanes,
+    /// and what the machine had moved before.
     fn burst_begin(&mut self, rec: &[u8]) -> Option<(Lanes, Progress)> {
-        if self.level == Level::Scalar || !self.burst_ready() {
+        if !self.burst_ready() {
             return None;
         }
         let before = self.progress();
         Lanes::enter(self, rec).map(|lanes| (lanes, before))
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn progress(&self) -> Progress {
         let sum = |r: &Row| r.0[..self.n].iter().fold(0u32, |a, &v| a.wrapping_add(v));
         (
@@ -312,14 +309,16 @@ impl<'a> Machine<'a> {
     }
 
     /// The kernel of the machine's level on its lanes.
-    #[cfg(target_arch = "x86_64")]
     fn kernel(&self, lanes: &mut Lanes, rec: &mut [u8]) -> (usize, u32) {
         match self.level {
             // SAFETY: the level is only Avx512 where the CPU has what the
             // kernel enables, and the lanes are in PROC or DRAIN.
+            #[cfg(target_arch = "x86_64")]
             Level::Avx512 => unsafe { avx512::run(lanes, &self.rows, self.stream, rec) },
             // SAFETY: as above, for AVX2 and POPCNT.
-            _ => unsafe { avx2::run(lanes, &self.rows, self.stream, rec) },
+            #[cfg(target_arch = "x86_64")]
+            Level::Avx2 => unsafe { avx2::run(lanes, &self.rows, self.stream, rec) },
+            Level::Plain => plain::run(lanes, self.models, self.stream, rec),
         }
     }
 
@@ -327,7 +326,6 @@ impl<'a> Machine<'a> {
     /// the end of the last clock as the scalar clock does. Returns the clocks
     /// run, and whether the lanes moved at all: lanes that cannot move are
     /// stuck.
-    #[cfg(target_arch = "x86_64")]
     fn burst_end(
         &mut self,
         lanes: Lanes,
@@ -347,8 +345,8 @@ impl<'a> Machine<'a> {
         Ok((ran, ended != 0 || self.progress() != before))
     }
 
-    /// Runs the vector kernel for as long as it may.
-    #[cfg(all(test, target_arch = "x86_64"))]
+    /// Runs the kernel for as long as it may.
+    #[cfg(test)]
     fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
         let Some((mut lanes, before)) = self.burst_begin(rec) else {
             return Ok((0, false));
@@ -358,7 +356,6 @@ impl<'a> Machine<'a> {
     }
 
     /// The element the lanes are on: lanes whose slot is full have written it.
-    #[cfg(target_arch = "x86_64")]
     fn element(&self) -> usize {
         self.written.0[0] as usize - (self.slots & 1) as usize
     }
@@ -543,10 +540,8 @@ impl<'a> Job<'a> {
         (self.result.expect("a finished job"), self.rec)
     }
 
-    /// The scalar clocks that bring the lanes to where a vector kernel can
-    /// take them over, and the lanes handed over; `None` if the job is done
-    /// first, or has no kernel.
-    #[cfg(target_arch = "x86_64")]
+    /// The scalar clocks that bring the lanes to where a kernel can take them
+    /// over, and the lanes handed over; `None` if the job is done first.
     fn ready(&mut self) -> Option<(Lanes, Progress)> {
         loop {
             if self.result.is_some() {
@@ -607,79 +602,65 @@ impl<'a> Job<'a> {
 }
 
 /// A round for one or two jobs that are not finished: the scalar clocks that
-/// bring each one's lanes in step, a burst of the vector kernel (two chunks
-/// in one loop where there are two and the CPU has AVX-512), and a scalar
-/// clock of each.
+/// bring each one's lanes in step, a burst of the kernel (two chunks in one
+/// loop where there are two and the CPU has AVX-512), and a scalar clock of
+/// each.
 pub(crate) fn step(a: &mut Job<'_>, b: Option<&mut Job<'_>>) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let mut b = b;
-        let ta = a.ready();
-        let tb = b.as_deref_mut().and_then(Job::ready);
-        let rec_a = &mut a.rec[..a.target * 16];
-        match (ta, tb, b) {
-            (Some((mut la, before_a)), Some((mut lb, before_b)), Some(b))
-                if a.m.level == Level::Avx512 && b.m.level == Level::Avx512 =>
-            {
-                let rec_b = &mut b.rec[..b.target * 16];
-                // SAFETY: both jobs are at the level Avx512, which is only set
-                // where the CPU has what the kernel enables, and the lanes are
-                // in PROC or DRAIN.
-                let [ran_a, ran_b] = unsafe {
-                    avx512::run_pair(
-                        avx512::Side {
-                            lanes: &mut la,
-                            rows: &a.m.rows,
-                            stream: a.m.stream,
-                            rec: rec_a,
-                        },
-                        avx512::Side {
-                            lanes: &mut lb,
-                            rows: &b.m.rows,
-                            stream: b.m.stream,
-                            rec: rec_b,
-                        },
-                    )
-                };
-                let (ra, rb) = (
-                    a.m.burst_end(la, before_a, ran_a, rec_a),
-                    b.m.burst_end(lb, before_b, ran_b, rec_b),
-                );
+    let mut b = b;
+    let ta = a.ready();
+    let tb = b.as_deref_mut().and_then(Job::ready);
+    let rec_a = &mut a.rec[..a.target * 16];
+    match (ta, tb, b) {
+        #[cfg(target_arch = "x86_64")]
+        (Some((mut la, before_a)), Some((mut lb, before_b)), Some(b))
+            if a.m.level == Level::Avx512 && b.m.level == Level::Avx512 =>
+        {
+            let rec_b = &mut b.rec[..b.target * 16];
+            // SAFETY: both jobs are at the level Avx512, which is only set
+            // where the CPU has what the kernel enables, and the lanes are
+            // in PROC or DRAIN.
+            let [ran_a, ran_b] = unsafe {
+                avx512::run_pair(
+                    avx512::Side {
+                        lanes: &mut la,
+                        rows: &a.m.rows,
+                        stream: a.m.stream,
+                        rec: rec_a,
+                    },
+                    avx512::Side {
+                        lanes: &mut lb,
+                        rows: &b.m.rows,
+                        stream: b.m.stream,
+                        rec: rec_b,
+                    },
+                )
+            };
+            let (ra, rb) = (
+                a.m.burst_end(la, before_a, ran_a, rec_a),
+                b.m.burst_end(lb, before_b, ran_b, rec_b),
+            );
+            a.scalar(ra);
+            b.scalar(rb);
+        }
+        (ta, tb, b) => {
+            let ra = ta.map(|(mut lanes, before)| {
+                let ran = a.m.kernel(&mut lanes, rec_a);
+                a.m.burst_end(lanes, before, ran, rec_a)
+            });
+            if let Some(ra) = ra {
                 a.scalar(ra);
+            }
+            if let (Some(b), Some((mut lanes, before))) = (b, tb) {
+                let rec_b = &mut b.rec[..b.target * 16];
+                let ran = b.m.kernel(&mut lanes, rec_b);
+                let rb = b.m.burst_end(lanes, before, ran, rec_b);
                 b.scalar(rb);
-            }
-            (ta, tb, b) => {
-                let ra = ta.map(|(mut lanes, before)| {
-                    let ran = a.m.kernel(&mut lanes, rec_a);
-                    a.m.burst_end(lanes, before, ran, rec_a)
-                });
-                if let Some(ra) = ra {
-                    a.scalar(ra);
-                }
-                if let (Some(b), Some((mut lanes, before))) = (b, tb) {
-                    let rec_b = &mut b.rec[..b.target * 16];
-                    let ran = b.m.kernel(&mut lanes, rec_b);
-                    let rb = b.m.burst_end(lanes, before, ran, rec_b);
-                    b.scalar(rb);
-                }
-            }
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // No vector kernels: the clocks of each job, to the end.
-        while !a.is_finished() {
-            a.scalar(Ok((0, false)));
-        }
-        if let Some(b) = b {
-            while !b.is_finished() {
-                b.scalar(Ok((0, false)));
             }
         }
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{format::Mode, model::sample_set};
@@ -723,7 +704,7 @@ mod tests {
     /// must end in the same state with the same records.
     #[test]
     fn the_vector_clocks_step_like_the_scalar_ones() {
-        for path in [Path::Avx2, Path::Avx512] {
+        for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
             if path.supported() {
                 vector_clocks_step_like_scalar_ones_on(path);
             }
@@ -853,7 +834,7 @@ mod tests {
     /// more symbols to make, than it counts run on across its stops.
     #[test]
     fn lanes_with_long_counters_run_on_like_the_scalar_clocks() {
-        for path in [Path::Avx2, Path::Avx512] {
+        for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
             if !path.supported() {
                 continue;
             }
