@@ -7,7 +7,8 @@
 //! tables, rebuild BC1, BC3, BC4, BC5 and BC7 blocks.
 //!
 //! The crate holds none of those tables: the caller supplies them as one file,
-//! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk.
+//! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk. [`decode_many`]
+//! unpacks several, two at a time, which is faster on a CPU with AVX-512.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {

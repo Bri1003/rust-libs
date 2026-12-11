@@ -15,5 +15,9 @@ repository.workspace = true
 # decode, and its decoder is what ours must agree with, byte for byte.
 fast-bcpack = { workspace = true }
 
+[[bench]]
+name = "decode"
+harness = false
+
 [lints]
 workspace = true

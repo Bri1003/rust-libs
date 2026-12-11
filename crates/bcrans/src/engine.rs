@@ -610,9 +610,10 @@ impl<'a> Job<'a> {
 /// bring each one's lanes in step, a burst of the vector kernel (two chunks
 /// in one loop where there are two and the CPU has AVX-512), and a scalar
 /// clock of each.
-pub(crate) fn step(a: &mut Job<'_>, mut b: Option<&mut Job<'_>>) {
+pub(crate) fn step(a: &mut Job<'_>, b: Option<&mut Job<'_>>) {
     #[cfg(target_arch = "x86_64")]
     {
+        let mut b = b;
         let ta = a.ready();
         let tb = b.as_deref_mut().and_then(Job::ready);
         let rec_a = &mut a.rec[..a.target * 16];
@@ -667,9 +668,12 @@ pub(crate) fn step(a: &mut Job<'_>, mut b: Option<&mut Job<'_>>) {
     #[cfg(not(target_arch = "x86_64"))]
     {
         // No vector kernels: the clocks of each job, to the end.
-        for job in std::iter::once(a).chain(b) {
-            while !job.is_finished() {
-                job.scalar(Ok((0, false)));
+        while !a.is_finished() {
+            a.scalar(Ok((0, false)));
+        }
+        if let Some(b) = b {
+            while !b.is_finished() {
+                b.scalar(Ok((0, false)));
             }
         }
     }
@@ -730,7 +734,9 @@ mod tests {
         let models = sample_set();
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
         let (mut ended, mut failed, mut declined, mut stopped) = (0, 0, 0, 0);
-        for round in 0..6000 {
+        // Miri runs a few hundred times slower: a few rounds of the same kinds.
+        let rounds = if cfg!(miri) { 60 } else { 6000 };
+        for round in 0..rounds {
             let mode = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7][round % 5];
             let bits = mode.alphabet_bits();
             let n = bits.len();
@@ -838,7 +844,7 @@ mod tests {
         }
         // The cases that matter did come up.
         assert!(
-            ended > 200 && failed > 20 && stopped > 200 && declined < 3000,
+            cfg!(miri) || (ended > 200 && failed > 20 && stopped > 200 && declined < 3000),
             "ended {ended}, failed {failed}, stopped {stopped}, declined {declined}"
         );
     }
@@ -855,7 +861,9 @@ mod tests {
             let mut r = Rng(0x1234_5678_9ABC_DEF1);
             let bits = Mode::Bc1.alphabet_bits();
             let n = bits.len();
-            let stream: Vec<u8> = (0..1_000_000).map(|_| r.next() as u8).collect();
+            // Miri: a shorter stream, the same target, which the run does not reach.
+            let bytes = if cfg!(miri) { 40_000 } else { 1_000_000 };
+            let stream: Vec<u8> = (0..bytes).map(|_| r.next() as u8).collect();
             let target = 150_000;
             let c = lanes::COUNT_MAX;
             let mut m = Machine::new(&models, bits, target, &stream, Path::Scalar);

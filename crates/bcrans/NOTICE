@@ -6,7 +6,7 @@ repository). It owes the following to the work of others.
 1. silicon-rans, by Microsoft (MIT)
    https://github.com/microsoft/silicon-rans
 
-   The lane decoder in src/rans.rs follows the `decoder` module of
+   The lane decoder in src/engine.rs and its kernels follow the `decoder` module of
    mdu_minirans.v: the fragment headers, the two-phase state machine, the
    renormalisation, the reserved slot of the cumulative range, the inverse and
    forward distributions. No file of silicon-rans is copied and none of its

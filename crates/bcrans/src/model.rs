@@ -106,6 +106,10 @@ impl Model {
 /// before it, and the symbol inside the segment a division, done as a multiply
 /// by the reciprocal and one correction.
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(dead_code, reason = "only the vector kernels read them")
+)]
 pub(crate) struct Segments {
     /// `(start - 1) ^ 0x8000` of segments 1 to 8, for a signed compare of
     /// `cf ^ 0x8000`; `0x7FFF`, which nothing exceeds, for a segment the model lacks.
@@ -181,6 +185,10 @@ pub(crate) struct ModelSet {
     /// `fw[m << 8 | sym]`: the `f << 16 | c` of the symbol.
     pub(crate) fw: Vec<u32>,
     /// The models as the vector kernel searches them.
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(dead_code, reason = "only the vector kernels read them")
+    )]
     pub(crate) segments: Vec<Segments>,
 }
 
@@ -241,6 +249,10 @@ pub(crate) fn sample(eab: usize, seed: u32) -> Model {
 
 /// A full set of sample models.
 #[cfg(test)]
+#[cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(dead_code, reason = "the vector kernels' tests use it")
+)]
 pub(crate) fn sample_set() -> ModelSet {
     let models: Vec<Model> = (0..8)
         .flat_map(|eab| (0..16).map(move |q| sample(eab, 17 * eab as u32 + q)))
