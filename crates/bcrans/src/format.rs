@@ -66,12 +66,12 @@ impl Mode {
 /// The decoded symbols of a chunk: one record of 16 bytes per element, byte
 /// `l` of the record of element `e` being lane `l`'s `e`-th symbol. A block of
 /// 8 bytes is one element, a block of 16 bytes two (E, then O).
-pub(crate) struct Records {
-    data: Vec<u8>,
+pub(crate) struct Records<'a> {
+    data: &'a [u8],
 }
 
-impl Records {
-    pub(crate) fn new(data: Vec<u8>) -> Records {
+impl<'a> Records<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Records<'a> {
         Records { data }
     }
 

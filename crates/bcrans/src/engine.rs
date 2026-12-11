@@ -88,9 +88,49 @@ struct Machine<'a> {
     slots: u32,
     /// Bytes of the stream served so far.
     pos: usize,
+    /// The constants of the lanes' models, for the vector kernel.
+    #[cfg(target_arch = "x86_64")]
+    rows: Box<avx2::Rows>,
 }
 
-impl Machine<'_> {
+impl<'a> Machine<'a> {
+    /// Lanes that have read nothing, with `target` symbols to produce.
+    fn new(
+        models: &'a ModelSet,
+        alphabet_bits: &'a [u8],
+        target: usize,
+        stream: &'a [u8],
+    ) -> Machine<'a> {
+        let row = |v: u32| Row([v; MAX_LANES]);
+        Machine {
+            n: alphabet_bits.len(),
+            alphabet_bits,
+            models,
+            stream,
+            ctrl: row(HDR0),
+            x0: row(0),
+            x1: row(0),
+            ib: row(0),
+            ibf: row(0),
+            sym: row(0),
+            symf: row(0),
+            in_rem: row(0),
+            out_rem: row(target as u32),
+            model: row(0),
+            written: row(0),
+            hdr3: [false; MAX_LANES],
+            flush: [false; MAX_LANES],
+            q: [0; MAX_LANES],
+            eab: [0; MAX_LANES],
+            done: [false; MAX_LANES],
+            final_state: [0; MAX_LANES],
+            slots: 0,
+            pos: 0,
+            #[cfg(target_arch = "x86_64")]
+            rows: avx2::Rows::new(),
+        }
+    }
+
     fn needs_byte(&self, j: usize) -> bool {
         self.ibf.0[j] == 0
             && match self.ctrl.0[j] {
@@ -375,32 +415,7 @@ pub(crate) fn decode(
     let simd = simd && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt");
     #[cfg(not(target_arch = "x86_64"))]
     let _ = simd;
-    let row = |v: u32| Row([v; MAX_LANES]);
-    let mut m = Machine {
-        n,
-        alphabet_bits,
-        models,
-        stream,
-        ctrl: row(HDR0),
-        x0: row(0),
-        x1: row(0),
-        ib: row(0),
-        ibf: row(0),
-        sym: row(0),
-        symf: row(0),
-        in_rem: row(0),
-        out_rem: row(target as u32),
-        model: row(0),
-        written: row(0),
-        hdr3: [false; MAX_LANES],
-        flush: [false; MAX_LANES],
-        q: [0; MAX_LANES],
-        eab: [0; MAX_LANES],
-        done: [false; MAX_LANES],
-        final_state: [0; MAX_LANES],
-        slots: 0,
-        pos: 0,
-    };
+    let mut m = Machine::new(models, alphabet_bits, target, stream);
     let mut quiet = 0;
     loop {
         #[cfg(target_arch = "x86_64")]
@@ -478,7 +493,7 @@ mod tests {
         }
         let models = sample_set();
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-        let (mut ended, mut failed) = (0, 0);
+        let (mut ended, mut failed, mut declined, mut stopped) = (0, 0, 0, 0);
         for round in 0..6000 {
             let mode = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7][round % 5];
             let bits = mode.alphabet_bits();
@@ -488,33 +503,10 @@ mod tests {
             let stream: Vec<u8> = (0..16 + 8 * 60 + r.below(5) as usize)
                 .map(|_| r.next() as u8)
                 .collect();
-            let mut m = Machine {
-                n,
-                alphabet_bits: bits,
-                models: &models,
-                stream: &stream,
-                ctrl: Row([HDR0; MAX_LANES]),
-                x0: Row([0; MAX_LANES]),
-                x1: Row([0; MAX_LANES]),
-                ib: Row([0; MAX_LANES]),
-                ibf: Row([0; MAX_LANES]),
-                sym: Row([0; MAX_LANES]),
-                symf: Row([0; MAX_LANES]),
-                in_rem: Row([0; MAX_LANES]),
-                out_rem: Row([0; MAX_LANES]),
-                model: Row([0; MAX_LANES]),
-                written: Row([0; MAX_LANES]),
-                hdr3: [false; MAX_LANES],
-                flush: [false; MAX_LANES],
-                q: [0; MAX_LANES],
-                eab: [0; MAX_LANES],
-                done: [false; MAX_LANES],
-                final_state: [0; MAX_LANES],
-                slots: 0,
-                pos: 0,
-            };
+            let mut m = Machine::new(&models, bits, target, &stream);
             let mut rec = vec![0u8; target * 16];
             let crowded = r.below(3);
+            let mixed = r.below(4) == 0;
             let draining = r.below(3);
             for j in 0..n {
                 let drain = draining == 2 || (draining == 1 && r.below(4) == 0);
@@ -527,13 +519,24 @@ mod tests {
                 m.ibf.0[j] = r.mask(if crowded == 0 { 8 } else { 2 });
                 m.ib.0[j] = r.next() & 0xFF;
                 m.symf.0[j] = r.mask(2);
-                m.sym.0[j] = r.below(1 << bits[j].min(8));
                 let spread = if r.below(3) == 0 { 3 } else { 1000 };
                 m.in_rem.0[j] = if drain { 0 } else { 2 + r.below(spread) };
-                m.out_rem.0[j] = [0, 1, 2, r.below(50), 1000][r.below(5) as usize];
+                m.out_rem.0[j] = [0, 1, 2, r.below(50), 1000, 70_000][r.below(6) as usize];
                 m.model.0[j] = (u32::from(bits[j]) - 3 + r.below(4).min(u32::from(bits[j]) - 3))
                     * 16
                     + r.below(16);
+                // The symbol that waits to update the state is the one the
+                // state holds, but in some rounds any symbol.
+                m.sym.0[j] = if mixed {
+                    r.below(1 << bits[j].min(8))
+                } else {
+                    u32::from(models.inverse(m.model.0[j] as usize, m.x1.0[j]))
+                };
+                // The slot 0 is the scalar clock's: nothing waits to update from it.
+                let c = models.fw[(m.model.0[j] as usize) << 8 | m.sym.0[j] as usize] & 0xFFFF;
+                if !mixed && (m.x1.0[j] & 0xFFFF) < c {
+                    m.symf.0[j] = 0;
+                }
                 let slot = m.symf.0[j] != 0 && r.below(3) == 0;
                 m.slots |= u32::from(slot) << j;
                 m.written.0[j] = (elem + usize::from(slot)) as u32;
@@ -543,11 +546,11 @@ mod tests {
             }
             let mut vector_rec = rec.clone();
             let mut v = clone_machine(&m);
-            let m_ctrl_before = m.ctrl.0;
             if !v.burst_ready() {
                 continue;
             }
             let what = format!("round {round} {mode:?}");
+            let ctrl_before = m.ctrl.0;
             let Ok((ran, _)) = v.burst(&mut vector_rec) else {
                 // A lane that ended with a state it may not end in: the
                 // scalar clocks refuse it too, within the run.
@@ -558,7 +561,15 @@ mod tests {
                 );
                 continue;
             };
-            ended += usize::from(v.ctrl.0[..n] != m_ctrl_before[..n]);
+            if ran == 0 {
+                // Declined, or stopped at the slot 0: nothing happened.
+                declined += 1;
+                assert_eq!(m.x1.0, v.x1.0, "{what}: a declined run moves nothing");
+                assert_eq!(rec, vector_rec, "{what}: a declined run writes nothing");
+                continue;
+            }
+            stopped += usize::from(v.ctrl.0[..n] == ctrl_before[..n]);
+            ended += usize::from(v.ctrl.0[..n] != ctrl_before[..n]);
             for _ in 0..ran {
                 m.clock(&mut rec).expect("a clock the vector ones ran");
             }
@@ -590,34 +601,33 @@ mod tests {
             assert_eq!(rec, vector_rec, "{what}: records");
         }
         // The cases that matter did come up.
-        assert!(ended > 200 && failed > 20, "ended {ended}, failed {failed}");
+        assert!(
+            ended > 200 && failed > 20 && stopped > 200 && declined < 3000,
+            "ended {ended}, failed {failed}, stopped {stopped}, declined {declined}"
+        );
     }
 
     fn clone_machine<'a>(m: &Machine<'a>) -> Machine<'a> {
-        Machine {
-            n: m.n,
-            alphabet_bits: m.alphabet_bits,
-            models: m.models,
-            stream: m.stream,
-            ctrl: m.ctrl,
-            x0: m.x0,
-            x1: m.x1,
-            ib: m.ib,
-            ibf: m.ibf,
-            sym: m.sym,
-            symf: m.symf,
-            in_rem: m.in_rem,
-            out_rem: m.out_rem,
-            model: m.model,
-            written: m.written,
-            hdr3: m.hdr3,
-            flush: m.flush,
-            q: m.q,
-            eab: m.eab,
-            done: m.done,
-            final_state: m.final_state,
-            slots: m.slots,
-            pos: m.pos,
-        }
+        let mut c = Machine::new(m.models, m.alphabet_bits, 0, m.stream);
+        c.ctrl = m.ctrl;
+        c.x0 = m.x0;
+        c.x1 = m.x1;
+        c.ib = m.ib;
+        c.ibf = m.ibf;
+        c.sym = m.sym;
+        c.symf = m.symf;
+        c.in_rem = m.in_rem;
+        c.out_rem = m.out_rem;
+        c.model = m.model;
+        c.written = m.written;
+        c.hdr3 = m.hdr3;
+        c.flush = m.flush;
+        c.q = m.q;
+        c.eab = m.eab;
+        c.done = m.done;
+        c.final_state = m.final_state;
+        c.slots = m.slots;
+        c.pos = m.pos;
+        c
     }
 }

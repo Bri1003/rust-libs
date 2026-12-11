@@ -100,6 +100,78 @@ impl Model {
     }
 }
 
+/// A model as the search the vector kernel makes in 16-bit lanes, without a
+/// table: the segment of a slot is the count of segment starts at or below
+/// it, whatever the segment holds is a sum of differences of the segments
+/// before it, and the symbol inside the segment a division, done as a multiply
+/// by the reciprocal and one correction.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Segments {
+    /// `(start - 1) ^ 0x8000` of segments 1 to 8, for a signed compare of
+    /// `cf ^ 0x8000`; `0x7FFF`, which nothing exceeds, for a segment the model lacks.
+    pub(crate) starts: [u16; 8],
+    /// What segments 1 to 8 add to the one before them: base, frequency and
+    /// reciprocal of the frequency.
+    pub(crate) d_base: [u16; 8],
+    pub(crate) d_freq: [u16; 8],
+    pub(crate) d_magic: [u16; 8],
+    /// Frequency and reciprocal of segment 0, whose base is 0.
+    pub(crate) freq0: u16,
+    pub(crate) magic0: u16,
+}
+
+impl Segments {
+    fn new(model: &Model) -> Segments {
+        // 65536 / f, at most 0xFFFF: `mulhi(offset, magic)` is the quotient
+        // or one less.
+        let magic = |k: usize| match model.freq[k] {
+            0 => 0,
+            f => (0x1_0000 / u32::from(f)).min(0xFFFF) as u16,
+        };
+        let mut s = Segments {
+            starts: [0x7FFF; 8],
+            freq0: model.freq[0],
+            magic0: magic(0),
+            ..Segments::default()
+        };
+        for k in 1..model.segments {
+            s.starts[k - 1] = (model.base[k] as u16).wrapping_sub(1) ^ 0x8000;
+            s.d_base[k - 1] = model.base[k].wrapping_sub(model.base[k - 1]) as u16;
+            s.d_freq[k - 1] = model.freq[k].wrapping_sub(model.freq[k - 1]);
+            s.d_magic[k - 1] = magic(k).wrapping_sub(magic(k - 1));
+        }
+        s
+    }
+
+    /// The search on one slot, as the vector kernel makes it: the symbol, the
+    /// frequency of the update and what the update adds to it (the slot less
+    /// the symbol's cumulative frequency). Slot 0 is not searched: its update
+    /// has no such addend.
+    #[cfg(test)]
+    pub(crate) fn search(&self, cf: u16) -> (u16, u16, u16) {
+        let slot = (cf ^ 0x8000) as i16;
+        let (mut seg, mut base, mut f, mut magic) = (0usize, 0u16, self.freq0, self.magic0);
+        for k in 0..8 {
+            if slot > self.starts[k] as i16 {
+                seg += 1;
+                base = base.wrapping_add(self.d_base[k]);
+                f = f.wrapping_add(self.d_freq[k]);
+                magic = magic.wrapping_add(self.d_magic[k]);
+            }
+        }
+        let first = [0u16, 1, 2, 4, 8, 16, 32, 64, 128][seg];
+        let offset = cf.wrapping_sub(base);
+        let mut q = ((u32::from(offset) * u32::from(magic)) >> 16) as u16;
+        let mut r = offset.wrapping_sub(q.wrapping_mul(f));
+        if r >= f {
+            q += 1;
+            r -= f;
+        }
+        let less = u16::from(seg == 0);
+        (first + q, f.wrapping_sub(less), r.wrapping_sub(less))
+    }
+}
+
 /// Models as lookup tables, every model's after the other's.
 #[derive(Debug)]
 pub(crate) struct ModelSet {
@@ -108,6 +180,8 @@ pub(crate) struct ModelSet {
     pub(crate) lut: Vec<u8>,
     /// `fw[m << 8 | sym]`: the `f << 16 | c` of the symbol.
     pub(crate) fw: Vec<u32>,
+    /// The models as the vector kernel searches them.
+    pub(crate) segments: Vec<Segments>,
 }
 
 impl ModelSet {
@@ -121,7 +195,11 @@ impl ModelSet {
                 &mut fw[m << 8..(m + 1) << 8],
             );
         }
-        ModelSet { lut, fw }
+        ModelSet {
+            lut,
+            fw,
+            segments: models.iter().map(Segments::new).collect(),
+        }
     }
 
     /// The state after decoding `sym` from `x` with model `m`.
@@ -204,6 +282,41 @@ mod tests {
                         "model {m} sym {sym}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The search the vector kernel makes gives the table's symbol, and an
+    /// update that is the table's, for every slot of every model.
+    #[test]
+    fn the_segment_search_agrees_with_the_tables() {
+        let mut models: Vec<Model> = (0..8)
+            .flat_map(|eab| (0..16).map(move |q| sample(eab, 17 * eab as u32 + q)))
+            .collect();
+        // The extremes: a symbol that takes almost everything, or nothing but a slot.
+        for freq0 in [1u16, 2, 255, 256, 32768, 65534, 65535] {
+            let mut freq = [0u16; MAX_SEGMENTS];
+            freq[0] = freq0;
+            freq[1] = (65536 - u32::from(freq0)) as u16;
+            if let Ok(m) = Model::new(0, freq) {
+                models.push(m);
+            }
+        }
+        for (i, model) in models.iter().enumerate() {
+            let segments = Segments::new(model);
+            for cf in 0..=u16::MAX {
+                let (sym, f, r) = segments.search(cf);
+                assert_eq!(sym, u16::from(model.inverse(cf)), "model {i} slot {cf}");
+                // The table's update: `f * (x >> 16) + cf - c`.
+                let x = 0xABCD_0000 | u32::from(cf);
+                let by_table = model.advance(x, sym as u8);
+                if cf == 0 {
+                    // Slot 0: the update's addend is -1, which the kernel does not take.
+                    assert_eq!(sym, 0);
+                    continue;
+                }
+                let by_search = u32::from(f).wrapping_mul(0xABCD).wrapping_add(u32::from(r));
+                assert_eq!(by_search, by_table, "model {i} slot {cf}");
             }
         }
     }

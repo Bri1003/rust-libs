@@ -42,17 +42,49 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// stream; a stream that runs out, or is followed by anything else, is an
 /// error. `out` is left untouched on an error.
 pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_with(bc, chunk, out, tables, true)
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::new());
+    }
+    SCRATCH.with(|s| decode_in(&mut s.borrow_mut(), bc, chunk, out, tables))
+}
+
+/// Working memory of [`decode_in`]: sixteen bytes per element of the chunk
+/// being decoded, kept between calls so that a stream of chunks does not
+/// ask the system for fresh pages each time.
+#[derive(Debug, Default)]
+pub struct Scratch {
+    records: Vec<u8>,
+}
+
+impl Scratch {
+    /// Empty working memory; it grows to the largest chunk it is used on.
+    pub const fn new() -> Scratch {
+        Scratch {
+            records: Vec::new(),
+        }
+    }
+}
+
+/// [`decode`] with working memory of the caller's, to be reused.
+pub fn decode_in(
+    scratch: &mut Scratch,
+    bc: u8,
+    chunk: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    decode_with(scratch, bc, chunk, out, tables, true)
 }
 
 /// [`decode`] on the scalar path only: the reference the vector path is
 /// tested against, and its baseline in the benchmarks.
 #[doc(hidden)]
 pub fn decode_scalar(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_with(bc, chunk, out, tables, false)
+    decode_with(&mut Scratch::new(), bc, chunk, out, tables, false)
 }
 
 fn decode_with(
+    scratch: &mut Scratch,
     bc: u8,
     chunk: &[u8],
     out: &mut [u8],
@@ -71,15 +103,11 @@ fn decode_with(
         });
     }
     let alphabet_bits = mode.alphabet_bits();
-    let mut symbols = vec![0u8; target * 16];
-    let consumed = engine::decode(
-        &tables.models,
-        alphabet_bits,
-        target,
-        chunk,
-        &mut symbols,
-        simd,
-    )?;
+    if scratch.records.len() < target * 16 {
+        scratch.records.resize(target * 16, 0);
+    }
+    let symbols = &mut scratch.records[..target * 16];
+    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, symbols, simd)?;
     if chunk[consumed..].iter().any(|&b| b != 0) {
         return Err(Error::TrailingBytes);
     }
