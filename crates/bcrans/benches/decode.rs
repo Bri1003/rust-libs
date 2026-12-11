@@ -38,8 +38,13 @@ fn rate(bytes: usize, reps: usize, mut pass: impl FnMut()) -> f64 {
 
 fn main() {
     let bytes = table_bytes(1);
-    let theirs = fast_bcpack::Tables::parse(&bytes).expect("their tables");
-    let ours = bcrans::Tables::parse(&bytes).expect("our tables");
+    let (rank, dictionary) = encode::synthetic_bc2(1);
+    let theirs = fast_bcpack::Tables::parse(&bytes)
+        .and_then(|t| t.with_bc2(&rank, &dictionary))
+        .expect("their tables");
+    let ours = bcrans::Tables::parse(&bytes)
+        .and_then(|t| t.with_bc2(&rank, &dictionary))
+        .expect("our tables");
     let wide = Path::Avx512.supported();
     println!(
         "bcrans {}, {} path; megabytes of blocks a second, one thread, median of 5",
@@ -56,9 +61,11 @@ fn main() {
     println!("| --- | ---: | ---: | ---: |");
     for (name, mode, bc, block_bytes) in [
         ("BC1", Mode::Bc1, 1u8, 8usize),
+        ("BC2", Mode::Bc2, 2, 16),
         ("BC3", Mode::Bc3, 3, 16),
         ("BC4", Mode::Bc4, 4, 8),
         ("BC5", Mode::Bc5, 5, 16),
+        ("BC6H", Mode::Bc6h, 6, 16),
         ("BC7", Mode::Bc7, 7, 16),
     ] {
         let blocks = 32_768;

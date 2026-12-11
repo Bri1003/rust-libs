@@ -44,9 +44,9 @@ use format::{Mode, Records};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Unpacks `chunk`, a stream of BC format `bc` (1 to 7, 6 being BC6H), into
-/// `out`, whose length gives the block count. BC2 needs [`Tables::with_bc2`]. Zero padding may follow the
-/// stream; a stream that runs out, or is followed by anything else, is an
-/// error. `out` is left untouched on an error.
+/// `out`, whose length gives the block count. BC2 needs [`Tables::with_bc2`].
+/// Zero padding may follow the stream; a stream that runs out, or is followed
+/// by anything else, is an error. `out` is left untouched on an error.
 pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Scratch> = const { std::cell::RefCell::new(Scratch::new()) };

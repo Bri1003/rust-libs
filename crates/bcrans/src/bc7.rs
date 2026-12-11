@@ -180,8 +180,13 @@ struct Plan {
     ix_keep: [u128; 2],
     /// The bits the mode, partition, rotation and index selection write.
     header: u128,
-    /// The fields of the state, in the block.
+    /// The endpoint and p-bit fields of the state, in the block.
     puts: Vec<Put>,
+    /// Per index set: the bit of the block its indices start at, and where in
+    /// the set's packed bits each anchor's dropped top bit is, from the last
+    /// pixel back.
+    ix_dst: [u8; 2],
+    ix_cuts: [[u8; 3]; 2],
 }
 
 /// An endpoint byte of a row and the lane symbol that moves it.
@@ -194,9 +199,8 @@ struct EpField {
     shift: u8,
 }
 
-/// Bits of the state in the block: byte `src` of the flat state (24
-/// endpoint bytes, 16 indices of set 0, 16 of set 1) shifted right by `sh`,
-/// masked, at bit `dst`.
+/// Bits of the state in the block: endpoint byte `src` (24 of them) shifted
+/// right by `sh`, masked, at bit `dst`.
 #[derive(Clone, Copy, Default)]
 struct Put {
     src: u8,
@@ -303,10 +307,12 @@ impl Plan {
         let anchors = c.anchors();
         let mut set = |plan: &mut Plan, s: usize| {
             let b = u32::from(bits[s]);
-            for p in 0..16 {
-                let anchor = u32::from(anchors >> p & 1);
-                put(plan, 24 + 16 * s + p, 4 - b, b - anchor);
+            plan.ix_dst[s] = at as u8;
+            let cuts = (0..16).rev().filter(|p| anchors >> p & 1 != 0);
+            for (k, p) in cuts.enumerate() {
+                plan.ix_cuts[s][k] = (b * p + b - 1) as u8;
             }
+            at += 16 * b - anchors.count_ones();
         };
         match mode {
             4 => {
@@ -510,15 +516,47 @@ pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
 /// The low four bits of every byte.
 const NIBBLES: u128 = u128::from_le_bytes([0x0F; 16]);
 
+/// Eight values of `b` bits, a byte each, as `8 * b` contiguous bits: the
+/// values of the neighbours are merged in pairs, then pairs of pairs, and so on.
+#[inline]
+fn squeeze(v: u64, b: u32) -> u64 {
+    let v = (v | v >> (8 - b)) & (((1 << (2 * b)) - 1) * 0x0001_0001_0001_0001);
+    let v = (v | v >> (16 - 2 * b)) & (((1 << (4 * b)) - 1) * 0x0000_0001_0000_0001);
+    (v | v >> (32 - 4 * b)) & ((1 << (8 * b)) - 1)
+}
+
+/// The bits of an index set of `b` bits an index: its top-aligned nibbles as
+/// bytes of `b` bits, squeezed together, less the top bit of each anchor
+/// (`cuts`, from the last one back).
+#[inline]
+fn pack_indices(ix: &[u8; 16], b: u32, cuts: &[u8]) -> u64 {
+    let keep = ((1 << b) - 1) * 0x0101_0101_0101_0101;
+    let half = |at: usize| {
+        let v = u64::from_le_bytes(ix[at..at + 8].try_into().expect("8 bytes"));
+        squeeze(v >> (4 - b) & keep, b)
+    };
+    let mut bits = half(0) | half(8) << (8 * b);
+    for &cut in cuts {
+        let low = (1u64 << cut) - 1;
+        bits = bits & low | bits >> (cut + 1) << cut;
+    }
+    bits
+}
+
 /// A state as BC7 block bytes.
 #[inline]
 fn pack(plan: &Plan, st: &State, out: &mut [u8]) {
-    let mut flat = [0u8; 56];
-    flat[..24].copy_from_slice(st.ep.as_flattened());
-    flat[24..].copy_from_slice(st.ix.as_flattened());
+    let ep = st.ep.as_flattened();
     let mut v = plan.header;
     for p in &plan.puts {
-        v |= u128::from((flat[usize::from(p.src)] >> p.sh) & p.mask) << p.dst;
+        v |= u128::from((ep[usize::from(p.src)] >> p.sh) & p.mask) << p.dst;
+    }
+    for set in 0..2 {
+        let b = u32::from(plan.ix_bits[set]);
+        if b != 0 {
+            let cuts = &plan.ix_cuts[set][..usize::from(plan.subsets)];
+            v |= u128::from(pack_indices(&st.ix[set], b, cuts)) << plan.ix_dst[set];
+        }
     }
     out[..16].copy_from_slice(&v.to_le_bytes());
 }

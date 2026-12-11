@@ -117,7 +117,8 @@ pub(crate) struct Segments {
     /// What the search finds in segments 0 to 8: the base the offset counts
     /// from, the frequency and its reciprocal. Segment 0 is the symbol 0
     /// without its first slot (slot 0 is never searched): it starts at 1 and
-    /// is one slot narrower, which is what its update takes.
+    /// is one slot narrower, which is what its update takes; it holds one
+    /// symbol, so its quotient is 0 and its reciprocal 0.
     pub(crate) at_base: [u16; 9],
     pub(crate) at_freq: [u16; 9],
     pub(crate) at_magic: [u16; 9],
@@ -140,7 +141,6 @@ impl Segments {
         };
         s.at_base[0] = 1;
         s.at_freq[0] = model.freq[0] - 1;
-        s.at_magic[0] = magic_of(model.freq[0] - 1);
         for k in 1..model.segments {
             s.at_base[k] = model.base[k] as u16;
             s.at_freq[k] = model.freq[k];

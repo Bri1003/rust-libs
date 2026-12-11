@@ -5,7 +5,7 @@ Reusable Rust libraries, one crate per folder in `crates/`.
 | Crate | What it is |
 | --- | --- |
 | [`hold`](crates/hold) | A global allocator that keeps the large blocks it frees and makes the small ones in pages of its own. |
-| [`bcrans`](crates/bcrans) | A decoder for BCPack, the rANS streams of the Xbox Series decompression unit: BC1, BC3, BC4, BC5 and BC7 blocks. |
+| [`bcrans`](crates/bcrans) | A decoder for BCPack, the rANS streams of the Xbox Series decompression unit: BC1 to BC7 blocks. |
 
 ## Depending on a crate
 
