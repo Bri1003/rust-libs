@@ -18,6 +18,9 @@
 //! The state of the lanes is kept as one array per field, so that the same
 //! state can be stepped a lane at a time here or all lanes at once.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 use crate::{error::Error, model::ModelSet};
 
 /// The lower bound of the state: it renormalises up to it a byte at a time.
@@ -143,20 +146,77 @@ impl Machine<'_> {
                 changed = true;
             }
         }
-        let mut active = 0u32;
         for j in 0..self.n {
             if stalled >> j & 1 == 0 {
                 changed |= self.phase1(j)?;
             }
-            if !(self.done[j] && self.symf.0[j] == 0 && self.slots >> j & 1 == 0) {
-                active |= 1 << j;
-            }
         }
-        if self.slots != 0 && self.slots & active == active {
-            self.slots = 0;
-            changed = true;
-        }
+        changed |= self.release();
         Ok(changed)
+    }
+
+    /// The end of a clock: once every lane that is still active holds a
+    /// symbol, the slots are released together. Tells whether they were.
+    fn release(&mut self) -> bool {
+        let active = (0..self.n)
+            .filter(|&j| !(self.done[j] && self.symf.0[j] == 0 && self.slots >> j & 1 == 0))
+            .fold(0u32, |set, j| set | 1 << j);
+        let released = self.slots != 0 && self.slots & active == active;
+        if released {
+            self.slots = 0;
+        }
+        released
+    }
+
+    /// Whether the vector kernel may take over: every lane is in PROC, with
+    /// payload to read, or in DRAIN.
+    #[cfg(target_arch = "x86_64")]
+    fn burst_ready(&self) -> bool {
+        let lanes = self.ctrl.0[..self.n].iter().zip(&self.in_rem.0);
+        lanes.into_iter().all(|(&ctrl, &in_rem)| match ctrl {
+            PROC => in_rem > 0,
+            DRAIN => true,
+            _ => false,
+        })
+    }
+
+    /// Runs the vector kernel for as long as it may, and the end of the last
+    /// clock it ran as the scalar clock does. Returns the clocks run, and
+    /// whether the lanes moved at all: lanes that cannot move are stuck.
+    #[cfg(target_arch = "x86_64")]
+    fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
+        if !self.burst_ready() {
+            return Ok((0, false));
+        }
+        let progress = |m: &Self| {
+            let sum = |r: &Row| r.0[..m.n].iter().fold(0u32, |a, &v| a.wrapping_add(v));
+            (
+                m.pos,
+                m.slots,
+                sum(&m.in_rem),
+                sum(&m.out_rem),
+                sum(&m.written),
+            )
+        };
+        let before = progress(self);
+        // SAFETY: the caller has checked for AVX2 and POPCNT, and every lane
+        // is in PROC with payload to read, or in DRAIN.
+        let (ran, ended) = unsafe { avx2::burst(self, rec) };
+        if ended != 0 {
+            // A lane that has read its last byte, or whose state has run
+            // down, ends its fragment, or itself.
+            for j in (0..self.n).filter(|&j| ended >> j & 1 != 0) {
+                self.transition(j)?;
+            }
+            self.release();
+        }
+        Ok((ran, ended != 0 || progress(self) != before))
+    }
+
+    /// The element the lanes are on: lanes whose slot is full have written it.
+    #[cfg(target_arch = "x86_64")]
+    fn element(&self) -> usize {
+        self.written.0[0] as usize - (self.slots & 1) as usize
     }
 
     fn finished(&self) -> bool {
@@ -289,15 +349,32 @@ impl Machine<'_> {
 /// Decodes `alphabet_bits.len()` lanes of `target` symbols each from
 /// `stream` into `rec`, `target` records of 16 bytes. Returns the bytes of
 /// the stream that the lanes consumed.
+///
+/// With `simd` the lanes run in vector registers wherever the CPU has them
+/// and the lanes are in step; the result is the same either way.
 pub(crate) fn decode(
     models: &ModelSet,
     alphabet_bits: &[u8],
     target: usize,
     stream: &[u8],
     rec: &mut [u8],
+    simd: bool,
 ) -> Result<usize, Error> {
     let n = alphabet_bits.len();
-    debug_assert!(n <= MAX_LANES && rec.len() == target * 16);
+    assert!(
+        n >= 1 && n <= MAX_LANES && rec.len() == target * 16,
+        "lanes and records disagree"
+    );
+    // A model is chosen by the alphabet less what a header narrows: it must
+    // stay among the 128 the tables hold.
+    assert!(
+        alphabet_bits.iter().all(|&b| (3..=7).contains(&b)),
+        "alphabets of 3 to 7 bits"
+    );
+    #[cfg(target_arch = "x86_64")]
+    let simd = simd && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt");
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
     let row = |v: u32| Row([v; MAX_LANES]);
     let mut m = Machine {
         n,
@@ -326,6 +403,15 @@ pub(crate) fn decode(
     };
     let mut quiet = 0;
     loop {
+        #[cfg(target_arch = "x86_64")]
+        if simd {
+            let (ran, moved) = m.burst(rec)?;
+            if moved {
+                quiet = 0;
+            } else if ran > 0 {
+                quiet += 1;
+            }
+        }
         let changed = m.clock(rec)?;
         if m.finished() {
             if let Some(lane) = (0..n).find(|&j| !legal_end_state(m.final_state[j])) {
@@ -340,6 +426,198 @@ pub(crate) fn decode(
             if quiet >= PATIENCE {
                 return Err(Error::Truncated);
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::{format::Mode, model::sample_set};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as u32
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+
+        fn mask(&mut self, odds: u32) -> u32 {
+            if self.below(odds) == 0 { u32::MAX } else { 0 }
+        }
+    }
+
+    /// States that sit on the edges of the comparisons.
+    fn edge_state(r: &mut Rng) -> u32 {
+        match r.below(8) {
+            0 => L - 1,
+            1 => L,
+            2 => L + 1,
+            3 => r.next() % 4,
+            4 => u32::MAX - r.below(3),
+            5 => L - 1 - r.below(300),
+            6 => (L >> 8) + r.below(3),
+            _ => r.next() << 8 ^ r.next(),
+        }
+    }
+
+    /// The vector clocks and the scalar ones, from the same arbitrary state
+    /// of lanes that are in the middle of their payloads or running down,
+    /// must end in the same state with the same records.
+    #[test]
+    fn the_vector_clocks_step_like_the_scalar_ones() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")) {
+            return;
+        }
+        let models = sample_set();
+        let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut ended, mut failed) = (0, 0);
+        for round in 0..6000 {
+            let mode = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7][round % 5];
+            let bits = mode.alphabet_bits();
+            let n = bits.len();
+            let elem = r.below(5) as usize;
+            let target = elem + 200;
+            let stream: Vec<u8> = (0..16 + 8 * 60 + r.below(5) as usize)
+                .map(|_| r.next() as u8)
+                .collect();
+            let mut m = Machine {
+                n,
+                alphabet_bits: bits,
+                models: &models,
+                stream: &stream,
+                ctrl: Row([HDR0; MAX_LANES]),
+                x0: Row([0; MAX_LANES]),
+                x1: Row([0; MAX_LANES]),
+                ib: Row([0; MAX_LANES]),
+                ibf: Row([0; MAX_LANES]),
+                sym: Row([0; MAX_LANES]),
+                symf: Row([0; MAX_LANES]),
+                in_rem: Row([0; MAX_LANES]),
+                out_rem: Row([0; MAX_LANES]),
+                model: Row([0; MAX_LANES]),
+                written: Row([0; MAX_LANES]),
+                hdr3: [false; MAX_LANES],
+                flush: [false; MAX_LANES],
+                q: [0; MAX_LANES],
+                eab: [0; MAX_LANES],
+                done: [false; MAX_LANES],
+                final_state: [0; MAX_LANES],
+                slots: 0,
+                pos: 0,
+            };
+            let mut rec = vec![0u8; target * 16];
+            let crowded = r.below(3);
+            let draining = r.below(3);
+            for j in 0..n {
+                let drain = draining == 2 || (draining == 1 && r.below(4) == 0);
+                m.ctrl.0[j] = if drain { DRAIN } else { PROC };
+                m.flush[j] = r.below(5) == 0;
+                m.x1.0[j] = edge_state(&mut r);
+                if drain && m.x1.0[j] <= L && r.below(4) != 0 {
+                    m.x1.0[j] = L + 1 + r.below(1 << 20);
+                }
+                m.ibf.0[j] = r.mask(if crowded == 0 { 8 } else { 2 });
+                m.ib.0[j] = r.next() & 0xFF;
+                m.symf.0[j] = r.mask(2);
+                m.sym.0[j] = r.below(1 << bits[j].min(8));
+                let spread = if r.below(3) == 0 { 3 } else { 1000 };
+                m.in_rem.0[j] = if drain { 0 } else { 2 + r.below(spread) };
+                m.out_rem.0[j] = [0, 1, 2, r.below(50), 1000][r.below(5) as usize];
+                m.model.0[j] = (u32::from(bits[j]) - 3 + r.below(4).min(u32::from(bits[j]) - 3))
+                    * 16
+                    + r.below(16);
+                let slot = m.symf.0[j] != 0 && r.below(3) == 0;
+                m.slots |= u32::from(slot) << j;
+                m.written.0[j] = (elem + usize::from(slot)) as u32;
+                if slot {
+                    rec[elem * 16 + j] = 1 + r.below(255) as u8;
+                }
+            }
+            let mut vector_rec = rec.clone();
+            let mut v = clone_machine(&m);
+            let m_ctrl_before = m.ctrl.0;
+            if !v.burst_ready() {
+                continue;
+            }
+            let what = format!("round {round} {mode:?}");
+            let Ok((ran, _)) = v.burst(&mut vector_rec) else {
+                // A lane that ended with a state it may not end in: the
+                // scalar clocks refuse it too, within the run.
+                failed += 1;
+                assert!(
+                    (0..200).any(|_| m.clock(&mut rec).is_err()),
+                    "{what}: the scalar clocks accept what the vector ones refuse"
+                );
+                continue;
+            };
+            ended += usize::from(v.ctrl.0[..n] != m_ctrl_before[..n]);
+            for _ in 0..ran {
+                m.clock(&mut rec).expect("a clock the vector ones ran");
+            }
+            for (name, a, b) in [
+                ("ctrl", &m.ctrl, &v.ctrl),
+                ("x1", &m.x1, &v.x1),
+                ("ib", &m.ib, &v.ib),
+                ("ibf", &m.ibf, &v.ibf),
+                ("sym", &m.sym, &v.sym),
+                ("symf", &m.symf, &v.symf),
+                ("in_rem", &m.in_rem, &v.in_rem),
+                ("out_rem", &m.out_rem, &v.out_rem),
+            ] {
+                assert_eq!(a.0[..n], b.0[..n], "{what} after {ran}: {name}");
+            }
+            assert_eq!(m.written.0[..n], v.written.0[..n], "{what}: written");
+            assert_eq!(m.done[..n], v.done[..n], "{what}: done");
+            assert_eq!(
+                m.final_state[..n],
+                v.final_state[..n],
+                "{what}: final states"
+            );
+            assert_eq!(m.flush[..n], v.flush[..n], "{what}: flush");
+            assert_eq!(
+                (m.slots, m.pos),
+                (v.slots, v.pos),
+                "{what}: slots and position"
+            );
+            assert_eq!(rec, vector_rec, "{what}: records");
+        }
+        // The cases that matter did come up.
+        assert!(ended > 200 && failed > 20, "ended {ended}, failed {failed}");
+    }
+
+    fn clone_machine<'a>(m: &Machine<'a>) -> Machine<'a> {
+        Machine {
+            n: m.n,
+            alphabet_bits: m.alphabet_bits,
+            models: m.models,
+            stream: m.stream,
+            ctrl: m.ctrl,
+            x0: m.x0,
+            x1: m.x1,
+            ib: m.ib,
+            ibf: m.ibf,
+            sym: m.sym,
+            symf: m.symf,
+            in_rem: m.in_rem,
+            out_rem: m.out_rem,
+            model: m.model,
+            written: m.written,
+            hdr3: m.hdr3,
+            flush: m.flush,
+            q: m.q,
+            eab: m.eab,
+            done: m.done,
+            final_state: m.final_state,
+            slots: m.slots,
+            pos: m.pos,
         }
     }
 }

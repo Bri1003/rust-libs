@@ -53,6 +53,13 @@ fn same(p: &Pair, bc: u8, stream: &[u8], size: usize, what: &str) -> bool {
         o.is_ok(),
         "{what}: fast-bcpack {t:?}, bcrans {o:?}"
     );
+    let mut scalar = vec![0xA5u8; size];
+    let s = bcrans::decode_scalar(bc, stream, &mut scalar, &p.ours);
+    assert_eq!(o, s, "{what}: the vector and the scalar path disagree");
+    assert!(
+        scalar == ours,
+        "{what}: the vector and the scalar path differ"
+    );
     if t.is_ok() {
         assert!(theirs == ours, "{what}: the blocks differ");
     } else {
@@ -88,6 +95,25 @@ fn every_mode_decodes_like_fast_bcpack() {
                     assert!(ok, "a valid synthetic stream was refused");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn long_chunks_decode_like_fast_bcpack() {
+    let p = pair(5);
+    for &(mode, bc, bytes) in &MODES {
+        for (blocks, max_frag) in [(20_000usize, 70_000usize), (20_000, 3_000), (9_000, 40)] {
+            let (stream, _) =
+                encode::synthetic(mode, 31 + blocks as u64, blocks, max_frag, &p.theirs);
+            let ok = same(
+                &p,
+                bc,
+                &stream,
+                blocks * bytes,
+                &format!("BC{bc} blocks {blocks} frag {max_frag}"),
+            );
+            assert!(ok, "a valid synthetic stream was refused");
         }
     }
 }

@@ -42,6 +42,23 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// stream; a stream that runs out, or is followed by anything else, is an
 /// error. `out` is left untouched on an error.
 pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, chunk, out, tables, true)
+}
+
+/// [`decode`] on the scalar path only: the reference the vector path is
+/// tested against, and its baseline in the benchmarks.
+#[doc(hidden)]
+pub fn decode_scalar(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, chunk, out, tables, false)
+}
+
+fn decode_with(
+    bc: u8,
+    chunk: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+    simd: bool,
+) -> Result<(), Error> {
     let mode = Mode::from_bc(bc).ok_or(Error::UnsupportedFormat(bc))?;
     let block_bytes = mode.block_bytes();
     let blocks = out.len() / block_bytes;
@@ -55,7 +72,14 @@ pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(
     }
     let alphabet_bits = mode.alphabet_bits();
     let mut symbols = vec![0u8; target * 16];
-    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, &mut symbols)?;
+    let consumed = engine::decode(
+        &tables.models,
+        alphabet_bits,
+        target,
+        chunk,
+        &mut symbols,
+        simd,
+    )?;
     if chunk[consumed..].iter().any(|&b| b != 0) {
         return Err(Error::TrailingBytes);
     }

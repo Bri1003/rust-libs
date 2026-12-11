@@ -9,6 +9,9 @@
 pub(crate) const PROB_BITS: u32 = 16;
 
 /// Most segments of a model: alphabets of up to 8 bits.
+/// Models in the table file: alphabets of 1 to 8 bits, 16 each.
+pub(crate) const MODELS: usize = 8 * 16;
+
 pub(crate) const MAX_SEGMENTS: usize = 9;
 
 /// One model: alphabet of `segments - 1` bits.
@@ -109,6 +112,7 @@ pub(crate) struct ModelSet {
 
 impl ModelSet {
     pub(crate) fn new(models: &[Model]) -> ModelSet {
+        assert_eq!(models.len(), MODELS, "a model set has every model");
         let mut lut = vec![0u8; models.len() << 16 | 4];
         let mut fw = vec![0u32; models.len() << 8];
         for (m, model) in models.iter().enumerate() {
@@ -137,32 +141,43 @@ impl ModelSet {
     }
 }
 
+/// Models for the tests: valid, and different from each other.
+#[cfg(test)]
+/// A valid model of an alphabet of `eab + 1` bits: every segment but the
+/// last takes a pseudo-random share, a multiple of what keeps the sum whole.
+pub(crate) fn sample(eab: usize, seed: u32) -> Model {
+    let segments = eab + 2;
+    let last = 1u32 << eab;
+    let mut freq = [0u16; MAX_SEGMENTS];
+    let mut shares = 0;
+    let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
+    for (k, f) in freq.iter_mut().enumerate().take(segments - 1) {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        let r = 1 + (s >> 24) % 40;
+        shares += r;
+        *f = (r * last / if k == 0 { 1 } else { 1 << (k - 1) }) as u16;
+    }
+    freq[segments - 1] = ((1 << 16) / last - shares) as u16;
+    Model::new(eab, freq).expect("a valid model")
+}
+
+/// A full set of sample models.
+#[cfg(test)]
+pub(crate) fn sample_set() -> ModelSet {
+    let models: Vec<Model> = (0..8)
+        .flat_map(|eab| (0..16).map(move |q| sample(eab, 17 * eab as u32 + q)))
+        .collect();
+    ModelSet::new(&models)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A valid model of an alphabet of `eab + 1` bits: every segment but the
-    /// last takes a pseudo-random share, a multiple of what keeps the sum whole.
-    fn model(eab: usize, seed: u32) -> Model {
-        let segments = eab + 2;
-        let last = 1u32 << eab;
-        let mut freq = [0u16; MAX_SEGMENTS];
-        let mut shares = 0;
-        let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
-        for (k, f) in freq.iter_mut().enumerate().take(segments - 1) {
-            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-            let r = 1 + (s >> 24) % 40;
-            shares += r;
-            *f = (r * last / if k == 0 { 1 } else { 1 << (k - 1) }) as u16;
-        }
-        freq[segments - 1] = ((1 << 16) / last - shares) as u16;
-        Model::new(eab, freq).expect("a valid model")
-    }
-
     #[test]
     fn tables_agree_with_the_arithmetic_for_every_state() {
         let models: Vec<Model> = (0..8)
-            .flat_map(|eab| (0..4).map(move |q| model(eab, 17 * eab as u32 + q)))
+            .flat_map(|eab| (0..16).map(move |q| sample(eab, 17 * eab as u32 + q)))
             .collect();
         let set = ModelSet::new(&models);
         for (m, model) in models.iter().enumerate() {
@@ -195,7 +210,7 @@ mod tests {
 
     #[test]
     fn a_model_that_does_not_sum_to_one_is_refused() {
-        let mut m = model(3, 1);
+        let mut m = sample(3, 1);
         m.freq[2] += 1;
         assert!(Model::new(3, m.freq).is_err());
         let mut freq = [0u16; MAX_SEGMENTS];

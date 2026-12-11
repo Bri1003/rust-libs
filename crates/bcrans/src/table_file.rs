@@ -6,11 +6,9 @@ use crate::{
     bc1, bc7,
     bcn::{self, Layout, State as BcnState},
     error::Error,
-    model::{MAX_SEGMENTS, Model, ModelSet},
+    model::{MAX_SEGMENTS, MODELS, Model, ModelSet},
 };
 
-/// Models in the file: alphabets of 1 to 8 bits, 16 each.
-const MODELS: usize = 8 * 16;
 const DICTIONARY: usize = 255;
 /// Bytes of the dictionary entries of BC6H, which this crate skips.
 const BC6H_ENTRY: usize = 25 + 33;
