@@ -5,7 +5,7 @@
 use bcrans::{Path, Request};
 use fast_bcpack::{
     encode::{self, Fragment},
-    format::Mode,
+    format::{self, Mode},
 };
 
 struct Pair {
@@ -28,17 +28,24 @@ fn table_bytes(seed: u64) -> Vec<u8> {
 
 fn pair(seed: u64) -> Pair {
     let bytes = table_bytes(seed);
+    let (rank, dictionary) = encode::synthetic_bc2(seed);
     Pair {
-        theirs: fast_bcpack::Tables::parse(&bytes).expect("their tables"),
-        ours: bcrans::Tables::parse(&bytes).expect("our tables"),
+        theirs: fast_bcpack::Tables::parse(&bytes)
+            .and_then(|t| t.with_bc2(&rank, &dictionary))
+            .expect("their tables"),
+        ours: bcrans::Tables::parse(&bytes)
+            .and_then(|t| t.with_bc2(&rank, &dictionary))
+            .expect("our tables"),
     }
 }
 
-const MODES: [(Mode, u8, usize); 5] = [
+const MODES: [(Mode, u8, usize); 7] = [
     (Mode::Bc1, 1, 8),
+    (Mode::Bc2, 2, 16),
     (Mode::Bc3, 3, 16),
     (Mode::Bc4, 4, 8),
     (Mode::Bc5, 5, 16),
+    (Mode::Bc6h, 6, 16),
     (Mode::Bc7, 7, 16),
 ];
 
@@ -203,9 +210,8 @@ fn bad_sizes_and_formats_are_refused() {
     let p = pair(2);
     let (stream, _) = encode::synthetic(Mode::Bc1, 1, 4, 8, &p.theirs);
     let mut out = vec![0u8; 32];
-    assert!(bcrans::decode(2, &stream, &mut out, &p.ours).is_err());
-    assert!(bcrans::decode(6, &stream, &mut out, &p.ours).is_err());
     assert!(bcrans::decode(0, &stream, &mut out, &p.ours).is_err());
+    assert!(bcrans::decode(9, &stream, &mut out, &p.ours).is_err());
     assert!(bcrans::decode(8, &stream, &mut out, &p.ours).is_err());
     assert!(bcrans::decode(1, &stream, &mut [], &p.ours).is_err());
     assert!(bcrans::decode(1, &stream, &mut out[..31], &p.ours).is_err());
@@ -284,8 +290,9 @@ fn extreme_symbols_wrap_the_same_way() {
                 .iter()
                 .enumerate()
                 .map(|(l, s)| {
-                    // BC7's control lane stays as it is: it is no residual.
-                    if mode == Mode::Bc7 && l == 15 {
+                    // The control lane of BC6H and BC7 stays as it is: it is no
+                    // residual.
+                    if matches!(mode, Mode::Bc6h | Mode::Bc7) && l == 15 {
                         return s.clone();
                     }
                     let top = (1u16 << (mode.alphabet_bits()[l] + 1)) - 1;
@@ -380,4 +387,224 @@ fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
             }
         }
     }
+}
+
+/// Lane symbols for `blocks` blocks of a mode with `lanes` lanes, all zero.
+fn rows(lanes: usize, blocks: usize) -> Vec<Vec<u16>> {
+    vec![vec![0; blocks * 2]; lanes]
+}
+
+/// Block `b`'s references in lanes 0 and 1.
+fn refs(s: &mut [Vec<u16>], b: usize, endpoint: usize, index: usize) {
+    let (d, x) = format::reference_codes(endpoint, index);
+    for (l, v) in [(0, d), (1, x)] {
+        let (e, o) = format::deinterleave(v);
+        s[l][2 * b] = e;
+        s[l][2 * b + 1] = o;
+    }
+}
+
+#[test]
+fn every_bc6h_control_is_judged_alike() {
+    let p = pair(21);
+    for mode in 0..32u16 {
+        for part in 0..32u16 {
+            let mut s = rows(16, 1);
+            s[15] = vec![mode, part];
+            let ok = same(
+                &p,
+                6,
+                &restream(Mode::Bc6h, &s),
+                16,
+                &format!("BC6H mode {mode} partition {part}"),
+            );
+            assert_eq!(ok, mode < 14, "mode {mode} partition {part}");
+        }
+    }
+}
+
+#[test]
+fn one_region_bc6h_modes_ignore_the_partition() {
+    let p = pair(22);
+    for mode in 10..14u16 {
+        let blocks = |part: u16| {
+            let mut s = rows(16, 1);
+            s[15] = vec![mode, part];
+            s[2][1] = 3;
+            s[14][0] = 5;
+            let mut out = [0u8; 16];
+            bcrans::decode(6, &restream(Mode::Bc6h, &s), &mut out, &p.ours).expect("a block");
+            out
+        };
+        for part in 1..32 {
+            assert_eq!(blocks(part), blocks(0), "mode {mode} partition {part}");
+        }
+    }
+}
+
+#[test]
+fn every_dictionary_slot_is_reached_alike() {
+    let p = pair(23);
+    for (mode, bc, lanes, control) in [(Mode::Bc2, 2u8, 15, None), (Mode::Bc6h, 6, 16, Some(10))] {
+        for slot in 1..=255usize {
+            for (ep, ix) in [(slot, 0), (0, slot), (slot, 255 - slot + 1)] {
+                // Two blocks: the second reaches back into the chunk too.
+                let mut s = rows(lanes, 2);
+                if let Some(c) = control {
+                    s[15][0] = c;
+                    s[15][2] = c;
+                }
+                refs(&mut s, 0, ep, ix);
+                refs(&mut s, 1, 1, ep % 2 + 1);
+                s[2][1] = 1;
+                s[5][0] = 3;
+                let ok = same(
+                    &p,
+                    bc,
+                    &restream(mode, &s),
+                    32,
+                    &format!("BC{bc} slot {slot} ({ep}, {ix})"),
+                );
+                assert!(ok);
+            }
+        }
+    }
+}
+
+#[test]
+fn bc2_follows_the_endpoint_reference_for_alpha_and_the_index_one_for_positions() {
+    let mut rank = [[0u8; 4]; 256];
+    rank[5] = [1, 2, 3, 0];
+    let mut dictionary: bcrans::bc2::Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
+    dictionary[0] = ([15; 16], [1, 2, 3, 4, 5, 6], [1; 16]);
+    let ours = bcrans::Tables::parse(&table_bytes(1))
+        .and_then(|t| t.with_bc2(&rank, &dictionary))
+        .expect("tables");
+    let mut s = rows(15, 2);
+    refs(&mut s, 0, 1, 0);
+    s[2][0] = format::zigzag(1); // pixel 0's alpha
+    s[10][0] = format::zigzag(-1); // R0
+    s[11][1] = format::zigzag(2); // G1
+    s[13][0] = 5; // top-left quadrant
+    refs(&mut s, 1, 1, 2);
+    let stream = restream(Mode::Bc2, &s);
+    let block = |alpha: u64, c0: u16, c1: u16, codes: u32| {
+        [
+            &alpha.to_le_bytes()[..],
+            &c0.to_le_bytes(),
+            &c1.to_le_bytes(),
+            &codes.to_le_bytes(),
+        ]
+        .concat()
+    };
+    let (c0, c1) = (2 << 5 | 3, 4 << 11 | 7 << 5 | 6);
+    let want = [
+        block(0x7777_7777_7777_7778, c0, c1, 2 | 3 << 2 | 1 << 8),
+        block(0x7777_7777_7777_7778, c0, c1, 0xaaaa_aaaa),
+    ]
+    .concat();
+    let mut out = vec![0u8; 32];
+    bcrans::decode(2, &stream, &mut out, &ours).expect("decodes");
+    assert_eq!(out, want);
+}
+
+#[test]
+fn bc2_needs_its_tables_and_checks_them() {
+    let bytes = table_bytes(1);
+    let bare = bcrans::Tables::parse(&bytes).expect("tables");
+    let p = pair(1);
+    let (stream, _) = encode::synthetic(Mode::Bc2, 1, 4, 64, &p.theirs);
+    let mut out = [0u8; 64];
+    assert_eq!(
+        bcrans::decode(2, &stream, &mut out, &bare),
+        Err(bcrans::Error::NoBc2Tables)
+    );
+    assert!(
+        fast_bcpack::decode(
+            2,
+            &stream,
+            &mut [0u8; 64],
+            &fast_bcpack::Tables::parse(&bytes).unwrap()
+        )
+        .is_err()
+    );
+    assert!(bcrans::decode(2, &stream, &mut out, &p.ours).is_ok());
+
+    let with = |rank: &[[u8; 4]; 256], dictionary: &bcrans::bc2::Dictionary| {
+        let theirs = fast_bcpack::Tables::parse(&bytes)
+            .unwrap()
+            .with_bc2(rank, dictionary)
+            .is_ok();
+        let ours = bcrans::Tables::parse(&bytes)
+            .unwrap()
+            .with_bc2(rank, dictionary)
+            .is_ok();
+        assert_eq!(theirs, ours, "the two crates judge the BC2 tables alike");
+        ours
+    };
+    let rank = [[0u8; 4]; 256];
+    let dictionary: bcrans::bc2::Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
+    assert!(with(&rank, &dictionary));
+    let mut bad = rank;
+    bad[255][3] = 4;
+    assert!(!with(&bad, &dictionary));
+    for (field, value) in [(0, 16), (16, 32), (17, 64), (21, 32), (22, 4)] {
+        for (v, ok) in [(value - 1, true), (value, false)] {
+            let mut d = dictionary;
+            let e = &mut d[254];
+            match field {
+                0..16 => e.0[field] = v,
+                16..22 => e.1[field - 16] = v,
+                _ => e.2[field - 22] = v,
+            }
+            assert_eq!(with(&rank, &d), ok, "field {field} = {v}");
+        }
+    }
+}
+
+#[test]
+fn table_files_are_judged_alike() {
+    let bytes = table_bytes(3);
+    let verdict = |b: &[u8]| {
+        (
+            fast_bcpack::Tables::parse(b).is_ok(),
+            bcrans::Tables::parse(b).is_ok(),
+        )
+    };
+    assert_eq!(verdict(&bytes), (true, true));
+    assert_eq!(verdict(&bytes[1..]), (false, false));
+    assert_eq!(verdict(&[bytes.clone(), vec![0]].concat()), (false, false));
+    // The models and the rank tables, sampled; the control words; and every
+    // byte of three dictionary entries of each format.
+    let dictionary = 2304 + 704 + 1024;
+    let mut offsets: Vec<usize> = (0..dictionary).step_by(23).collect();
+    let mut section = dictionary;
+    for entry in [22, 40, 18, 36, 58, 116] {
+        for k in [0, 1, 254] {
+            offsets.extend(section + k * entry..section + (k + 1) * entry);
+        }
+        section += 255 * entry;
+    }
+    assert_eq!(section, bytes.len());
+    let (mut refused, mut accepted) = (0, 0);
+    for at in offsets {
+        for how in [0xFFu8, 0x80, 0x01] {
+            let mut b = bytes.clone();
+            b[at] = match how {
+                0x01 => b[at].wrapping_add(1),
+                x => b[at] ^ x,
+            };
+            let (theirs, ours) = verdict(&b);
+            assert_eq!(theirs, ours, "byte {at} changed by {how:#x}");
+            if ours {
+                accepted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert!(
+        refused > 300 && accepted > 300,
+        "refused {refused}, accepted {accepted}"
+    );
 }

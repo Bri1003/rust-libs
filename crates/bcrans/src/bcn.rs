@@ -15,6 +15,10 @@
 //! pair (3-bit) or per 2x2 quadrant (2-bit) that a rank table turns into
 //! position residuals.
 //!
+//! The state of a half-block (8 bytes of the block) is held as one word, its
+//! endpoint fields in the low bits and a field per pixel above them, so that
+//! the sum and the rebuild of the stored bytes are word arithmetic.
+//!
 //! Lanes (E and O are a lane's first and second symbol of a block):
 //!
 //! | mode | lanes 0, 1 | endpoints | indices |
@@ -23,12 +27,9 @@
 //! | BC5 | E and O interleaved | lane 2 = red e0 (E), e1 (O); lane 3 = green | lanes 4-7 red, 8-11 green: a lane's E = pixels 4k, 4k + 1, O = 4k + 2, 4k + 3 |
 //! | BC3 | E and O interleaved | lane 2 = alpha e0, e1; lanes 7, 8, 9 = R, G, B of colour 0 (E) and 1 (O) | lanes 3-6 alpha as BC5; lane 10 = quadrants TL (E), TR (O), lane 11 = BL, BR |
 
-use crate::format::{self, Mode, Records};
+use std::array::from_fn;
 
-/// Position on the alpha line to BC4 3-bit code.
-const ALPHA_CODE: [u8; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
-/// Position on the colour line to BC1 2-bit code.
-const COLOUR_CODE: [u8; 4] = [0, 2, 3, 1];
+use crate::format::{self, Mode, Records};
 
 /// Element widths of a mode's state.
 pub(crate) struct Layout {
@@ -74,7 +75,7 @@ impl Layout {
     }
 }
 
-/// Endpoint fields and positions of one block or dictionary entry.
+/// Endpoint fields and positions of one dictionary entry.
 ///
 /// | mode | `ep` | `ix` |
 /// |---|---|---|
@@ -89,137 +90,234 @@ pub(crate) struct State {
 
 /// The constant tables of one of the three modes.
 pub(crate) struct Tables {
-    pub(crate) layout: &'static Layout,
-    /// Pair rank to the position residuals of two pixels.
-    pub(crate) pairs: [[u8; 2]; 64],
-    /// Quadrant rank to the position residuals of TL, TR, BL, BR (BC3 only).
-    pub(crate) quads: [[u8; 4]; 256],
-    /// Dictionary entry k stands for the block -1 - k.
-    pub(crate) dictionary: Vec<State>,
+    mode: Mode,
+    /// A pair rank's two position residuals as one 6-bit field.
+    pairs: [u8; 64],
+    /// A quadrant rank's residuals at the top-left quadrant of a colour index
+    /// word (BC3 only).
+    quads: [u32; 256],
+    /// Dictionary entry k stands for the block -1 - k, as half-block words.
+    dictionary: Vec<[u64; 2]>,
 }
 
-/// A block's references and the residual part of its state.
-fn record(layout: &Layout, rec: &Records, i: usize, t: &Tables) -> (usize, usize, State) {
-    let mut st = State::default();
-    let pair = |st: &mut State, base: usize, k: usize, sym: u8| {
-        let r = t.pairs[usize::from(sym) & 63];
-        st.ix[base + 2 * k] = r[0];
-        st.ix[base + 2 * k + 1] = r[1];
+impl Tables {
+    /// The tables from the table file's ranks (a pair rank holds its residuals
+    /// in bits 0-2 and 4-6; a quadrant rank four 2-bit ones) and entries.
+    pub(crate) fn new(
+        layout: &Layout,
+        pairs: &[u8; 64],
+        quads: Option<&[u8; 256]>,
+        dictionary: &[State],
+    ) -> Tables {
+        Tables {
+            mode: layout.mode,
+            pairs: from_fn(|s| (pairs[s] & 7) | (pairs[s] >> 4 & 7) << 3),
+            quads: from_fn(|s| quads.map_or(0, |q| quad_word(q[s]))),
+            dictionary: dictionary.iter().map(|st| words(layout, st)).collect(),
+        }
+    }
+}
+
+/// A quadrant rank's residuals of TL, TR, BL, BR as bits of a colour index
+/// word with the quadrant at the top left.
+pub(crate) fn quad_word(rank: u8) -> u32 {
+    let q = |k: u32| u32::from(rank >> (2 * k) & 3);
+    q(0) | q(1) << 2 | q(2) << 8 | q(3) << 10
+}
+
+/// A half-block as one word: its endpoint fields in the low bits, then one
+/// field per pixel.
+#[derive(Clone, Copy)]
+pub(crate) struct Half {
+    /// The fields that come from the endpoint reference: the endpoints.
+    pub(crate) endpoints: u64,
+    /// The top bit of each field: a field-wise add keeps its carries below.
+    pub(crate) tops: u64,
+    /// The lowest bit of each position field.
+    pub(crate) ones: u64,
+    /// The lowest bit of each 3-bit position field (0 for 2-bit ones).
+    pub(crate) wide: u64,
+    /// The bits that differ between the state and the stored endpoints.
+    pub(crate) flip: u64,
+}
+
+/// The lowest bits of `count` fields of `width` bits from bit `start`.
+const fn run(start: u32, width: u32, count: u32) -> u64 {
+    let mut v = 0;
+    let mut k = 0;
+    while k < count {
+        v |= 1 << (start + width * k);
+        k += 1;
+    }
+    v
+}
+
+/// The endpoints, 8 bits each, then 16 positions of 3 bits.
+pub(crate) const ALPHA: Half = Half {
+    endpoints: 0xffff,
+    tops: 0x8080 | run(18, 3, 16),
+    ones: run(16, 3, 16),
+    wide: run(16, 3, 16),
+    flip: 0x8080,
+};
+
+/// BC1's two 5:6:5 endpoints as stored, `c0 | c1 << 16`, then 16 positions of
+/// 2 bits.
+pub(crate) const COLOUR: Half = Half {
+    endpoints: 0xffff_ffff,
+    tops: (0x8410 | 0x8410 << 16) | run(33, 2, 16),
+    ones: run(32, 2, 16),
+    wide: 0,
+    flip: 0,
+};
+
+impl Half {
+    /// The field-wise sum of two words.
+    #[inline]
+    pub(crate) fn add(self, a: u64, b: u64) -> u64 {
+        ((a & !self.tops) + (b & !self.tops)) ^ ((a ^ b) & self.tops)
+    }
+
+    /// The stored half-block: a position's code is the position plus one,
+    /// except that the two ends come out as 0 and 1 and swap.
+    #[inline]
+    pub(crate) fn block(self, s: u64) -> u64 {
+        let c = self.add(s & !self.endpoints, self.ones);
+        let ends = !(c >> 1 & self.ones | c >> 2 & self.wide) & self.ones;
+        (s & self.endpoints ^ self.flip) | c ^ ends
+    }
+}
+
+/// A dictionary entry as half-block words.
+fn words(layout: &Layout, st: &State) -> [u64; 2] {
+    let alpha = |ep: &[u8], ix: &[u8]| {
+        ix[..16]
+            .iter()
+            .enumerate()
+            .fold(u64::from(ep[0]) | u64::from(ep[1]) << 8, |acc, (p, &x)| {
+                acc | u64::from(x) << (16 + 3 * p)
+            })
     };
-    if layout.mode == Mode::Bc4 {
-        let r = rec.element(i);
-        let (e, x) = format::references(r[0], r[1]);
-        st.ep[0] = format::residual(r[2], 8);
-        st.ep[1] = format::residual(r[3], 8);
-        for k in 0..8 {
-            pair(&mut st, 0, k, r[4 + k]);
-        }
-        return (e, x, st);
-    }
-    let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
-    let eo = |lane: usize| (even[lane], odd[lane]);
-    let (d, x) = (eo(0), eo(1));
-    let (e, x) = format::references(format::interleave(d.0, d.1), format::interleave(x.0, x.1));
-    if layout.mode == Mode::Bc5 {
-        for c in 0..2 {
-            let (a, b) = eo(2 + c);
-            st.ep[2 * c] = format::residual(a, 8);
-            st.ep[2 * c + 1] = format::residual(b, 8);
-            for k in 0..4 {
-                let (a, b) = eo(4 + 4 * c + k);
-                pair(&mut st, 16 * c, 2 * k, a);
-                pair(&mut st, 16 * c, 2 * k + 1, b);
-            }
-        }
-    } else {
-        let (a, b) = eo(2);
-        st.ep[0] = format::residual(a, 8);
-        st.ep[1] = format::residual(b, 8);
-        for k in 0..4 {
-            let (a, b) = eo(3 + k);
-            pair(&mut st, 0, 2 * k, a);
-            pair(&mut st, 0, 2 * k + 1, b);
-        }
-        for c in 0..3 {
-            let (a, b) = eo(7 + c);
-            st.ep[2 + c] = format::residual(a, u32::from(layout.ep_bits[2 + c]));
-            st.ep[5 + c] = format::residual(b, u32::from(layout.ep_bits[5 + c]));
-        }
-        let (tl, tr) = eo(10);
-        let (bl, br) = eo(11);
-        for (q, sym) in [tl, tr, bl, br].into_iter().enumerate() {
-            let (ox, oy) = ((q & 1) * 2, (q >> 1) * 2);
-            for (k, (dx, dy)) in [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().enumerate() {
-                st.ix[16 + 4 * (oy + dy) + ox + dx] = t.quads[usize::from(sym)][k];
-            }
-        }
-    }
-    (e, x, st)
-}
-
-/// 16 alpha positions with their endpoints as a BC4 half-block.
-fn pack_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
-    let mut v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8;
-    for (p, &pos) in ix.iter().take(16).enumerate() {
-        v |= u64::from(ALPHA_CODE[usize::from(pos & 7)]) << (16 + 3 * p);
-    }
-    out[..8].copy_from_slice(&v.to_le_bytes());
-}
-
-/// R0 G0 B0 R1 G1 B1 and 16 colour positions as a BC1 half-block.
-fn pack_colour(ep: &[u8], ix: &[u8], out: &mut [u8]) {
-    let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
-    let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let w = ix.iter().take(16).enumerate().fold(0u32, |w, (p, &pos)| {
-        w | u32::from(COLOUR_CODE[usize::from(pos & 3)]) << (2 * p)
-    });
-    out[0..2].copy_from_slice(&c0.to_le_bytes());
-    out[2..4].copy_from_slice(&c1.to_le_bytes());
-    out[4..8].copy_from_slice(&w.to_le_bytes());
-}
-
-fn pack(layout: &Layout, st: &State, out: &mut [u8]) {
     match layout.mode {
-        Mode::Bc4 => pack_alpha(st.ep[0], st.ep[1], &st.ix[..16], out),
-        Mode::Bc5 => {
-            pack_alpha(st.ep[0], st.ep[1], &st.ix[..16], &mut out[..8]);
-            pack_alpha(st.ep[2], st.ep[3], &st.ix[16..], &mut out[8..]);
-        }
+        Mode::Bc4 => [alpha(&st.ep, &st.ix), 0],
+        Mode::Bc5 => [alpha(&st.ep, &st.ix), alpha(&st.ep[2..], &st.ix[16..])],
         _ => {
-            pack_alpha(st.ep[0], st.ep[1], &st.ix[..16], &mut out[..8]);
-            pack_colour(&st.ep[2..8], &st.ix[16..], &mut out[8..]);
+            let e = st.ep.map(u64::from);
+            let endpoints = e[2] << 11 | e[3] << 5 | e[4] | (e[5] << 11 | e[6] << 5 | e[7]) << 16;
+            let colour = st.ix[16..]
+                .iter()
+                .enumerate()
+                .fold(endpoints, |acc, (p, &x)| acc | u64::from(x) << (32 + 2 * p));
+            [alpha(&st.ep, &st.ix), colour]
         }
+    }
+}
+
+/// A zigzag symbol as a residual modulo 256.
+#[inline]
+fn zigzag(v: u8) -> u64 {
+    u64::from(v >> 1 ^ 0u8.wrapping_sub(v & 1))
+}
+
+/// Two alpha endpoint residuals as the endpoint fields of a word.
+#[inline]
+fn endpoints(e0: u8, e1: u8) -> u64 {
+    zigzag(e0) | zigzag(e1) << 8
+}
+
+impl Tables {
+    /// The position residuals of 16 pixels from 8 pair ranks, one a byte at
+    /// `r[from..]`.
+    #[inline]
+    fn pairs_of(&self, r: &[u8; 16], from: usize) -> u64 {
+        (0..8).fold(0, |acc, k| {
+            acc | u64::from(self.pairs[usize::from(r[from + k] & 63)]) << (16 + 6 * k)
+        })
+    }
+
+    /// The same from the pair ranks of 4 lanes from `lane`: the E symbols are
+    /// the even pairs, the O symbols the odd ones.
+    #[inline]
+    fn pairs_eo(&self, e: &[u8; 16], o: &[u8; 16], lane: usize) -> u64 {
+        (0..4).fold(0, |acc, l| {
+            let (a, b) = (e[lane + l], o[lane + l]);
+            acc | u64::from(self.pairs[usize::from(a & 63)]) << (16 + 12 * l)
+                | u64::from(self.pairs[usize::from(b & 63)]) << (22 + 12 * l)
+        })
+    }
+}
+
+/// The colour half's residuals from the E and O symbols: the endpoints from
+/// lanes `lane` to `lane` + 2, the quadrants from `lane` + 3 and + 4.
+#[inline]
+pub(crate) fn colour_residuals(quads: &[u32; 256], e: &[u8; 16], o: &[u8; 16], lane: usize) -> u64 {
+    let c = |r: &[u8; 16]| {
+        (zigzag(r[lane]) & 31) << 11 | (zigzag(r[lane + 1]) & 63) << 5 | zigzag(r[lane + 2]) & 31
+    };
+    let q = |r: u8, shift: u32| u64::from(quads[usize::from(r)]) << shift;
+    let quads = q(e[lane + 3], 0) | q(o[lane + 3], 4) | q(e[lane + 4], 16) | q(o[lane + 4], 20);
+    c(e) | c(o) << 16 | quads << 32
+}
+
+/// Rebuilds the blocks of `out`, `8 * H` bytes each, from the references and
+/// the residual words that `block` gives for each.
+#[inline(always)]
+pub(crate) fn rebuild<const H: usize>(
+    out: &mut [u8],
+    halves: [Half; H],
+    dictionary: &[[u64; 2]],
+    block: impl Fn(usize) -> ((usize, usize), [u64; H]),
+) {
+    // Slot s > 0 holds dictionary entry 255 - s, which stands for block
+    // s - 256, until block s takes the slot.
+    let mut ring: [[u64; H]; 256] =
+        from_fn(|s| from_fn(|h| if s == 0 { 0 } else { dictionary[255 - s][h] }));
+    for (i, o) in out.chunks_exact_mut(8 * H).enumerate() {
+        let ((er, xr), res) = block(i);
+        let e = if er == 0 {
+            [0; H]
+        } else {
+            ring[i.wrapping_sub(er) & 255]
+        };
+        let x = if xr == 0 {
+            [0; H]
+        } else {
+            ring[i.wrapping_sub(xr) & 255]
+        };
+        let st: [u64; H] = from_fn(|h| {
+            let half = halves[h];
+            half.add(e[h] & half.endpoints | x[h] & !half.endpoints, res[h])
+        });
+        for (h, half) in halves.iter().enumerate() {
+            o[8 * h..8 * h + 8].copy_from_slice(&half.block(st[h]).to_le_bytes());
+        }
+        ring[i & 255] = st;
     }
 }
 
 pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
-    let layout = t.layout;
-    let block_bytes = layout.mode.block_bytes();
-    let mut ring = [State::default(); 256];
-    for (k, st) in t.dictionary.iter().enumerate() {
-        ring[255 - k] = *st;
-    }
-    let zero = State::default();
-    let (ne, ni) = (layout.endpoints(), layout.indices());
-    for (i, block) in out.chunks_exact_mut(block_bytes).enumerate() {
-        let (er, xr, mut st) = record(layout, rec, i, t);
-        let e = if er == 0 {
-            &zero
-        } else {
-            &ring[i.wrapping_sub(er) & 255]
-        };
-        for k in 0..ne {
-            st.ep[k] = st.ep[k].wrapping_add(e.ep[k]) & (0xFF >> (8 - layout.ep_bits[k]));
-        }
-        let x = if xr == 0 {
-            &zero
-        } else {
-            &ring[i.wrapping_sub(xr) & 255]
-        };
-        for p in 0..ni {
-            st.ix[p] = (st.ix[p] + x.ix[p]) & ((1 << layout.ix_bits(p)) - 1);
-        }
-        pack(layout, &st, block);
-        ring[i & 255] = st;
+    let refs = |e: &[u8; 16], o: &[u8; 16]| {
+        format::references(
+            format::interleave(e[0], o[0]),
+            format::interleave(e[1], o[1]),
+        )
+    };
+    match t.mode {
+        Mode::Bc4 => rebuild(out, [ALPHA], &t.dictionary, |i| {
+            let r = rec.element(i);
+            let alpha = endpoints(r[2], r[3]) | t.pairs_of(r, 4);
+            (format::references(r[0], r[1]), [alpha])
+        }),
+        Mode::Bc5 => rebuild(out, [ALPHA; 2], &t.dictionary, |i| {
+            let (e, o) = (rec.element(2 * i), rec.element(2 * i + 1));
+            let red = endpoints(e[2], o[2]) | t.pairs_eo(e, o, 4);
+            let green = endpoints(e[3], o[3]) | t.pairs_eo(e, o, 8);
+            (refs(e, o), [red, green])
+        }),
+        _ => rebuild(out, [ALPHA, COLOUR], &t.dictionary, |i| {
+            let (e, o) = (rec.element(2 * i), rec.element(2 * i + 1));
+            let alpha = endpoints(e[2], o[2]) | t.pairs_eo(e, o, 3);
+            (refs(e, o), [alpha, colour_residuals(&t.quads, e, o, 7)])
+        }),
     }
 }

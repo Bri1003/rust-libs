@@ -14,17 +14,21 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Bc1,
+    Bc2,
     Bc3,
     Bc4,
     Bc5,
+    Bc6h,
     Bc7,
 }
 
 /// Symbol width of each lane, minus one (the `alphabet_bits` of the hardware).
 const BC1: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
+const BC2: [u8; 15] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7];
 const BC3: [u8; 12] = [3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7];
 const BC4: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
 const BC5: [u8; 12] = [3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
+const BC6H: [u8; 16] = [3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4];
 const BC7: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
 
 impl Mode {
@@ -32,9 +36,11 @@ impl Mode {
     pub(crate) fn from_bc(bc: u8) -> Option<Mode> {
         match bc {
             1 => Some(Mode::Bc1),
+            2 => Some(Mode::Bc2),
             3 => Some(Mode::Bc3),
             4 => Some(Mode::Bc4),
             5 => Some(Mode::Bc5),
+            6 => Some(Mode::Bc6h),
             7 => Some(Mode::Bc7),
             _ => None,
         }
@@ -55,9 +61,11 @@ impl Mode {
     pub(crate) fn alphabet_bits(self) -> &'static [u8] {
         match self {
             Mode::Bc1 => &BC1,
+            Mode::Bc2 => &BC2,
             Mode::Bc3 => &BC3,
             Mode::Bc4 => &BC4,
             Mode::Bc5 => &BC5,
+            Mode::Bc6h => &BC6H,
             Mode::Bc7 => &BC7,
         }
     }
@@ -89,12 +97,6 @@ impl<'a> Records<'a> {
 #[inline]
 pub(crate) fn unzigzag(v: u8) -> i32 {
     i32::from(v >> 1) ^ -i32::from(v & 1)
-}
-
-/// A zigzag residual as an unsigned value modulo 2^`bits`.
-#[inline]
-pub(crate) fn residual(v: u8, bits: u32) -> u8 {
-    (unzigzag(v) & ((1 << bits) - 1)) as u8
 }
 
 /// Two 4-bit symbols as one byte: `even` on bits 0, 2, 4, 6, `odd` on 1, 3, 5, 7.
@@ -160,7 +162,15 @@ mod tests {
     fn every_lane_has_the_alphabet_the_headers_assume() {
         // A header narrows the alphabet by at most 3 bits, and a model has
         // at most 8: a lane must have 4 to 8 bits.
-        for mode in [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7] {
+        for mode in [
+            Mode::Bc1,
+            Mode::Bc2,
+            Mode::Bc3,
+            Mode::Bc4,
+            Mode::Bc5,
+            Mode::Bc6h,
+            Mode::Bc7,
+        ] {
             assert!(mode.alphabet_bits().iter().all(|b| (3..=7).contains(b)));
         }
     }

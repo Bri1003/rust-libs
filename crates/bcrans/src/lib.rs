@@ -1,14 +1,16 @@
 //! A CPU decoder for BCPack, the entropy codec that the decompression unit of
 //! the Xbox Series consoles applies to block-compressed textures.
 //!
-//! A chunk of a BCPack stream is one byte stream shared by 12 or 16 rANS lanes
+//! A chunk of a BCPack stream is one byte stream shared by 12 to 16 rANS lanes
 //! (the `decoder` module of Microsoft's silicon-rans design, one lane per field
 //! of the block). The lanes decode to symbols that, with the format's constant
-//! tables, rebuild BC1, BC3, BC4, BC5 and BC7 blocks.
+//! tables, rebuild BC1 to BC7 blocks.
 //!
 //! The crate holds none of those tables: the caller supplies them as one file,
 //! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk. [`decode_many`]
-//! unpacks several, two at a time, which is faster on a CPU with AVX-512.
+//! unpacks several, two at a time, which is faster on a CPU with AVX-512. BC2
+//! has a rank table and a dictionary that the file lacks: [`Tables::with_bc2`]
+//! adds them.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,6 +23,9 @@
 //! ```
 
 mod bc1;
+pub mod bc2;
+mod bc6h;
+mod bc6h_layout;
 mod bc7;
 mod bcn;
 mod engine;
@@ -38,8 +43,8 @@ use format::{Mode, Records};
 /// the two can key a cache of them.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Unpacks `chunk`, a stream of BC format `bc` (1, 3, 4, 5 or 7), into
-/// `out`, whose length gives the block count. Zero padding may follow the
+/// Unpacks `chunk`, a stream of BC format `bc` (1 to 7, 6 being BC6H), into
+/// `out`, whose length gives the block count. BC2 needs [`Tables::with_bc2`]. Zero padding may follow the
 /// stream; a stream that runs out, or is followed by anything else, is an
 /// error. `out` is left untouched on an error.
 pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
@@ -81,7 +86,7 @@ pub fn decode_in(
 /// A chunk of [`decode_many`]: what [`decode`] takes.
 #[derive(Debug)]
 pub struct Request<'a> {
-    /// The BC format: 1, 3, 4, 5 or 7.
+    /// The BC format: 1 to 7, 6 being BC6H.
     pub bc: u8,
     /// The stream of the chunk.
     pub chunk: &'a [u8],
@@ -161,8 +166,11 @@ pub fn decode_many_on(
 }
 
 /// What a request needs before its lanes run: its mode and its symbols.
-fn prepare(r: &Request<'_>) -> Result<(Mode, usize), Error> {
+fn prepare(r: &Request<'_>, tables: &Tables) -> Result<(Mode, usize), Error> {
     let mode = Mode::from_bc(r.bc).ok_or(Error::UnsupportedFormat(r.bc))?;
+    if mode == Mode::Bc2 && tables.bc2.is_none() {
+        return Err(Error::NoBc2Tables);
+    }
     let block_bytes = mode.block_bytes();
     let target = r.out.len() / block_bytes * mode.symbols_per_block();
     if r.out.is_empty()
@@ -194,7 +202,7 @@ fn drive(
             while slot.is_none() && next < requests.len() {
                 let i = next;
                 next += 1;
-                match prepare(&requests[i]) {
+                match prepare(&requests[i], tables) {
                     Ok((mode, target)) => {
                         let mut rec = pool.pop().expect("a buffer for each slot");
                         if rec.len() < target * 16 {
@@ -258,9 +266,21 @@ fn assemble(
     let records = Records::new(symbols);
     match mode {
         Mode::Bc1 => bc1::assemble(&records, &tables.bc1, out),
+        Mode::Bc2 => bc2::assemble(
+            &records,
+            tables
+                .bc2
+                .as_ref()
+                .expect("checked when the request was prepared"),
+            out,
+        ),
         Mode::Bc3 => bcn::assemble(&records, &tables.bcn[0], out),
         Mode::Bc4 => bcn::assemble(&records, &tables.bcn[1], out),
         Mode::Bc5 => bcn::assemble(&records, &tables.bcn[2], out),
+        Mode::Bc6h => {
+            bc6h::validate(&records)?;
+            bc6h::assemble(&records, &tables.bc6h, out);
+        }
         Mode::Bc7 => {
             bc7::validate(&records, &tables.bc7)?;
             bc7::assemble(&records, &tables.bc7, out);
