@@ -11,8 +11,10 @@
 
 use core::arch::x86_64::*;
 
-use super::{DRAIN, FEED_WINDOW, Machine, PROC};
-use crate::model::Segments;
+use super::{
+    FEED_WINDOW,
+    lanes::{Lanes, Rows},
+};
 
 type V = __m256i;
 
@@ -40,50 +42,11 @@ const fn deal() -> [[u8; 8]; 256] {
 }
 
 /// The first symbol of a segment, by the segment: 0, then 1, 2, 4, ... 128.
-const FIRST: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
-
-/// The constants of every lane's model, a lane a column.
-#[repr(C, align(32))]
-pub(super) struct Rows {
-    starts: [[u16; 16]; 8],
-    d_base: [[u16; 16]; 8],
-    d_freq: [[u16; 16]; 8],
-    d_magic: [[u16; 16]; 8],
-    freq0: [u16; 16],
-    magic0: [u16; 16],
-    /// The model each column holds.
-    model: [u32; 16],
-}
-
-impl Rows {
-    pub(super) fn new() -> Box<Rows> {
-        Box::new(Rows {
-            starts: [[0; 16]; 8],
-            d_base: [[0; 16]; 8],
-            d_freq: [[0; 16]; 8],
-            d_magic: [[0; 16]; 8],
-            freq0: [0; 16],
-            magic0: [0; 16],
-            model: [u32::MAX; 16],
-        })
-    }
-
-    fn fill(&mut self, lane: usize, model: u32, s: &Segments) {
-        for k in 0..8 {
-            self.starts[k][lane] = s.starts[k];
-            self.d_base[k][lane] = s.d_base[k];
-            self.d_freq[k][lane] = s.d_freq[k];
-            self.d_magic[k][lane] = s.d_magic[k];
-        }
-        self.freq0[lane] = s.freq0;
-        self.magic0[lane] = s.magic0;
-        self.model[lane] = model;
-    }
-}
+pub(super) const FIRST: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn load(a: &[u16; 16]) -> V {
+pub(super) fn load(a: &[u16; 16]) -> V {
     // SAFETY: a reference to sixteen `u16` is 32 readable bytes, and the load
     // does not need alignment.
     unsafe { _mm256_loadu_si256(a.as_ptr().cast()) }
@@ -91,7 +54,7 @@ fn load(a: &[u16; 16]) -> V {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store(a: &mut [u16; 16], v: V) {
+pub(super) fn store(a: &mut [u16; 16], v: V) {
     // SAFETY: a reference to sixteen `u16` is 32 writable bytes, and the store
     // does not need alignment.
     unsafe { _mm256_storeu_si256(a.as_mut_ptr().cast(), v) }
@@ -133,7 +96,7 @@ fn mask_of(set: u32) -> V {
 
 /// The first `FEED_WINDOW` lanes of a set.
 #[inline]
-fn first_lanes(mut set: u32) -> u32 {
+pub(super) fn first_lanes(mut set: u32) -> u32 {
     let mut kept = 0;
     for _ in 0..FEED_WINDOW {
         kept |= set & set.wrapping_neg();
@@ -190,73 +153,32 @@ unsafe fn deal_bytes(stream: *const u8, pos: usize, lo: u32, hi: u32) -> V {
     _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(a, b))
 }
 
-/// Runs clocks of all lanes of `m` for as long as the stream has the bytes to
+/// Runs clocks of all the lanes for as long as the stream has the bytes to
 /// serve, and stops after the clock in which a lane has read the last byte of
 /// its fragment, or has run its state down in DRAIN: that lane's next step is
 /// the caller's. It stops before a clock in which a lane would decode the
 /// slot 0, whose update the scalar clock takes. Returns the clocks run and the
 /// set of lanes that ended.
 ///
-/// Where the lanes cannot be taken over (a symbol waiting to update the state
-/// with a negative addend), it runs no clock.
-///
 /// # Safety
 ///
-/// The CPU must have AVX2 and POPCNT. Every lane of `m` must be in PROC with
-/// payload to read, or in DRAIN.
+/// The CPU must have AVX2 and POPCNT.
 #[target_feature(enable = "avx2,popcnt")]
-pub(super) unsafe fn burst(m: &mut Machine<'_>, rec: &mut [u8]) -> (usize, u32) {
-    let n = m.n;
-    let target = rec.len() / 16;
-    let stream = m.stream.as_ptr();
-    let end_of_stream = m.stream.len();
+pub(super) unsafe fn run(
+    l: &mut Lanes,
+    rows: &Rows,
+    stream: &[u8],
+    rec: &mut [u8],
+) -> (usize, u32) {
+    let end_of_stream = stream.len();
+    let stream = stream.as_ptr();
 
-    // The lanes in the vectors' terms. Counters are 16 bits: a lane whose
-    // counter is larger runs at most as many clocks as the counter can count.
-    let lane = |f: &dyn Fn(usize) -> u16| -> [u16; 16] {
-        std::array::from_fn(|j| if j < n { f(j) } else { 0 })
-    };
-    let flag = |b: bool| if b { u16::MAX } else { 0 };
-    let ctrl = |j: usize| m.ctrl.0[j];
-    let valid_a = lane(&|_| u16::MAX);
-    let in_payload_a = lane(&|j| flag(ctrl(j) == PROC));
-    let draining_a = lane(&|j| flag(ctrl(j) == DRAIN));
-    let xh_a = lane(&|j| (m.x1.0[j] >> 16) as u16);
-    let xl_a = lane(&|j| m.x1.0[j] as u16);
-    let ib_a = lane(&|j| m.ib.0[j] as u8 as u16);
-    let ibf_a = lane(&|j| flag(m.ibf.0[j] != 0));
-    let sym_a = lane(&|j| m.sym.0[j] as u8 as u16);
-    let symf_a = lane(&|j| flag(m.symf.0[j] != 0));
-    let in_a = lane(&|j| m.in_rem.0[j].min(0xFFFF) as u16);
-    let out_a = lane(&|j| m.out_rem.0[j].min(0xFFFF) as u16);
-    let out_clamped_a = lane(&|j| flag(m.out_rem.0[j] >= 0xFFFF));
-    let slots_a = lane(&|j| flag(m.slots >> j & 1 != 0));
-    let mut pending_f = [0u16; 16];
-    let mut pending_r = [0u16; 16];
-    for j in 0..n {
-        if m.symf.0[j] != 0 {
-            let fc = m.models.fw[(m.model.0[j] as usize) << 8 | (m.sym.0[j] & 0xFF) as usize];
-            let (c, xl) = (fc & 0xFFFF, m.x1.0[j] & 0xFFFF);
-            if xl < c {
-                return (0, 0);
-            }
-            pending_f[j] = (fc >> 16) as u16;
-            pending_r[j] = (xl - c) as u16;
-        }
-    }
-    for j in 0..n {
-        if m.rows.model[j] != m.model.0[j] {
-            let model = m.model.0[j];
-            m.rows.fill(j, model, &m.models.segments[model as usize]);
-        }
-    }
-    let rows = &*m.rows;
-
-    let valid = load(&valid_a);
-    let in_payload = load(&in_payload_a);
-    let draining = load(&draining_a);
+    let masks = |set: u16| mask_of(u32::from(set));
+    let valid = masks(l.valid);
+    let in_payload = masks(l.in_payload);
+    let draining = masks(l.draining);
     let live = _mm256_or_si256(in_payload, draining);
-    let out_clamped = load(&out_clamped_a);
+    let out_clamped = masks(l.out_clamped);
     let starts: [V; 8] = std::array::from_fn(|k| load(&rows.starts[k]));
     let d_base: [V; 8] = std::array::from_fn(|k| load(&rows.d_base[k]));
     let d_freq: [V; 8] = std::array::from_fn(|k| load(&rows.d_freq[k]));
@@ -272,25 +194,21 @@ pub(super) unsafe fn burst(m: &mut Machine<'_>, rec: &mut [u8]) -> (usize, u32) 
     // SAFETY: `FIRST` is 16 readable bytes.
     let first_of = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(FIRST.as_ptr().cast()) });
 
-    let mut xh = load(&xh_a);
-    let mut xl = load(&xl_a);
-    let mut ib = load(&ib_a);
-    let mut ibf = load(&ibf_a);
-    let mut sym = load(&sym_a);
-    let mut symf = load(&symf_a);
-    let mut fp = load(&pending_f);
-    let mut rp = load(&pending_r);
-    let mut in16 = load(&in_a);
-    let mut out16 = load(&out_a);
-    let mut slots = load(&slots_a);
-    let mut pos = m.pos;
-    let mut e = m.element();
-    let mut cur = if e < target {
-        // SAFETY: `e < target`, so the record is inside `rec`.
-        unsafe { _mm_loadu_si128(rec.as_ptr().add(e * 16).cast()) }
-    } else {
-        _mm_setzero_si128()
-    };
+    let mut xh = load(&l.xh);
+    let mut xl = load(&l.xl);
+    let mut ib = load(&l.ib);
+    let mut ibf = masks(l.ibf);
+    let mut sym = load(&l.sym);
+    let mut symf = masks(l.symf);
+    let mut fp = load(&l.fp);
+    let mut rp = load(&l.rp);
+    let mut in16 = load(&l.in16);
+    let mut out16 = load(&l.out16);
+    let mut slots = masks(l.slots);
+    let mut pos = l.pos;
+    let mut e = l.e;
+    // SAFETY: `cur` is 16 readable bytes.
+    let mut cur = unsafe { _mm_loadu_si128(l.cur.as_ptr().cast()) };
 
     let mut ran = 0;
     let mut ended = 0;
@@ -435,43 +353,24 @@ pub(super) unsafe fn burst(m: &mut Machine<'_>, rec: &mut [u8]) -> (usize, u32) 
         }
     }
 
-    let mut now = [[0u16; 16]; 9];
-    for (a, v) in now
-        .iter_mut()
-        .zip([xh, xl, ib, ibf, sym, symf, in16, out16, slots])
-    {
+    for (a, v) in [
+        (&mut l.xh, xh),
+        (&mut l.xl, xl),
+        (&mut l.ib, ib),
+        (&mut l.sym, sym),
+        (&mut l.fp, fp),
+        (&mut l.rp, rp),
+        (&mut l.in16, in16),
+        (&mut l.out16, out16),
+    ] {
         store(a, v);
     }
-    let [xh_n, xl_n, ib_n, ibf_n, sym_n, symf_n, in_n, out_n, slots_n] = now;
-    let slot_set = set_of(slots);
-    for j in 0..n {
-        m.x1.0[j] = u32::from(xh_n[j]) << 16 | u32::from(xl_n[j]);
-        m.ib.0[j] = u32::from(ib_n[j]);
-        m.ibf.0[j] = if ibf_n[j] != 0 { u32::MAX } else { 0 };
-        m.sym.0[j] = u32::from(sym_n[j]);
-        m.symf.0[j] = if symf_n[j] != 0 { u32::MAX } else { 0 };
-        if in_payload_a[j] != 0 {
-            m.in_rem.0[j] -= u32::from(in_a[j] - in_n[j]);
-        }
-        m.out_rem.0[j] -= u32::from(out_a[j] - out_n[j]);
-        m.written.0[j] = (e + (slot_set >> j & 1) as usize) as u32;
-    }
-    debug_assert!(slots_n.iter().take(n).all(|&s| s == 0 || s == u16::MAX));
-    m.slots = slot_set;
-    m.pos = pos;
-    if e < target {
-        // Only the lanes that have handed over their symbol of the element
-        // write it; the others still hold the last element's.
-        let handed = bytes_of_masks(slots);
-        let record = &mut rec[e * 16..e * 16 + 16];
-        // SAFETY: `record` is 16 bytes, readable and writable.
-        unsafe {
-            let kept = _mm_loadu_si128(record.as_ptr().cast());
-            _mm_storeu_si128(
-                record.as_mut_ptr().cast(),
-                _mm_blendv_epi8(kept, cur, handed),
-            );
-        }
-    }
+    l.ibf = set_of(ibf) as u16;
+    l.symf = set_of(symf) as u16;
+    l.slots = set_of(slots) as u16;
+    l.pos = pos;
+    l.e = e;
+    // SAFETY: `cur` is 16 writable bytes.
+    unsafe { _mm_storeu_si128(l.cur.as_mut_ptr().cast(), cur) };
     (ran, ended)
 }

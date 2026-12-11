@@ -2,6 +2,7 @@
 //! encoder: every mode, headers of two and three bytes, fragments of every
 //! size, padding, truncation, damage. Same bytes out, same streams refused.
 
+use bcrans::Path;
 use fast_bcpack::{
     encode::{self, Fragment},
     format::Mode,
@@ -53,13 +54,22 @@ fn same(p: &Pair, bc: u8, stream: &[u8], size: usize, what: &str) -> bool {
         o.is_ok(),
         "{what}: fast-bcpack {t:?}, bcrans {o:?}"
     );
-    let mut scalar = vec![0xA5u8; size];
-    let s = bcrans::decode_scalar(bc, stream, &mut scalar, &p.ours);
-    assert_eq!(o, s, "{what}: the vector and the scalar path disagree");
-    assert!(
-        scalar == ours,
-        "{what}: the vector and the scalar path differ"
-    );
+    for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
+        if !path.supported() {
+            continue;
+        }
+        let mut other = vec![0xA5u8; size];
+        let r = bcrans::decode_on(
+            path,
+            &mut bcrans::Scratch::new(),
+            bc,
+            stream,
+            &mut other,
+            &p.ours,
+        );
+        assert_eq!(o, r, "{what}: the best path and {path:?} disagree");
+        assert!(other == ours, "{what}: the best path and {path:?} differ");
+    }
     if t.is_ok() {
         assert!(theirs == ours, "{what}: the blocks differ");
     } else {

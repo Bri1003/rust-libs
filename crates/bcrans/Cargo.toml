@@ -3,7 +3,8 @@ name = "bcrans"
 description = "A CPU decoder for BCPack, the rANS streams of the Xbox Series decompression unit: lanes of symbols to BC1, BC3, BC4, BC5 and BC7 blocks."
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+# AVX-512 intrinsics are stable from 1.89.
+rust-version = "1.89"
 authors.workspace = true
 license.workspace = true
 publish.workspace = true

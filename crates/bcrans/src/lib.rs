@@ -43,7 +43,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// error. `out` is left untouched on an error.
 pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
     thread_local! {
-        static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::new());
+        static SCRATCH: std::cell::RefCell<Scratch> = const { std::cell::RefCell::new(Scratch::new()) };
     }
     SCRATCH.with(|s| decode_in(&mut s.borrow_mut(), bc, chunk, out, tables))
 }
@@ -73,14 +73,44 @@ pub fn decode_in(
     out: &mut [u8],
     tables: &Tables,
 ) -> Result<(), Error> {
-    decode_with(scratch, bc, chunk, out, tables, true)
+    decode_with(scratch, bc, chunk, out, tables, Path::Best)
 }
 
-/// [`decode`] on the scalar path only: the reference the vector path is
-/// tested against, and its baseline in the benchmarks.
+/// The code a chunk is decoded with: the vector registers of the CPU, or one
+/// of the paths below them. Every path gives the same result; the others are
+/// there for the tests and the benchmarks to compare.
 #[doc(hidden)]
-pub fn decode_scalar(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    decode_with(&mut Scratch::new(), bc, chunk, out, tables, false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Path {
+    /// The widest path the CPU has.
+    Best,
+    /// Clock by clock, a lane at a time.
+    Scalar,
+    /// Sixteen lanes in AVX2 registers.
+    Avx2,
+    /// The same on AVX-512 registers.
+    Avx512,
+}
+
+impl Path {
+    /// Whether the CPU has what the path needs.
+    #[doc(hidden)]
+    pub fn supported(self) -> bool {
+        engine::supported(self)
+    }
+}
+
+/// [`decode`] on a path of the caller's choosing.
+#[doc(hidden)]
+pub fn decode_on(
+    path: Path,
+    scratch: &mut Scratch,
+    bc: u8,
+    chunk: &[u8],
+    out: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    decode_with(scratch, bc, chunk, out, tables, path)
 }
 
 fn decode_with(
@@ -89,7 +119,7 @@ fn decode_with(
     chunk: &[u8],
     out: &mut [u8],
     tables: &Tables,
-    simd: bool,
+    path: Path,
 ) -> Result<(), Error> {
     let mode = Mode::from_bc(bc).ok_or(Error::UnsupportedFormat(bc))?;
     let block_bytes = mode.block_bytes();
@@ -107,7 +137,7 @@ fn decode_with(
         scratch.records.resize(target * 16, 0);
     }
     let symbols = &mut scratch.records[..target * 16];
-    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, symbols, simd)?;
+    let consumed = engine::decode(&tables.models, alphabet_bits, target, chunk, symbols, path)?;
     if chunk[consumed..].iter().any(|&b| b != 0) {
         return Err(Error::TrailingBytes);
     }

@@ -20,8 +20,64 @@
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
+#[cfg(target_arch = "x86_64")]
+mod lanes;
 
-use crate::{error::Error, model::ModelSet};
+use crate::{Path, error::Error, model::ModelSet};
+
+#[cfg(target_arch = "x86_64")]
+use lanes::Lanes;
+
+/// How far the lanes are run in vector registers.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Level {
+    Scalar,
+    Avx2,
+    Avx512,
+}
+
+/// Whether the CPU has the registers of a path.
+pub(crate) fn supported(path: Path) -> bool {
+    match path {
+        Path::Best | Path::Scalar => true,
+        #[cfg(target_arch = "x86_64")]
+        Path::Avx2 => has_avx2(),
+        #[cfg(target_arch = "x86_64")]
+        Path::Avx512 => has_avx512(),
+        #[cfg(not(target_arch = "x86_64"))]
+        Path::Avx2 | Path::Avx512 => false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx512() -> bool {
+    has_avx2()
+        && is_x86_feature_detected!("avx512f")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512vl")
+        && is_x86_feature_detected!("avx512vbmi2")
+}
+
+/// The level a path runs at on this CPU: a path the CPU lacks runs scalar.
+#[cfg(target_arch = "x86_64")]
+fn level_of(path: Path) -> Level {
+    match path {
+        Path::Scalar => Level::Scalar,
+        Path::Avx2 if has_avx2() => Level::Avx2,
+        Path::Avx512 if has_avx512() => Level::Avx512,
+        Path::Best if has_avx512() => Level::Avx512,
+        Path::Best if has_avx2() => Level::Avx2,
+        _ => Level::Scalar,
+    }
+}
 
 /// The lower bound of the state: it renormalises up to it a byte at a time.
 pub(crate) const L: u32 = 1 << 24;
@@ -88,18 +144,23 @@ struct Machine<'a> {
     slots: u32,
     /// Bytes of the stream served so far.
     pos: usize,
-    /// The constants of the lanes' models, for the vector kernel.
+    /// The constants of the lanes' models, for the vector kernels, and the
+    /// kernel to run.
     #[cfg(target_arch = "x86_64")]
-    rows: Box<avx2::Rows>,
+    rows: Box<lanes::Rows>,
+    #[cfg(target_arch = "x86_64")]
+    level: Level,
 }
 
 impl<'a> Machine<'a> {
     /// Lanes that have read nothing, with `target` symbols to produce.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
     fn new(
         models: &'a ModelSet,
         alphabet_bits: &'a [u8],
         target: usize,
         stream: &'a [u8],
+        path: Path,
     ) -> Machine<'a> {
         let row = |v: u32| Row([v; MAX_LANES]);
         Machine {
@@ -127,7 +188,9 @@ impl<'a> Machine<'a> {
             slots: 0,
             pos: 0,
             #[cfg(target_arch = "x86_64")]
-            rows: avx2::Rows::new(),
+            rows: lanes::Rows::new(),
+            #[cfg(target_arch = "x86_64")]
+            level: level_of(path),
         }
     }
 
@@ -225,7 +288,7 @@ impl<'a> Machine<'a> {
     /// whether the lanes moved at all: lanes that cannot move are stuck.
     #[cfg(target_arch = "x86_64")]
     fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
-        if !self.burst_ready() {
+        if self.level == Level::Scalar || !self.burst_ready() {
             return Ok((0, false));
         }
         let progress = |m: &Self| {
@@ -239,9 +302,17 @@ impl<'a> Machine<'a> {
             )
         };
         let before = progress(self);
-        // SAFETY: the caller has checked for AVX2 and POPCNT, and every lane
-        // is in PROC with payload to read, or in DRAIN.
-        let (ran, ended) = unsafe { avx2::burst(self, rec) };
+        let Some(mut lanes) = Lanes::enter(self, rec) else {
+            return Ok((0, false));
+        };
+        let (ran, ended) = match self.level {
+            // SAFETY: the level is only Avx512 where the CPU has what the
+            // kernel enables, and the lanes are in PROC or DRAIN.
+            Level::Avx512 => unsafe { avx512::run(&mut lanes, &self.rows, self.stream, rec) },
+            // SAFETY: as above, for AVX2 and POPCNT.
+            _ => unsafe { avx2::run(&mut lanes, &self.rows, self.stream, rec) },
+        };
+        lanes.leave(self, rec);
         if ended != 0 {
             // A lane that has read its last byte, or whose state has run
             // down, ends its fragment, or itself.
@@ -390,19 +461,19 @@ impl<'a> Machine<'a> {
 /// `stream` into `rec`, `target` records of 16 bytes. Returns the bytes of
 /// the stream that the lanes consumed.
 ///
-/// With `simd` the lanes run in vector registers wherever the CPU has them
-/// and the lanes are in step; the result is the same either way.
+/// On a path with vector registers the lanes run in them wherever they are in
+/// step; the result is the same on every path.
 pub(crate) fn decode(
     models: &ModelSet,
     alphabet_bits: &[u8],
     target: usize,
     stream: &[u8],
     rec: &mut [u8],
-    simd: bool,
+    path: Path,
 ) -> Result<usize, Error> {
     let n = alphabet_bits.len();
     assert!(
-        n >= 1 && n <= MAX_LANES && rec.len() == target * 16,
+        (1..=MAX_LANES).contains(&n) && rec.len() == target * 16,
         "lanes and records disagree"
     );
     // A model is chosen by the alphabet less what a header narrows: it must
@@ -411,15 +482,11 @@ pub(crate) fn decode(
         alphabet_bits.iter().all(|&b| (3..=7).contains(&b)),
         "alphabets of 3 to 7 bits"
     );
-    #[cfg(target_arch = "x86_64")]
-    let simd = simd && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt");
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = simd;
-    let mut m = Machine::new(models, alphabet_bits, target, stream);
+    let mut m = Machine::new(models, alphabet_bits, target, stream, path);
     let mut quiet = 0;
     loop {
         #[cfg(target_arch = "x86_64")]
-        if simd {
+        {
             let (ran, moved) = m.burst(rec)?;
             if moved {
                 quiet = 0;
@@ -471,7 +538,7 @@ mod tests {
 
     /// States that sit on the edges of the comparisons.
     fn edge_state(r: &mut Rng) -> u32 {
-        match r.below(8) {
+        match r.below(9) {
             0 => L - 1,
             1 => L,
             2 => L + 1,
@@ -479,6 +546,7 @@ mod tests {
             4 => u32::MAX - r.below(3),
             5 => L - 1 - r.below(300),
             6 => (L >> 8) + r.below(3),
+            7 => (0x101 + r.below(300)) << 16 | r.below(3),
             _ => r.next() << 8 ^ r.next(),
         }
     }
@@ -488,9 +556,14 @@ mod tests {
     /// must end in the same state with the same records.
     #[test]
     fn the_vector_clocks_step_like_the_scalar_ones() {
-        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt")) {
-            return;
+        for path in [Path::Avx2, Path::Avx512] {
+            if path.supported() {
+                vector_clocks_step_like_scalar_ones_on(path);
+            }
         }
+    }
+
+    fn vector_clocks_step_like_scalar_ones_on(path: Path) {
         let models = sample_set();
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
         let (mut ended, mut failed, mut declined, mut stopped) = (0, 0, 0, 0);
@@ -503,7 +576,7 @@ mod tests {
             let stream: Vec<u8> = (0..16 + 8 * 60 + r.below(5) as usize)
                 .map(|_| r.next() as u8)
                 .collect();
-            let mut m = Machine::new(&models, bits, target, &stream);
+            let mut m = Machine::new(&models, bits, target, &stream, Path::Scalar);
             let mut rec = vec![0u8; target * 16];
             let crowded = r.below(3);
             let mixed = r.below(4) == 0;
@@ -545,11 +618,11 @@ mod tests {
                 }
             }
             let mut vector_rec = rec.clone();
-            let mut v = clone_machine(&m);
+            let mut v = clone_machine(&m, path);
             if !v.burst_ready() {
                 continue;
             }
-            let what = format!("round {round} {mode:?}");
+            let what = format!("{path:?} round {round} {mode:?}");
             let ctrl_before = m.ctrl.0;
             let Ok((ran, _)) = v.burst(&mut vector_rec) else {
                 // A lane that ended with a state it may not end in: the
@@ -607,8 +680,73 @@ mod tests {
         );
     }
 
-    fn clone_machine<'a>(m: &Machine<'a>) -> Machine<'a> {
-        let mut c = Machine::new(m.models, m.alphabet_bits, 0, m.stream);
+    /// Counters the kernel counts only so far: lanes with more payload, and
+    /// more symbols to make, than it counts run on across its stops.
+    #[test]
+    fn lanes_with_long_counters_run_on_like_the_scalar_clocks() {
+        for path in [Path::Avx2, Path::Avx512] {
+            if !path.supported() {
+                continue;
+            }
+            let models = sample_set();
+            let mut r = Rng(0x1234_5678_9ABC_DEF1);
+            let bits = Mode::Bc1.alphabet_bits();
+            let n = bits.len();
+            let stream: Vec<u8> = (0..1_000_000).map(|_| r.next() as u8).collect();
+            let target = 150_000;
+            let c = lanes::COUNT_MAX;
+            let mut m = Machine::new(&models, bits, target, &stream, Path::Scalar);
+            let mut rec = vec![0u8; target * 16];
+            for j in 0..n {
+                m.ctrl.0[j] = PROC;
+                m.x1.0[j] = L + 1 + r.below(1 << 24);
+                // Counters the kernel counts out many times over, a lane's own or
+                // the clamp's.
+                m.in_rem.0[j] = [20_000, 80_000, 2_000_000][j % 3];
+                m.out_rem.0[j] = [1_000_000_000, 30_000][j % 2];
+                m.model.0[j] = (u32::from(bits[j]) - 3) * 16 + r.below(16);
+            }
+            let mut v = clone_machine(&m, path);
+            let mut vector_rec = rec.clone();
+            let (mut stops, mut still) = (0, 0);
+            while v.pos + 2 * FEED_WINDOW <= stream.len() && stops < 300_000 && still < 100 {
+                let before = (v.pos, v.slots);
+                let (ran, _) = v.burst(&mut vector_rec).expect("a burst");
+                for _ in 0..ran {
+                    m.clock(&mut rec).expect("a clock the vector ones ran");
+                }
+                stops += 1;
+                if ran == 0 || stops % 2 == 0 {
+                    // The clock the kernel left to the scalar code.
+                    m.clock(&mut rec).expect("a clock");
+                    v.clock(&mut vector_rec).expect("a clock");
+                }
+                still = if (v.pos, v.slots) == before {
+                    still + 1
+                } else {
+                    0
+                };
+                let at = format!("{path:?} stop {stops}");
+                assert_eq!(m.x1.0[..n], v.x1.0[..n], "{at}: x1");
+                assert_eq!(m.in_rem.0[..n], v.in_rem.0[..n], "{at}: in_rem");
+                assert_eq!(m.out_rem.0[..n], v.out_rem.0[..n], "{at}: out_rem");
+                assert_eq!(m.written.0[..n], v.written.0[..n], "{at}: written");
+                assert_eq!((m.slots, m.pos), (v.slots, v.pos), "{at}: slots");
+                assert_eq!(m.ctrl.0[..n], v.ctrl.0[..n], "{at}: ctrl");
+            }
+            assert_eq!(rec, vector_rec, "{path:?}: records");
+            // The counters of both kinds ran past what the kernel counts.
+            assert!(
+                m.in_rem.0[0] < 20_000 - 4 * c && m.out_rem.0[0] < 1_000_000_000 - 4 * c,
+                "{path:?}: the run was too short: {} {}",
+                m.in_rem.0[0],
+                m.out_rem.0[0]
+            );
+        }
+    }
+
+    fn clone_machine<'a>(m: &Machine<'a>, path: Path) -> Machine<'a> {
+        let mut c = Machine::new(m.models, m.alphabet_bits, 0, m.stream, path);
         c.ctrl = m.ctrl;
         c.x0 = m.x0;
         c.x1 = m.x1;
