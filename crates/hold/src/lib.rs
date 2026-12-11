@@ -14,8 +14,12 @@
 //! [`advance_ticks`], what a free list kept unused for the whole period
 //! goes back to the system; with the limit full, the large blocks nobody
 //! took for a hundredth of that period make room for the ones in use.
-//! [`held`], [`rounding`], [`misses`] and [`walks`] say what it holds and
-//! how it is doing.
+//! [`held`], [`rounding`], [`misses`], [`walks`] and [`uncached`] say what it
+//! holds and how it is doing.
+//!
+//! No wait of hold lasts for ever, so a process that exits with threads
+//! running, or after ending them where they are, is not held up by what they
+//! had taken ([`process_exiting`] is not owed).
 //!
 //! ```no_run
 //! #[global_allocator]
@@ -50,7 +54,7 @@ mod slab;
 pub use hold::{
     ALIGN, CACHE_SHARE, DECAY, DECAY_TICKS, HOLD_FLOOR, HOLD_LIMIT, HOLD_SHARE, Hold, MAX, MIN,
     STOPPED_PERIODS, advance_ticks, decay, flush_thread, held, held_large, hold_limit, misses,
-    process_exiting, release, rounding, set_decay, set_hold_limit, tick, walks,
+    process_exiting, release, rounding, set_decay, set_hold_limit, tick, uncached, walks,
 };
 pub use slab::{PAGE, SEGMENT};
 

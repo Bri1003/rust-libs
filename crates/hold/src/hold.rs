@@ -521,7 +521,9 @@ fn decay_parts(step: Step, most: &mut usize) {
 /// The list of `class` in part `k`, by its low-water mark.
 fn decay_part(class: usize, k: usize, step: Step, most: &mut usize) {
     let out = {
-        let mut free = lock(&SHARD[k].lists[class]);
+        let Some(mut free) = lock(&SHARD[k].lists[class]) else {
+            return;
+        };
         let out = free.take_low(step, most);
         mark(class, k, &free);
         out
@@ -620,7 +622,8 @@ fn held_bytes() -> i64 {
 
 /// Bytes the allocator holds that no live block uses: the free large
 /// blocks, and in the pages of the small ones the free blocks, the free
-/// pages and the descriptors.
+/// pages and the descriptors. Once a lock was given up on (a thread ended
+/// where it was), the small ones' part may be off.
 #[must_use]
 pub fn held() -> u64 {
     // The small blocks' count takes a lock a dead thread may hold.
@@ -640,11 +643,12 @@ pub fn held_large() -> u64 {
 static EXITING: AtomicBool = AtomicBool::new(false);
 
 /// Says that the process is ending and that other threads of it are about to
-/// be ended where they are (`TerminateThread`): one ended inside the
-/// allocator leaves a lock taken for ever, and whoever asks for it waits for
-/// ever. From this call on hold waits for nothing: a free is ignored, a new
-/// block comes from new pages of the system (small ones share them), and
-/// nothing is given back or decayed. There is no way back. Call it before the first thread is ended,
+/// be ended where they are (`TerminateThread`). The call is not owed: no wait
+/// of hold lasts for ever, so a lock left taken by an ended thread costs half a
+/// second once. It avoids that and every call to the system heap: from this call on
+/// hold waits for nothing, a free is ignored, a new block comes from new pages
+/// of the system (small ones share them), and nothing is given back or
+/// decayed. There is no way back. Call it before the first thread is ended,
 /// from the thread that goes on.
 pub fn process_exiting() {
     EXITING.store(true, Relaxed);
@@ -692,7 +696,7 @@ pub fn release() {
     }
     for (k, shard) in SHARD.iter().enumerate() {
         for (class, list) in shard.lists.iter().enumerate() {
-            while let Some(block) = lock(list).pop_marked(class, k) {
+            while let Some(block) = pop_part(list, class, k) {
                 HELD.fetch_sub(forget(block, class), Relaxed);
             }
         }
@@ -703,7 +707,9 @@ pub fn release() {
             continue;
         }
         // Out of the lists under the lock, back to the system after it.
-        let lists = cache.drain(i);
+        let Some(lists) = cache.drain(i) else {
+            continue;
+        };
         for (class, mut free) in lists.into_iter().enumerate() {
             while let Some(block) = free.pop() {
                 forget(block, class);
@@ -1087,10 +1093,13 @@ fn class_layout(size: usize) -> Layout {
 fn take(class: usize, size: usize) -> Option<*mut u8> {
     maybe_decay();
     let own = my_cache();
+    if own.is_none() && SLOT.try_with(Cell::get) == Ok(REFUSED) {
+        UNCACHED_TAKES.fetch_add(1, Relaxed);
+    }
     let block = own
         .and_then(|(i, cache)| {
             // SAFETY: the calling thread's cache; the list only is touched.
-            unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, true)) }
+            unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, true)) }.flatten()
         })
         .or_else(|| take_shared(class))
         .or_else(|| take_cached(class, own.map(|(i, _)| i)));
@@ -1151,7 +1160,7 @@ unsafe fn give(block: *mut u8, class: usize) {
             false
         };
         // SAFETY: the calling thread's cache; `push` takes no cache.
-        if unsafe { cache.lists.own(push) } {
+        if unsafe { cache.lists.own(push) } == Some(true) {
             return;
         }
     }
@@ -1159,12 +1168,18 @@ unsafe fn give(block: *mut u8, class: usize) {
     unsafe { give_shared(block, class, made, limit) };
 }
 
+/// The first block of `list`, that of `class` in part `k`; `None` also
+/// when its lock is given up on.
+fn pop_part(list: &Mutex<Free>, class: usize, k: usize) -> Option<usize> {
+    lock(list).and_then(|mut free| free.pop_marked(class, k))
+}
+
 /// A free block of `class` from the calling thread's part, else from the
 /// others that have one, in turn from it (the mask is read only when its
 /// own part has none).
 fn take_shared(class: usize) -> Option<usize> {
     let own = mine();
-    let pop = |k: usize| lock(&SHARD[k].lists[class]).pop_marked(class, k);
+    let pop = |k: usize| pop_part(&SHARD[k].lists[class], class, k);
     let block = pop(own).or_else(|| {
         let others = HAS[class].load(Relaxed);
         (1..SHARDS)
@@ -1191,6 +1206,7 @@ fn take_cached(class: usize, own: Option<usize>) -> Option<usize> {
         if let Some(block) = cache
             .lists
             .remote(|lists| cache.pop(i, class, lists, false))
+            .flatten()
         {
             return Some(block);
         }
@@ -1218,7 +1234,16 @@ unsafe fn give_shared(block: *mut u8, class: usize, made: usize, limit: i64) {
         return;
     }
     let k = mine();
-    let mut free = lock(&SHARD[k].lists[class]);
+    let Some(mut free) = lock(&SHARD[k].lists[class]) else {
+        // The part's list is not to be had. A reserved block goes back to the
+        // system; another stays where it is, no call to the system's heap.
+        HELD.fetch_sub(made as i64, SeqCst);
+        if reserved(class) {
+            // SAFETY: by the caller.
+            unsafe { unmake(block, class) };
+        }
+        return;
+    };
     // SAFETY: by the caller.
     unsafe { free.push(block, made) };
     if free.len == 1 {
@@ -1329,7 +1354,7 @@ impl Cache {
 
     /// Every list of this cache (number `i`), taken out under its lock,
     /// unmarked and no longer counted.
-    fn drain(&self, i: usize) -> [Free; CLASSES] {
+    fn drain(&self, i: usize) -> Option<[Free; CLASSES]> {
         self.lists.remote(|lists| self.drain_lists(i, lists))
     }
 
@@ -1390,6 +1415,20 @@ const _: () = assert!(CACHES <= 64);
 const UNSET: usize = usize::MAX;
 /// None: past [`CACHES`] threads, or the thread gave it up.
 const NONE: usize = usize::MAX - 1;
+/// None: every cache was taken when the thread first looked for one.
+const REFUSED: usize = usize::MAX - 2;
+
+/// Threads that found every cache taken, and the large takes they made.
+static REFUSED_THREADS: AtomicU64 = AtomicU64::new(0);
+static UNCACHED_TAKES: AtomicU64 = AtomicU64::new(0);
+
+/// The threads, so far, that found every cache of large blocks taken, and
+/// the large takes those threads made without one: a diagnostic. Both at 0
+/// say that the caches are enough for the program.
+#[must_use]
+pub fn uncached() -> (u64, u64) {
+    (REFUSED_THREADS.load(Relaxed), UNCACHED_TAKES.load(Relaxed))
+}
 
 thread_local! {
     static SLOT: Cell<usize> = const { Cell::new(UNSET) };
@@ -1422,17 +1461,26 @@ fn my_cache() -> Option<(usize, &'static Cache)> {
             if slot.get() == UNSET {
                 // Set first: arming the destructor may allocate.
                 slot.set(NONE);
-                if CACHE_END.try_with(|_| ()).is_ok()
-                    && let Some(i) = (0..CACHES).find(|&i| {
+                if CACHE_END.try_with(|_| ()).is_ok() {
+                    let free = (0..CACHES).find(|&i| {
                         CACHE[i]
                             .taken
                             .compare_exchange(false, true, Acquire, Relaxed)
                             .is_ok()
-                    })
-                {
-                    CACHE[i].lists.adopt();
-                    TAKEN_CACHES.fetch_add(1, Relaxed);
-                    slot.set(i);
+                    });
+                    match free {
+                        Some(i) if CACHE[i].lists.adopt() => {
+                            TAKEN_CACHES.fetch_add(1, Relaxed);
+                            slot.set(i);
+                        }
+                        // One whose mutex is not given back stays taken, so
+                        // the next thread passes it over.
+                        Some(_) => {}
+                        None => {
+                            REFUSED_THREADS.fetch_add(1, Relaxed);
+                            slot.set(REFUSED);
+                        }
+                    }
                 }
             }
             slot.get()
@@ -1444,7 +1492,14 @@ fn my_cache() -> Option<(usize, &'static Cache)> {
 /// The calling thread gives its cache up: its blocks go to the parts (or
 /// back to the system past the limit), and the cache to the next thread.
 fn leave_cache() {
-    let Ok(i) = SLOT.try_with(|slot| slot.replace(NONE)) else {
+    // A thread refused a cache stays so, and its takes stay counted.
+    let Ok(i) = SLOT.try_with(|slot| {
+        let i = slot.get();
+        if i != REFUSED {
+            slot.set(NONE);
+        }
+        i
+    }) else {
         return;
     };
     if i >= CACHES {
@@ -1458,7 +1513,8 @@ fn leave_cache() {
     for class in 0..CLASSES {
         loop {
             // SAFETY: the calling thread had this cache, and has it still.
-            let popped = unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, false)) };
+            let popped =
+                unsafe { cache.lists.own(|lists| cache.pop(i, class, lists, false)) }.flatten();
             let Some(block) = popped else {
                 break;
             };
@@ -1678,7 +1734,7 @@ mod tests {
         });
         let marks = HAS[c].load(Relaxed);
         for (k, shard) in SHARD.iter().enumerate() {
-            let has = lock(&shard.lists[c]).len > 0;
+            let has = lock(&shard.lists[c]).unwrap().len > 0;
             assert_eq!(
                 marks & (1 << k) != 0,
                 has,
@@ -1708,7 +1764,7 @@ mod tests {
                         }
                     }
                     let (i, cache) = my_cache().expect("a cache");
-                    let has = cache.lists.remote(|lists| lists[c].len) > 0;
+                    let has = cache.lists.remote(|lists| lists[c].len).unwrap() > 0;
                     // A list with a block is marked (a mark may be stale).
                     assert!(
                         !has || CACHE_HAS[c].load(Relaxed) & (1 << i) != 0,
@@ -1844,7 +1900,7 @@ mod tests {
             let mut low = 0;
             while !done.load(Acquire) {
                 // What `release` does to this cache.
-                let _ = CACHE[i].drain(i);
+                let _ = CACHE[i].drain(i).unwrap();
                 low = low.min(CACHE[i].bytes.load(Relaxed));
             }
             thread.join().unwrap();

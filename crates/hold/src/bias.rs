@@ -13,7 +13,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use crate::lock::{Mutex, lock, try_lock};
+use crate::lock::{Mutex, Wait, lock, try_lock};
 
 /// Turns the owner takes the mutex before it goes without it again, if no
 /// other thread has come in the meantime.
@@ -27,6 +27,9 @@ pub(crate) struct Biased<T> {
     /// The owner's turns under the mutex since another thread was in.
     turns: AtomicU32,
     mutex: Mutex<()>,
+    /// The owner stayed in past a whole wait: from then on it is waited for
+    /// only a few spins, until it is seen out.
+    stuck: AtomicBool,
     value: UnsafeCell<T>,
 }
 
@@ -41,27 +44,29 @@ impl<T> Biased<T> {
             busy: AtomicBool::new(false),
             turns: AtomicU32::new(0),
             mutex: Mutex::new(()),
+            stuck: AtomicBool::new(false),
             value: UnsafeCell::new(value),
         }
     }
 
-    /// `f` on the value, by the owner.
+    /// `f` on the value, by the owner; `None`, `f` not run, if another
+    /// thread has the mutex and does not let go.
     ///
     /// # Safety
     /// The calling thread is the only owner now, and `f` does not come back
     /// to this lock.
     #[inline]
-    pub(crate) unsafe fn own<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) unsafe fn own<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         self.busy.store(true, Relaxed);
         barrier::light();
         if !self.shared.load(Acquire) {
             // SAFETY: whoever else wants in waits for `busy` to fall.
             let out = f(unsafe { &mut *self.value.get() });
             self.busy.store(false, Release);
-            return out;
+            return Some(out);
         }
         self.busy.store(false, Release);
-        let _held = lock(&self.mutex);
+        let _held = lock(&self.mutex)?;
         // SAFETY: the mutex is held, and the owner is here.
         let out = f(unsafe { &mut *self.value.get() });
         // Nobody else for a while: the owner is alone again. Whoever comes
@@ -71,14 +76,19 @@ impl<T> Biased<T> {
         if turns >= REBIAS_AFTER && barrier::available() {
             self.shared.store(false, Relaxed);
         }
-        out
+        Some(out)
     }
 
     /// A new owner, before its first [`Biased::own`]: alone, whoever came
-    /// into the one before it, unless there is no barrier.
-    pub(crate) fn adopt(&self) {
-        let _held = lock(&self.mutex);
+    /// into the one before it, unless there is no barrier. False if the
+    /// mutex is not given back: this thread cannot be the owner.
+    pub(crate) fn adopt(&self) -> bool {
+        let Some(_held) = lock(&self.mutex) else {
+            return false;
+        };
+        self.stuck.store(false, Relaxed);
         self.shared.store(!barrier::available(), Relaxed);
+        true
     }
 
     /// The mutex held: from now on the owner takes it too.
@@ -90,21 +100,21 @@ impl<T> Biased<T> {
         }
     }
 
-    /// `f` on the value, by any thread, waiting for it.
-    pub(crate) fn remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        let _held = lock(&self.mutex);
+    /// `f` on the value, by any thread, waiting for it; `None` if whoever
+    /// is in does not come out.
+    pub(crate) fn remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let _held = lock(&self.mutex)?;
         self.share();
-        let mut spins = 0u32;
+        let mut wait = Wait::new();
         while self.busy.load(Acquire) {
-            spins += 1;
-            if spins < 100 {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
+            if (wait.spun() && self.stuck.load(Relaxed)) || !wait.pause() {
+                self.stuck.store(true, Relaxed);
+                return None;
             }
         }
+        self.stuck.store(false, Relaxed);
         // SAFETY: the mutex is held and the owner is not in without it.
-        f(unsafe { &mut *self.value.get() })
+        Some(f(unsafe { &mut *self.value.get() }))
     }
 
     /// [`Biased::remote`] if nobody is in now.
@@ -196,5 +206,41 @@ mod barrier {
     #[cfg(miri)]
     pub(super) fn available() -> bool {
         true
+    }
+}
+
+#[cfg(all(test, any(windows, miri)))]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::lock::STALL;
+
+    #[test]
+    fn an_owner_that_never_comes_out_is_not_waited_for_for_ever() {
+        static B: Biased<u32> = Biased::new(0);
+        let (inside, in_it) = channel();
+        let (go, gone) = channel::<()>();
+        let owner = std::thread::spawn(move || {
+            // SAFETY: the one owner.
+            unsafe {
+                B.own(|_| {
+                    inside.send(()).unwrap();
+                    gone.recv().unwrap();
+                })
+            }
+        });
+        in_it.recv().unwrap();
+        let first = Instant::now();
+        assert!(B.remote(|v| *v).is_none());
+        assert!(first.elapsed() >= STALL);
+        // Known to be stuck: no second wait.
+        let second = Instant::now();
+        assert!(B.remote(|v| *v).is_none());
+        assert!(second.elapsed() < STALL / 2);
+        go.send(()).unwrap();
+        owner.join().unwrap();
+        assert_eq!(B.remote(|v| *v), Some(0));
     }
 }

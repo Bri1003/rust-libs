@@ -35,7 +35,7 @@
 //! its page: a small block is aligned to 16, and the four low bits of a
 //! block's address are free for the marks.
 
-use crate::lock::{Mutex, lock};
+use crate::lock::{Mutex, Wait, lock};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -151,6 +151,11 @@ const FULL: usize = 2;
 /// on the page (`NO_DELAY`, `NEVER_DELAY`), or tells the owner first
 /// (`USE_DELAY`); `FREEING` while one is telling it.
 const MARKS: usize = 3;
+/// Beside `FREEING`: the free telling the owner did not finish in a whole
+/// wait, and nobody waits for it again. Its last step clears it.
+const STUCK: usize = 4;
+/// The bits of a remote list's word that are not a block's address.
+const FLAGS: usize = MARKS | STUCK;
 const NO_DELAY: usize = 0;
 const USE_DELAY: usize = 1;
 const FREEING: usize = 2;
@@ -166,6 +171,8 @@ const ORPHAN: u64 = u64::MAX - 1;
 
 /// An orphan [`decay`] is looking at: nobody's to adopt for that moment.
 const RECLAIMING: u64 = u64::MAX - 2;
+/// A page left to nobody, a free still telling its old heap never finished.
+const LEFT: u64 = u64::MAX - 3;
 
 /// A page's descriptor. `owner`, `remote` and `freed_at` are shared,
 /// `heap` is read by others while the page asks for delayed frees; every
@@ -220,6 +227,8 @@ struct Segment {
     orphaned: Links,
     /// Link in that list.
     next_free: AtomicUsize,
+    /// Made while the list of every segment could not be had: not in it.
+    unlisted: AtomicBool,
     pages: [Page; PAGES],
 }
 
@@ -294,7 +303,9 @@ static LISTS: Mutex<usize> = Mutex::new(0);
 /// frees.
 fn delayed_of(h: &Heap) -> usize {
     if h.delayed.get() == 0 && !h.ended.get() {
-        let mut spare = lock(&LISTS);
+        let Some(mut spare) = lock(&LISTS) else {
+            return 0;
+        };
         let mut at = *spare;
         if at == 0 {
             // SAFETY: the layout is not empty.
@@ -310,8 +321,9 @@ fn delayed_of(h: &Heap) -> usize {
 
 /// Keeps the empty list at `at` (if any) for another heap.
 fn recycle(at: usize) {
-    if at != 0 {
-        let mut spare = lock(&LISTS);
+    if at != 0
+        && let Some(mut spare) = lock(&LISTS)
+    {
         // SAFETY: a list is never freed.
         unsafe { &*(at as *const AtomicUsize) }.store(*spare, Relaxed);
         *spare = at;
@@ -567,13 +579,33 @@ impl List {
     }
 }
 
+/// A moment of waiting for the free that is telling the owner of `p`, whose
+/// remote word is `w`; false when it is not worth going on: the thread that
+/// frees may be no more.
+fn await_freeing(p: &Page, w: usize, wait: &mut Wait) -> bool {
+    if w & STUCK != 0 {
+        return false;
+    }
+    if wait.pause() {
+        return true;
+    }
+    // Moved on meanwhile: the caller looks again.
+    p.remote
+        .compare_exchange(w, w | STUCK, Relaxed, Relaxed)
+        .is_err()
+}
+
 /// Sets the mark of `p`, keeping its remote list; waits out a free that is
-/// telling the owner.
-fn set_mark(p: &Page, mark: usize) {
+/// telling the owner. False, the mark not set, if that free does not finish.
+#[must_use]
+fn set_mark(p: &Page, mark: usize) -> bool {
+    let mut wait = Wait::new();
     let mut w = p.remote.load(Relaxed);
     loop {
         if w & MARKS == FREEING {
-            std::hint::spin_loop();
+            if !await_freeing(p, w, &mut wait) {
+                return false;
+            }
             w = p.remote.load(Relaxed);
             continue;
         }
@@ -581,7 +613,7 @@ fn set_mark(p: &Page, mark: usize) {
             .remote
             .compare_exchange_weak(w, (w & !MARKS) | mark, AcqRel, Relaxed)
         {
-            Ok(_) => return,
+            Ok(_) => return true,
             Err(now) => w = now,
         }
     }
@@ -592,18 +624,18 @@ fn set_mark(p: &Page, mark: usize) {
 fn collect(p: &Page) -> usize {
     let mut w = p.remote.load(Relaxed);
     loop {
-        if w & !MARKS == 0 {
+        if w & !FLAGS == 0 {
             return 0;
         }
         match p
             .remote
-            .compare_exchange_weak(w, w & MARKS, Acquire, Relaxed)
+            .compare_exchange_weak(w, w & FLAGS, Acquire, Relaxed)
         {
             Ok(_) => break,
             Err(now) => w = now,
         }
     }
-    let first = w & !MARKS;
+    let first = w & !FLAGS;
     let mut list = first;
     let mut n = 1;
     // SAFETY: blocks on the remote list are free and ours; their first
@@ -661,17 +693,21 @@ fn take_from(p: &Page) -> Option<usize> {
 /// the owner; false if blocks came back in the meantime (then the page has
 /// room again).
 fn mark_full(h: &Heap, p: &Page) -> bool {
-    if h.ended.get() || h.delayed.get() == 0 {
+    // A page made while the lists could not be had has none to tell.
+    if h.ended.get() || h.delayed.get() == 0 || p.heap.load(Relaxed) == 0 {
         return true;
     }
+    let mut wait = Wait::new();
     let mut w = p.remote.load(Relaxed);
     loop {
-        if w & !MARKS != 0 {
+        if w & !FLAGS != 0 {
             return false;
         }
         match w & MARKS {
             FREEING => {
-                std::hint::spin_loop();
+                if !await_freeing(p, w, &mut wait) {
+                    return true;
+                }
                 w = p.remote.load(Relaxed);
             }
             USE_DELAY | NEVER_DELAY => return true,
@@ -866,6 +902,7 @@ pub(crate) unsafe fn free_for(block: *mut u8, waste: i64) {
 #[inline(never)]
 unsafe fn remote_free(p: &Page, block: *mut u8) {
     let at = block as usize;
+    let mut wait = Wait::new();
     let mut w = p.remote.load(Relaxed);
     loop {
         match w & MARKS {
@@ -902,7 +939,7 @@ unsafe fn remote_free(p: &Page, block: *mut u8) {
                 loop {
                     match p.remote.compare_exchange_weak(
                         w,
-                        (w & !MARKS) | NO_DELAY,
+                        (w & !FLAGS) | NO_DELAY,
                         Release,
                         Relaxed,
                     ) {
@@ -912,12 +949,15 @@ unsafe fn remote_free(p: &Page, block: *mut u8) {
                 }
             }
             FREEING => {
-                std::hint::spin_loop();
+                // The block is left where it is if that free does not finish.
+                if !await_freeing(p, w, &mut wait) {
+                    return;
+                }
                 w = p.remote.load(Relaxed);
             }
             mark => {
                 // SAFETY: by the caller the block is free; its first word links it.
-                unsafe { block.cast::<usize>().write(w & !MARKS) };
+                unsafe { block.cast::<usize>().write(w & !FLAGS) };
                 match p
                     .remote
                     .compare_exchange_weak(w, at | mark, Release, Relaxed)
@@ -977,9 +1017,13 @@ fn free_page(seg: &Segment, i: usize) {
     // Under the list's lock: once the bit is set the segment may be all
     // free, and `give_back` takes this lock before it looks; the bit, then
     // the flag (see [`prune`], which reads them the other way round).
-    let mut list = lock(&FREE_MADE);
+    // Without the lock the page is free all the same, for its segment's
+    // owner; only the walks do not find it.
+    let list = lock(&FREE_MADE);
     seg.free.fetch_or(1 << i, SeqCst);
-    join(&mut list, seg, &FREE_MADE_KIND);
+    if let Some(mut list) = list {
+        join(&mut list, seg, &FREE_MADE_KIND);
+    }
 }
 
 /// Gives page `i` of `seg`, with no block out, back to its segment.
@@ -988,7 +1032,10 @@ fn retire(h: &Heap, seg: &Segment, i: usize) {
     // A free from another thread may still be telling the heap about the
     // last block (`FREEING`): wait it out, so its last step does not undo
     // the mark the page's next owner sets (mimalloc waits the same way).
-    set_mark(p, NEVER_DELAY);
+    // The page stays out of use if it does not finish.
+    if !set_mark(p, NEVER_DELAY) {
+        return;
+    }
     // In the heap's list of segments with free pages only if the segment
     // is the heap's: a page taken from another's goes back to it. Looked
     // at first: once the page is free, another's segment may go back to
@@ -1109,10 +1156,7 @@ fn give_page(h: &Heap, seg: &Segment, i: usize, class: usize) -> Option<&'static
 /// so: `decay` takes a free bit and gives it back under that lock, and a
 /// page it gives back must keep its segment in its heap's list.
 fn no_free_page(seg: &Segment) -> bool {
-    seg.free.load(Acquire) == 0 && {
-        let _every = lock(&EVERY);
-        seg.free.load(Acquire) == 0
-    }
+    seg.free.load(Acquire) == 0 && lock(&EVERY).is_some_and(|_every| seg.free.load(Acquire) == 0)
 }
 
 /// A free page of `h`'s segments given to `class`, made if `made_only`.
@@ -1160,8 +1204,8 @@ fn take_free(h: &Heap, class: usize, made_only: bool) -> Option<&'static Page> {
 /// the way, its blocks taken back, and goes to its own class.
 fn steal(h: &Heap, class: usize) -> Option<&'static Page> {
     // Under `EVERY`, so no segment goes back to the system meanwhile.
-    let every = lock(&EVERY);
-    let mut list = lock(&FREE_MADE);
+    let every = lock(&EVERY)?;
+    let mut list = lock(&FREE_MADE)?;
     if *list == 0 {
         drop((list, every));
         return steal_orphans(h, class);
@@ -1194,8 +1238,8 @@ fn steal(h: &Heap, class: usize) -> Option<&'static Page> {
 /// and then `take` moves it to the full pages and asks again).
 fn steal_orphans(h: &Heap, class: usize) -> Option<&'static Page> {
     // Under `EVERY`, so no segment goes back to the system meanwhile.
-    let every = lock(&EVERY);
-    let mut list = lock(&ORPHANED);
+    let every = lock(&EVERY)?;
+    let mut list = lock(&ORPHANED)?;
     if *list == 0 {
         return None;
     }
@@ -1234,8 +1278,14 @@ fn steal_orphans(h: &Heap, class: usize) -> Option<&'static Page> {
 /// else returned for the caller to put in its class's list.
 fn reclaim_page(h: &Heap, seg: &Segment, i: usize) -> Option<&'static Page> {
     let p = page(addr(&seg.pages[i]));
+    // The mark first: a free still telling the old heap must be over before
+    // the page names another list.
+    if !set_mark(p, if h.ended.get() { NEVER_DELAY } else { NO_DELAY }) {
+        // Nobody's from now on: its blocks are freed onto it and stay.
+        p.owner.store(LEFT, Release);
+        return None;
+    }
     p.heap.store(delayed_of(h), Release);
-    set_mark(p, if h.ended.get() { NEVER_DELAY } else { NO_DELAY });
     collect(p);
     if p.used.load(Relaxed) == 0 {
         retire(h, seg, i);
@@ -1249,7 +1299,7 @@ fn reclaim_page(h: &Heap, seg: &Segment, i: usize) -> Option<&'static Page> {
 /// pages with no block out given back to it.
 fn adopt(h: &Heap) -> Option<&'static Segment> {
     let seg = {
-        let mut head = lock(&ABANDONED);
+        let mut head = lock(&ABANDONED)?;
         if *head == 0 {
             return None;
         }
@@ -1287,7 +1337,7 @@ fn own(h: &Heap, seg: &'static Segment) {
 
 fn spare(h: &Heap) -> Option<&'static Segment> {
     let seg = {
-        let mut spare = lock(&SPARE);
+        let mut spare = lock(&SPARE)?;
         if spare.0 == 0 {
             return None;
         }
@@ -1314,9 +1364,10 @@ fn fresh(h: &Heap) -> Option<&'static Segment> {
     let seg = unsafe { &*(base as *const Segment) };
     seg.made.store(1, Relaxed);
     seg.free.store(ALL_FREE, Release);
-    {
-        let mut every = lock(&EVERY);
-        push(&mut every, seg, |s| &s.every);
+    match lock(&EVERY) {
+        Some(mut every) => push(&mut every, seg, |s| &s.every),
+        // Out of the list of every segment: never given back.
+        None => seg.unlisted.store(true, Relaxed),
     }
     own(h, seg);
     Some(seg)
@@ -1355,8 +1406,9 @@ pub(crate) fn decay() {
     let now = PERIOD.fetch_add(1, Relaxed) + 1;
     // `EVERY` held, so no segment goes back meanwhile; only the segments
     // with a page made and free.
-    let every = lock(&EVERY);
-    let mut list = lock(&FREE_MADE);
+    let (Some(every), Some(mut list)) = (lock(&EVERY), lock(&FREE_MADE)) else {
+        return;
+    };
     let mut at = *list;
     while at != 0 {
         looked();
@@ -1388,8 +1440,9 @@ pub(crate) fn decay() {
 /// nothing else would until a heap walked for a page.
 fn reclaim_orphans() {
     // `EVERY` held, so no segment goes back meanwhile.
-    let every = lock(&EVERY);
-    let mut list = lock(&ORPHANED);
+    let (Some(every), Some(mut list)) = (lock(&EVERY), lock(&ORPHANED)) else {
+        return;
+    };
     let mut at = *list;
     while at != 0 {
         let seg = segment_of(at);
@@ -1398,7 +1451,7 @@ fn reclaim_orphans() {
         for (i, p) in seg.pages.iter().enumerate().skip(1) {
             // Only a page with blocks freed into it can have emptied.
             if p.owner.load(Relaxed) != ORPHAN
-                || p.remote.load(Relaxed) & !MARKS == 0
+                || p.remote.load(Relaxed) & !FLAGS == 0
                 || p.owner
                     .compare_exchange(ORPHAN, RECLAIMING, AcqRel, Relaxed)
                     .is_err()
@@ -1444,8 +1497,14 @@ fn give_up(h: &Heap) {
         }
     };
     // First no page tells the heap any more, then what was told.
-    pages(&mut |p| set_mark(p, NEVER_DELAY));
+    let mut told = true;
+    pages(&mut |p| told &= set_mark(p, NEVER_DELAY));
     take_delayed(h);
+    // A free that did not finish may still reach the list: it is left to it,
+    // and goes to no other heap.
+    if !told {
+        h.delayed.set(0);
+    }
     // Taken back, so an empty page is seen as such: back to its segment,
     // else an orphan for the next heap. Nothing here allocates (it runs
     // inside the allocator), and the lists are read, not changed, until
@@ -1458,12 +1517,19 @@ fn give_up(h: &Heap) {
         collect(p);
         let at = addr(p);
         let seg = segment_of(at);
-        if p.used.load(Relaxed) == 0 {
+        if p.remote.load(Relaxed) & STUCK != 0 {
+            // A free is still telling the heap: its last step would undo
+            // the marks of the page's next owner, so it has none.
+            p.owner.store(LEFT, Release);
+        } else if p.used.load(Relaxed) == 0 {
             // Its marks are `NEVER_DELAY` already (above).
             free_page(seg, page_of(seg, p));
         } else {
             p.owner.store(ORPHAN, SeqCst);
-            join(&mut orphaned, seg, &ORPHANED_KIND);
+            // Without the lock only who adopts the segment finds it.
+            if let Some(orphaned) = &mut orphaned {
+                join(orphaned, seg, &ORPHANED_KIND);
+            }
         }
     });
     drop(orphaned);
@@ -1478,14 +1544,16 @@ fn give_up(h: &Heap) {
         seg.owner.store(0, Release);
         seg.listed.store(0, Relaxed);
         if seg.free.load(Acquire) == ALL_FREE {
-            let mut spare = lock(&SPARE);
-            if spare.1 < SPARE_SEGMENTS {
-                seg.next.store(spare.0, Relaxed);
-                spare.0 = at;
-                spare.1 += 1;
-            } else {
-                drop(spare);
-                give_back(at);
+            // Without the lock the segment is left where it is.
+            if let Some(mut spare) = lock(&SPARE) {
+                if spare.1 < SPARE_SEGMENTS {
+                    seg.next.store(spare.0, Relaxed);
+                    spare.0 = at;
+                    spare.1 += 1;
+                } else {
+                    drop(spare);
+                    give_back(at);
+                }
             }
         } else {
             abandoned(seg);
@@ -1496,9 +1564,10 @@ fn give_up(h: &Heap) {
 
 /// Puts `seg` in the abandoned list.
 fn abandoned(seg: &Segment) {
-    let mut head = lock(&ABANDONED);
-    seg.next.store(*head, Relaxed);
-    *head = std::ptr::from_ref(seg) as usize;
+    if let Some(mut head) = lock(&ABANDONED) {
+        seg.next.store(*head, Relaxed);
+        *head = std::ptr::from_ref(seg) as usize;
+    }
 }
 
 /// A segment with every page free goes back to the system.
@@ -1509,12 +1578,16 @@ fn give_back(base: usize) {
     {
         // All three: no page of it becomes free or orphaned meanwhile, and
         // no walk is in it (see the order of the locks).
-        let mut every = lock(&EVERY);
-        let mut orphaned = lock(&ORPHANED);
-        let mut free_made = lock(&FREE_MADE);
+        let (Some(mut every), Some(mut orphaned), Some(mut free_made)) =
+            (lock(&EVERY), lock(&ORPHANED), lock(&FREE_MADE))
+        else {
+            abandoned(seg);
+            return;
+        };
+        // Also one not in the list of every segment stays.
         // A heap may have taken one of its pages since it was found free
         // (`steal` takes them under these locks): then it is abandoned.
-        if seg.free.load(Acquire) != ALL_FREE {
+        if seg.unlisted.load(Relaxed) || seg.free.load(Acquire) != ALL_FREE {
             drop((free_made, orphaned, every));
             abandoned(seg);
             return;
@@ -1531,10 +1604,13 @@ fn give_back(base: usize) {
 
 /// Bytes of made memory in the segments that no block handed out uses:
 /// the free blocks, the free pages, the descriptors. A block another
-/// thread freed counts as used until its owner takes it back.
+/// thread freed counts as used until its owner takes it back. Once a lock
+/// was given up on, the count may be off.
 #[must_use]
 pub(crate) fn held() -> u64 {
-    let every = lock(&EVERY);
+    let Some(every) = lock(&EVERY) else {
+        return 0;
+    };
     let mut used = 0usize;
     let mut at = *every;
     while at != 0 {
@@ -1931,7 +2007,7 @@ mod tests {
                 .unwrap();
             let seen = std::thread::spawn(move || {
                 let mut listed = 0;
-                let mut at = *lock(&ORPHANED);
+                let mut at = *lock(&ORPHANED).unwrap();
                 while at != 0 {
                     listed += 1;
                     at = segment_of(at).orphaned.next.load(Relaxed);
@@ -2055,7 +2131,7 @@ mod tests {
                     b.owner.store(0, Release);
                     abandoned(a);
                     {
-                        let mut spare = lock(&SPARE);
+                        let mut spare = lock(&SPARE).unwrap();
                         b.next.store(spare.0, Relaxed);
                         spare.0 = std::ptr::from_ref(b) as usize;
                         spare.1 += 1;
@@ -2179,5 +2255,46 @@ mod tests {
             // SAFETY: taken by the ended thread, unused.
             unsafe { free(at as *mut u8) };
         }
+    }
+
+    #[test]
+    #[cfg(any(windows, miri))]
+    fn a_free_that_never_finishes_telling_is_not_waited_for_for_ever() {
+        std::thread::spawn(|| {
+            let block = alloc(class_of(48));
+            let at = block as usize;
+            let p = &segment_of(at).pages[page_index(at)];
+            // As a thread ended between the two steps of `remote_free`
+            // leaves the page.
+            p.remote.store(FREEING, Release);
+            // SAFETY: a block of `alloc`, freed once, by another thread.
+            std::thread::spawn(move || unsafe { free(at as *mut u8) })
+                .join()
+                .unwrap();
+            assert_eq!(p.remote.load(Acquire), FREEING | STUCK);
+            assert!(!set_mark(p, NEVER_DELAY));
+            abandon();
+            // The list the free may still reach goes to no other heap.
+            assert_eq!(HEAP.with(|h| h.delayed.get()), 0);
+        })
+        .join()
+        .unwrap();
+
+        // With every block of the page back: not free for another owner
+        // while the free may still come to its last step.
+        std::thread::spawn(|| {
+            let block = alloc(class_of(48));
+            let at = block as usize;
+            let seg = segment_of(at);
+            let p = &seg.pages[page_index(at)];
+            // SAFETY: a block of `alloc`, freed once, by its own thread.
+            unsafe { free(block) };
+            p.remote.store(FREEING, Release);
+            abandon();
+            assert_eq!(p.owner.load(Acquire), LEFT);
+            assert_eq!(seg.free.load(Acquire) & (1 << page_index(at)), 0);
+        })
+        .join()
+        .unwrap();
     }
 }

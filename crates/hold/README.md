@@ -21,18 +21,26 @@ holds what the program uses now.
 static ALLOC: hold::Hold = hold::Hold;
 ```
 
-`held`, `rounding`, `misses` and `walks` say what it holds and how it is
-doing; `advance_ticks` drives the decay from a clock of your own work (steps
+`held`, `rounding`, `misses`, `walks` and `uncached` say what it holds and how
+it is doing; `advance_ticks` drives the decay from a clock of your own work (steps
 of a loop, requests) instead of the machine's time; `release` gives the free
 large blocks back.
 
-A process that ends its other threads where they are on the way out
-(`TerminateThread`) calls `process_exiting` first, from the thread that goes
-on: a thread ended inside the allocator leaves a lock taken for ever. From
-then on hold waits for nothing: frees are ignored and new blocks come from new
-pages of the system (small ones share them). The memory is not given back: the
-call is for a process about to end, and a thread ended that way at any other
-time is not covered.
+A process that exits with other threads running, or ends them where they are
+(`TerminateThread`) on its way out, owes hold nothing: a thread ended inside
+the allocator leaves a lock of hold taken for ever, so no wait of hold lasts
+for ever. After half a second the one waiting does without what it was after (a free
+block stays where it is, a new one comes from elsewhere), and the next ones do
+not wait. Nor does hold keep a queue of waiters, whose entries would be on the
+stacks of threads that are gone. This covers hold's own locks, not those of
+the rest of the process: the system heap (which hold uses for some large
+blocks) and whatever waits with `WaitOnAddress`, the standard library's
+`Mutex` included, can still hang or crash a program whose threads were ended.
+
+`process_exiting`, called from the thread that goes on before the first is
+ended, avoids those waits and hold's calls to the heap: from then on frees are
+ignored and new blocks come from new pages of the system (small ones share
+them). The memory is not given back: the call is for a process about to end.
 
 ## Measurements
 
@@ -42,21 +50,21 @@ same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 3.8 | 3.7 | 19.9 | 1 / 3 / 1 |
-| `small-churn` | 11.2 | 13.3 | 41.7 | 5 / 6 / 2 |
-| `medium-churn` | 49.2 | 61.7 | 695.7 | 38 / 57 / 5 |
-| `large-reuse` | 267.1 | 216.0 | 256.4 | 1 / 7 / 1 |
-| `large-staggered` | 22.1 | 22.7 | 78.1 | 1 / 7 / 1 |
-| `large-vary` | 1749.3 | 1902.5 | 113784.6 | 3 / 4 / 1 |
-| `realloc-large` | 17181.3 | 29941.2 | 137291.4 | 29 / 30 / 3 |
-| `mt-churn` | 1.3 | 1.5 | 5.0 | 36 / 47 / 6 |
-| `cross-thread` | 3.5 | 3.3 | 7.9 | 15 / 17 / 4 |
-| `larson` | 1.7 | 1.9 | 5.2 | 38 / 32 / 10 |
-| `thread-turnover` | 450.3 | 440.3 | 511.3 | 1 / 3 / 1 |
-| `realloc-grow` | 837.2 | 992.4 | 7562.0 | 3 / 18 / 2 |
-| `burst` | 13.9 | 15.4 | 170.9 | 14 / 61 / 14 |
+| `small-pair` | 4.1 | 3.9 | 20.9 | 1 / 3 / 1 |
+| `small-churn` | 11.2 | 13.5 | 41.9 | 5 / 6 / 2 |
+| `medium-churn` | 50.7 | 63.0 | 699.3 | 38 / 57 / 6 |
+| `large-reuse` | 276.8 | 216.6 | 256.9 | 1 / 7 / 1 |
+| `large-staggered` | 21.7 | 22.6 | 78.9 | 1 / 7 / 1 |
+| `large-vary` | 1733.7 | 1898.1 | 108249.0 | 3 / 4 / 1 |
+| `realloc-large` | 17210.7 | 30194.8 | 139459.9 | 29 / 30 / 3 |
+| `mt-churn` | 1.4 | 1.6 | 5.2 | 36 / 45 / 6 |
+| `cross-thread` | 3.4 | 3.4 | 8.0 | 14 / 16 / 4 |
+| `larson` | 1.8 | 1.9 | 5.3 | 38 / 44 / 10 |
+| `thread-turnover` | 690.7 | 676.3 | 746.3 | 1 / 3 / 1 |
+| `realloc-grow` | 836.8 | 995.8 | 7625.1 | 3 / 18 / 2 |
+| `burst` | 14.2 | 15.3 | 167.8 | 14 / 61 / 14 |
 
-`large-reuse` is the case of the table where Hold is behind. It writes a byte
+`large-reuse` is the case of the table where Hold is well behind. It writes a byte
 of each block every 4 KiB exactly, so all its writes fall in one set of the
 first cache. Writing to one block costs the same whoever gave it (Hold,
 mimalloc, the system or `VirtualAlloc`), and a take and a give back with no
@@ -124,4 +132,5 @@ matters.
   however fast the ticks are.
 - State is process-wide: the limits, the decay period and the counters are
   shared by every thread. Up to 64 threads have a cache of large blocks of
-  their own; the others go by the shared shards.
+  their own; the others go by the shared shards (`uncached` counts them and
+  their takes).
