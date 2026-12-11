@@ -74,9 +74,9 @@ machine, medians of 5 runs of each build, taking turns:
 
 | Allocator | Wall s | Peak working set MB | Peak commit MB | Page faults |
 | --- | --- | --- | --- | --- |
-| mimalloc | 91.4 | 1618 | 1783 | 5.7 million |
-| hold 0.2.0 | 91.1 | 1762 | 1896 | 3.3 million |
-| hold 0.3.0 | 90.8 | 1553 | 1681 | 2.5 million |
+| mimalloc | 90.7 | 1620 | 1812 | 5.5 million |
+| hold 0.2.0 | 89.9 | 1726 | 1861 | 3.1 million |
+| hold 0.3.0 | 89.9 | 1554 | 1679 | 2.5 million |
 
 The time does not change: that work is not bound by its allocator. Nothing
 was measured on Linux or macOS, or on a program where a stall of one frame
