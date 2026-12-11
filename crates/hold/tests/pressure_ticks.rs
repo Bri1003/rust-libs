@@ -25,11 +25,14 @@ fn a_paused_caller_keeps_what_it_holds() {
     let held = held_large();
     assert!(held > LIMIT / 2, "the limit was not filled");
 
-    // The clock goes on, the caller's ticks do not.
+    // The clock goes on, the caller's ticks do not: no room is made, and
+    // the block in use is made anew at every turn.
+    let before = misses().0;
     for _ in 0..10 {
         take_and_give(3 << 20);
         std::thread::sleep(Duration::from_millis(50));
     }
+    assert_eq!(misses().0 - before, 10, "room was made during a pause");
     assert_eq!(held_large(), held, "given back during a pause");
 
     for _ in 0..10 {

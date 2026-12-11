@@ -157,6 +157,11 @@ fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
         (a as usize).abs_diff(b as usize) < 4096,
         "a page for each small block"
     );
+    // A block of now has its own size and no more: it grows by moving, also
+    // within one of hold's classes.
+    // SAFETY: the block has this layout; the new size is not 0.
+    let grown = unsafe { ALLOC.realloc(a, small, 32) };
+    assert_ne!(grown, a, "grown where it was");
     drop(kept);
 
     assert_eq!(hold::held_large(), held, "a held block moved after the end");
