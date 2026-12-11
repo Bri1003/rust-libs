@@ -9,9 +9,9 @@
 use std::alloc::{GlobalAlloc, Layout};
 use std::hint::black_box;
 use std::os::windows::io::AsRawHandle;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,9 +34,27 @@ fn started() {
     STARTED.fetch_add(1, SeqCst);
 }
 
+/// Where one thread leaves blocks for another to free. Not a channel: the
+/// standard library's waits with `WaitOnAddress`, whose queue is on the
+/// stacks of the waiters, so waking one that was ended writes into freed
+/// memory.
+// Each a block of its own: they are what the other thread frees.
+#[expect(clippy::vec_box)]
+struct Batch {
+    _blocks: Vec<Box<[u8; 64]>>,
+}
+
+static BATCH: AtomicPtr<Batch> = AtomicPtr::new(std::ptr::null_mut());
+
+fn free_batch(batch: *mut Batch) {
+    if !batch.is_null() {
+        // SAFETY: from `Box::into_raw`, and swapped out of `BATCH` once.
+        drop(unsafe { Box::from_raw(batch) });
+    }
+}
+
 /// Threads that spend their time where hold takes its locks and marks.
 fn busy_threads() -> Vec<JoinHandle<()>> {
-    let (tx, rx) = sync_channel::<Vec<Box<[u8; 64]>>>(2);
     vec![
         // The lock of every segment.
         std::thread::spawn(|| {
@@ -78,19 +96,18 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
             }
         }),
         // Small blocks freed by another thread: marks and lists of orphans.
-        std::thread::spawn(move || {
+        std::thread::spawn(|| {
             started();
             loop {
-                let batch = (0..400).map(|_| Box::new([1u8; 64])).collect();
-                if tx.send(batch).is_err() {
-                    break;
-                }
+                let _blocks = (0..400).map(|_| Box::new([1u8; 64])).collect();
+                let old = BATCH.swap(Box::into_raw(Box::new(Batch { _blocks })), SeqCst);
+                free_batch(old);
             }
         }),
-        std::thread::spawn(move || {
+        std::thread::spawn(|| {
             started();
-            for batch in rx {
-                drop(batch);
+            loop {
+                free_batch(BATCH.swap(std::ptr::null_mut(), SeqCst));
             }
         }),
     ]
@@ -161,25 +178,44 @@ fn a_process_that_kills_its_threads_without_a_word_still_ends() {
         std::process::exit(0);
     }
     let exe = std::env::current_exe().unwrap();
-    for run in 0..RUNS {
-        let started = Instant::now();
-        let mut one = Command::new(&exe)
-            .arg("--nocapture")
-            .env(CHILD, run.to_string())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let status = loop {
-            if let Some(status) = one.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() >= IN_TIME {
-                one.kill().unwrap();
-                one.wait().unwrap();
-                panic!("run {run} did not end within {IN_TIME:?}");
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        assert!(status.success(), "run {run}: {status}");
-    }
+    let next = AtomicUsize::new(0);
+    // Several at once: most of a run is waiting, and on a busy machine the
+    // threads are ended at more different moments.
+    let at_once = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    std::thread::scope(|s| {
+        for _ in 0..at_once {
+            s.spawn(|| {
+                loop {
+                    let run = next.fetch_add(1, SeqCst);
+                    if run >= RUNS {
+                        break;
+                    }
+                    one_run(&exe, run);
+                }
+            });
+        }
+    });
+}
+
+/// One child, which has to end well and in time.
+fn one_run(exe: &Path, run: usize) {
+    let started = Instant::now();
+    let mut one = Command::new(exe)
+        .arg("--nocapture")
+        .env(CHILD, run.to_string())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(status) = one.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() >= IN_TIME {
+            one.kill().unwrap();
+            one.wait().unwrap();
+            panic!("run {run} did not end within {IN_TIME:?}");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(status.success(), "run {run}: {status}");
 }
