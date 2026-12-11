@@ -1,0 +1,74 @@
+//! A CPU decoder for BCPack, the entropy codec that the decompression unit of
+//! the Xbox Series consoles applies to block-compressed textures.
+//!
+//! A chunk of a BCPack stream is one byte stream shared by 12 or 16 rANS lanes
+//! (the `decoder` module of Microsoft's silicon-rans design, one lane per field
+//! of the block). The lanes decode to symbols that, with the format's constant
+//! tables, rebuild BC1, BC3, BC4, BC5 and BC7 blocks.
+//!
+//! The crate holds none of those tables: the caller supplies them as one file,
+//! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let tables = bcrans::Tables::parse(&std::fs::read("tables.bin")?)?;
+//! let chunk = std::fs::read("chunk.bin")?;
+//! let mut blocks = vec![0u8; 4096 * 16]; // 16 bytes a block for BC7; 8 for BC1 and BC4
+//! bcrans::decode(7, &chunk, &mut blocks, &tables)?;
+//! # Ok(())
+//! # }
+//! ```
+
+mod bc1;
+mod bc7;
+mod bcn;
+mod error;
+mod format;
+mod model;
+mod rans;
+mod table_file;
+
+pub use error::Error;
+pub use table_file::{TABLES_SIZE, Tables};
+
+use format::{Lanes, Mode};
+
+/// The crate's version. Decoded blocks depend on it and on the tables alone, so
+/// the two can key a cache of them.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Unpacks `chunk`, a stream of BC format `bc` (1, 3, 4, 5 or 7), into
+/// `out`, whose length gives the block count. Zero padding may follow the
+/// stream; a stream that runs out, or is followed by anything else, is an
+/// error. `out` is left untouched on an error.
+pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let mode = Mode::from_bc(bc).ok_or(Error::UnsupportedFormat(bc))?;
+    let block_bytes = mode.block_bytes();
+    let blocks = out.len() / block_bytes;
+    let target = blocks * mode.symbols_per_block();
+    if out.is_empty() || !out.len().is_multiple_of(block_bytes) || target > (u32::MAX / 2) as usize
+    {
+        return Err(Error::OutputSize {
+            len: out.len(),
+            block_bytes,
+        });
+    }
+    let alphabet_bits = mode.alphabet_bits();
+    let mut symbols = vec![0u8; alphabet_bits.len() * target];
+    let consumed = rans::decode(&tables.models, alphabet_bits, target, chunk, &mut symbols)?;
+    if chunk[consumed..].iter().any(|&b| b != 0) {
+        return Err(Error::TrailingBytes);
+    }
+    let lanes = Lanes::new(symbols, target);
+    match mode {
+        Mode::Bc1 => bc1::assemble(&lanes, &tables.bc1, out),
+        Mode::Bc3 => bcn::assemble(&lanes, &tables.bcn[0], out),
+        Mode::Bc4 => bcn::assemble(&lanes, &tables.bcn[1], out),
+        Mode::Bc5 => bcn::assemble(&lanes, &tables.bcn[2], out),
+        Mode::Bc7 => {
+            bc7::validate(&lanes, &tables.bc7)?;
+            bc7::assemble(&lanes, &tables.bc7, out);
+        }
+    }
+    Ok(())
+}

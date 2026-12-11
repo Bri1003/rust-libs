@@ -1,0 +1,18 @@
+[package]
+name = "bcrans"
+description = "A CPU decoder for BCPack, the rANS streams of the Xbox Series decompression unit: lanes of symbols to BC1, BC3, BC4, BC5 and BC7 blocks."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+# The oracle: its encoder makes the synthetic streams and tables the tests
+# decode, and its decoder is what ours must agree with, byte for byte.
+fast-bcpack = { workspace = true }
+
+[lints]
+workspace = true
