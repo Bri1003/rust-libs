@@ -142,10 +142,9 @@ where
                 return;
             }
 
-            let mut windows = self.windows.each_mut();
             let jobs = &self.jobs;
             let mut n = 0;
-            let buffers = windows.each_mut().map(|windows| {
+            let buffers = self.windows.each_mut().map(|windows| {
                 n += 1;
                 let mut c = 0;
                 windows.each_mut().map(|window| {
@@ -312,17 +311,17 @@ mod tests {
     fn stream(format: Format, blocks: usize, longest: u64, rng: &mut encode::Rng) -> Vec<u8> {
         let mode = MODES[format as usize];
         let symbols = blocks * format.symbols_per_block();
+        // All the controls are the same one; a symbol of two bits is one that
+        // every other lane has.
+        let controls = match format {
+            Format::Bc7 => control(rng),
+            _ => [1, 9],
+        };
         let lanes: Vec<Vec<Fragment>> = mode
             .alphabet_bits()
             .iter()
             .enumerate()
             .map(|(lane, &bits)| {
-                // All the controls are the same one; a symbol of two bits is one
-                // that every other lane has.
-                let controls = match format {
-                    Format::Bc7 => control(rng),
-                    _ => [1, 9],
-                };
                 let mut left = symbols;
                 let mut fragments = Vec::new();
                 while left > 0 {
@@ -453,12 +452,12 @@ mod tests {
     #[cfg_attr(miri, ignore = "the tables of fast-bcpack are too much for it")]
     fn long_fragments_are_counted_whole() {
         let tables = tables();
+        let theirs = fast_bcpack::Tables::parse(&table_bytes()).expect("their tables");
         let mut rng = encode::Rng(2);
         for format in [Format::Bc1, Format::Bc5, Format::Bc7] {
             let chunks: Vec<Vec<u8>> = (0..5)
                 .map(|_| stream(format, 20_000, 20_000, &mut rng))
                 .collect();
-            let theirs = fast_bcpack::Tables::parse(&table_bytes()).expect("their tables");
             let size = 20_000 * format.block_bytes();
             let want: Vec<Vec<u8>> = chunks
                 .iter()

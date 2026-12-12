@@ -9,6 +9,10 @@ use core::arch::x86_64::*;
 pub(super) struct Line(pub(super) [u8; 64]);
 
 impl Line {
+    pub(super) fn of_words(words: [u64; 8]) -> Line {
+        Line(std::array::from_fn(|k| words[k / 8].to_le_bytes()[k % 8]))
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f")]
     pub(super) fn load(&self) -> __m512i {

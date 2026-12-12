@@ -133,22 +133,16 @@ fn truncated_streams_are_refused_by_both() {
 #[test]
 fn damaged_streams_get_the_same_verdict() {
     let p = pair(6);
-    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        rng
-    };
+    let mut rng = encode::Rng(1);
     let (mut refused, mut accepted) = (0, 0);
     for &(mode, bc, bytes) in &MODES {
         let (stream, _) = encode::synthetic(mode, 12, 60, 11, &p.theirs);
         let size = 60 * bytes;
         for _ in 0..400 {
             let mut s = stream.clone();
-            for _ in 0..1 + next() % 3 {
-                let at = (next() % s.len() as u64) as usize;
-                s[at] ^= 1 << (next() % 8);
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(s.len() as u64) as usize;
+                s[at] ^= 1 << rng.below(8);
             }
             if same(&p, bc, &s, size, &format!("BC{bc} damaged")) {
                 accepted += 1;

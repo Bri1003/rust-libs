@@ -6,7 +6,9 @@
 
 use super::{
     super::{
-        Ring, halves,
+        Ring,
+        bcn::unzigzag,
+        halves,
         layout::{Field, header},
         pixels::{Anchors, Indices, Symbols, index_byte, ones, place, symbols},
     },
@@ -235,12 +237,7 @@ impl Task for Blocks<'_> {
             // SAFETY: the caller's.
             unsafe {
                 let v = symbols::<W>(record, &k.symbols);
-                let magnitude = v.shift_right_halves::<1>().and(W::splat(0x7F));
-                let sign = W::splat(0).sub_bytes(v.and(W::splat(1)));
-                let v = magnitude
-                    .xor(sign)
-                    .and(W::of(&k.residual))
-                    .mul_low(W::of(&k.align));
+                let v = unzigzag(v).and(W::of(&k.residual)).mul_low(W::of(&k.align));
                 let v = W::of_words(endpoints).and(W::of(&k.keep)).add_bytes(v);
                 let endpoints = v.shuffle(W::of(&k.copy));
 

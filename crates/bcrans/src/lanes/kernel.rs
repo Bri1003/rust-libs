@@ -464,9 +464,9 @@ impl Width<1> for Lanes<1> {
     ) -> [u32; N] {
         if level == Level::Portable {
             let mut buffers = buffers.into_iter();
-            return groups.map(|l| match buffers.next() {
-                Some([(stream, records)]) => plain::run(l, stream, records, clocks),
-                None => 0,
+            return groups.map(|l| {
+                let [(stream, records)] = buffers.next().expect("those of every group");
+                plain::run(l, stream, records, clocks)
             });
         }
         let run = Run::new(groups, buffers, clocks);

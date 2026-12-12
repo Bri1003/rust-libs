@@ -55,9 +55,7 @@ impl Mode {
         let copies = c.copies();
         let bits = c.index_bits();
         let mut copy: [u8; 64] = std::array::from_fn(|k| (k % 16) as u8);
-        for (k, byte) in copy.iter_mut().enumerate().take(24) {
-            *byte = (endpoint_byte(k / 8, copies[k / 8][k % 8 / 2].0) % 16 + k % 2) as u8;
-        }
+        copy[..24].copy_from_slice(&c.copied_bytes());
         let fields = c.fields();
         Mode {
             align: halves(|ch, e| 16 - c.endpoint_bits(ch, e) as u16, 4 - bits as u16),
@@ -116,12 +114,10 @@ impl Residuals {
             (0..8).fold(0u16, |acc, k| acc | u16::from(v >> k & 1) << (2 * k + odd))
         };
         let bytes = |v: u16| v.to_le_bytes();
-        let words =
-            |words: [u64; 8]| Line(std::array::from_fn(|k| words[k / 8].to_le_bytes()[k % 8]));
         Residuals {
             symbols: symbols.map(Line),
             matrices: [
-                words([
+                Line::of_words([
                     matrix(|v| bytes(field(spread(v, 0)))[0]),
                     matrix(|v| bytes(field(spread(v, 0)))[1]),
                     matrix(|v| bytes(field(v.into()))[0]),
@@ -131,7 +127,7 @@ impl Residuals {
                     0,
                     0,
                 ]),
-                words([
+                Line::of_words([
                     matrix(|v| bytes(field(spread(v, 1)))[0]),
                     matrix(|v| bytes(field(spread(v, 1)))[1]),
                     0,

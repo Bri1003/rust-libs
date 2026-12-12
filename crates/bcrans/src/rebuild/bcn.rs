@@ -259,6 +259,9 @@ pub(super) unsafe fn interleaved<W: Wide>(e: W, o: W) -> (W, W) {
     }
 }
 
+/// Lane 1, where [`alpha`] and [`colour`] take the index reference.
+static LANE_1: Bytes = Bytes::twice([-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, -1, -1, -1, -1, -1, -1]);
+
 impl Layout<1, 1> for Bc1 {
     const HALVES: [Half; 1] = [COLOUR];
 
@@ -272,14 +275,12 @@ impl Layout<1, 1> for Bc1 {
             Bytes::twice([4, 3, 2, -1, 7, 6, 5, -1, 0, -1, -1, -1, -1, -1, -1, -1]);
         static QUADS: Bytes =
             Bytes::twice([-1, -1, -1, -1, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1]);
-        static INDEX: Bytes =
-            Bytes::twice([-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, -1, -1, -1, -1, -1, -1]);
         // SAFETY: the caller's.
         unsafe {
             let v = W::of_pair(&a[0], &b[0]);
             let ends = v.shuffle(W::of(&ENDS));
             let quads = v.shuffle(W::of(&QUADS));
-            let index = v.shuffle(W::of(&INDEX));
+            let index = v.shuffle(W::of(&LANE_1));
             colour(ranks, ends, quads, index).store_pair(&mut x[0], &mut y[0]);
         }
     }
@@ -298,14 +299,12 @@ impl Layout<1, 1> for Bc4 {
             Bytes::twice([2, 3, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1]);
         static PAIRS: Bytes =
             Bytes::twice([4, 5, 6, 7, 8, 9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1]);
-        static INDEX: Bytes =
-            Bytes::twice([-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, -1, -1, -1, -1, -1, -1]);
         // SAFETY: the caller's.
         unsafe {
             let v = W::of_pair(&a[0], &b[0]);
             let ends = v.shuffle(W::of(&ENDS));
             let pairs = v.shuffle(W::of(&PAIRS));
-            let index = v.shuffle(W::of(&INDEX));
+            let index = v.shuffle(W::of(&LANE_1));
             alpha(ranks, ends, pairs, index).store_pair(&mut x[0], &mut y[0]);
         }
     }
@@ -503,7 +502,11 @@ mod tests {
     use super::*;
     use crate::{
         format::{Format, interleave, references, unzigzag},
-        rebuild::{bc2::Bc2, dictionary, tests::Rng},
+        rebuild::{
+            bc2::Bc2,
+            dictionary,
+            tests::{Rng, every_level_gives},
+        },
     };
 
     /// Where a symbol is: its lane, and 0 for the first of the block, E, or 1
@@ -660,22 +663,16 @@ mod tests {
             states.push(state);
         }
 
-        for level in Level::all() {
-            let mut ring = Ring::new();
-            ring.start(&t.dictionary);
-            let mut got = vec![0; want.len()];
-            // In two parts: the second goes on from the ring of the first.
-            let half = records.len() / 2;
-            let (a, b) = got.split_at_mut(8 * H * half);
-            let (first, second) = records.as_flattened().split_at(E * half);
-            blocks::<L, E, H>(level, first, 0, &mut ring, &t, a);
-            blocks::<L, E, H>(level, second, half, &mut ring, &t, b);
-            let differs = got
-                .chunks(8 * H)
-                .zip(want.chunks(8 * H))
-                .position(|(a, b)| a != b);
-            assert_eq!(differs, None, "{format:?} on {level:?}");
-        }
+        let all = records.as_flattened();
+        every_level_gives(
+            &want,
+            format,
+            all,
+            &t.dictionary,
+            |level, records, first, ring, out| {
+                blocks::<L, E, H>(level, records, first, ring, &t, out);
+            },
+        );
     }
 
     #[test]

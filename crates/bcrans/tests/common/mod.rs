@@ -25,19 +25,25 @@ pub fn table_bytes(seed: u64) -> Vec<u8> {
 }
 
 pub fn pair(seed: u64) -> Pair {
-    pair_of(&table_bytes(seed), seed)
+    let bytes = table_bytes(seed);
+    Pair {
+        theirs: theirs(&bytes, seed),
+        ours: ours(&bytes, seed),
+    }
 }
 
-pub fn pair_of(bytes: &[u8], seed: u64) -> Pair {
+pub fn theirs(bytes: &[u8], seed: u64) -> fast_bcpack::Tables {
     let (rank, dictionary) = encode::synthetic_bc2(seed);
-    Pair {
-        theirs: fast_bcpack::Tables::parse(bytes)
-            .and_then(|t| t.with_bc2(&rank, &dictionary))
-            .expect("their tables"),
-        ours: bcrans::Tables::parse(bytes)
-            .and_then(|t| t.with_bc2(&rank, &dictionary))
-            .expect("our tables"),
-    }
+    fast_bcpack::Tables::parse(bytes)
+        .and_then(|t| t.with_bc2(&rank, &dictionary))
+        .expect("their tables")
+}
+
+pub fn ours(bytes: &[u8], seed: u64) -> bcrans::Tables {
+    let (rank, dictionary) = encode::synthetic_bc2(seed);
+    bcrans::Tables::parse(bytes)
+        .and_then(|t| t.with_bc2(&rank, &dictionary))
+        .expect("our tables")
 }
 
 /// Each with its BC number and the bytes of a block.

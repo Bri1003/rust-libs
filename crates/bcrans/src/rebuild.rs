@@ -51,6 +51,12 @@ fn halves(state: &[u64; 8]) -> &[[u64; 4]; 2] {
     state.as_chunks().0.try_into().expect("two halves")
 }
 
+/// The words of a state of BC6H or of BC7.
+fn words(bytes: &[u8; 64]) -> [u64; 8] {
+    let (words, _) = bytes.as_chunks();
+    std::array::from_fn(|w| u64::from_le_bytes(words[w]))
+}
+
 /// The ring a chunk starts with: entry `k` of the dictionary stands for the
 /// block -1 - k, so it is in slot 255 - k; slot 0 is for the first block.
 pub(crate) fn dictionary<const W: usize>(
@@ -125,35 +131,32 @@ impl<'a> Rebuild<'a> {
     ) -> Result<usize, Error> {
         let (level, first) = (self.level, self.done);
         let out = &mut self.out[first * self.format.block_bytes()..];
-        let bad = match self.format {
+        let undefined = |block| Error::Control {
+            block: first + block,
+        };
+        match self.format {
             Format::Bc1 => {
                 bcn::blocks::<Bc1, 1, 1>(level, records, first, ring, &tables.bc1, out);
-                Ok(())
             }
             Format::Bc2 => {
                 let tables = tables.bc2.as_ref().expect("checked when the chunk started");
                 bcn::blocks::<Bc2, 2, 2>(level, records, first, ring, tables, out);
-                Ok(())
             }
             Format::Bc3 => {
                 bcn::blocks::<Bc3, 2, 2>(level, records, first, ring, &tables.bc3, out);
-                Ok(())
             }
             Format::Bc4 => {
                 bcn::blocks::<Bc4, 1, 1>(level, records, first, ring, &tables.bc4, out);
-                Ok(())
             }
             Format::Bc5 => {
                 bcn::blocks::<Bc5, 2, 2>(level, records, first, ring, &tables.bc5, out);
-                Ok(())
             }
-            Format::Bc6h => bc6h::blocks(level, records, first, ring, &tables.bc6h, out),
-            Format::Bc7 => bc7::blocks(level, records, first, ring, &tables.bc7, out),
-        };
-        if let Err(block) = bad {
-            return Err(Error::Control {
-                block: first + block,
-            });
+            Format::Bc6h => {
+                bc6h::blocks(level, records, first, ring, &tables.bc6h, out).map_err(undefined)?;
+            }
+            Format::Bc7 => {
+                bc7::blocks(level, records, first, ring, &tables.bc7, out).map_err(undefined)?;
+            }
         }
         let whole = records.len() / self.format.symbols_per_block();
         self.done += whole;
@@ -163,6 +166,33 @@ impl<'a> Rebuild<'a> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+
+    /// Rebuilds the blocks of `records` on every level, which must give `want`.
+    pub(crate) fn every_level_gives<const W: usize>(
+        want: &[u8],
+        format: Format,
+        records: &[[u8; 16]],
+        dictionary: &[[u64; W]; 256],
+        blocks: impl Fn(Level, &[[u8; 16]], usize, &mut Ring, &mut [u8]),
+    ) {
+        let (size, symbols) = (format.block_bytes(), format.symbols_per_block());
+        for level in Level::all() {
+            let mut ring = Ring::new();
+            ring.start(dictionary);
+            let mut got = vec![0; want.len()];
+            // In two parts: the second goes on from the ring of the first.
+            let half = want.len() / size / 2;
+            let (a, b) = got.split_at_mut(size * half);
+            let (first, second) = records.split_at(symbols * half);
+            blocks(level, first, 0, &mut ring, a);
+            blocks(level, second, half, &mut ring, b);
+            let mut blocks = got.chunks(size).zip(want.chunks(size));
+            let differs = blocks.position(|(a, b)| a != b);
+            assert_eq!(differs, None, "{format:?} on {level:?}");
+        }
+    }
+
     /// A source of bits for the tests: xorshift.
     pub(crate) struct Rng(u64);
 

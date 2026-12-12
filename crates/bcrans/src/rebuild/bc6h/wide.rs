@@ -8,7 +8,7 @@ use super::{
         layout::{header, sources},
         pixels::{Anchors, Indices},
     },
-    Control, MODES, REGIONS, ZERO, endpoint_byte,
+    Control, MODES, REGIONS, ZERO,
 };
 use crate::{
     format,
@@ -92,9 +92,7 @@ impl Mode {
         let copies = c.copies();
         let sources = sources(&c.fields(), ZERO);
         let mut copy = [0x80; 32];
-        for k in 0..24 {
-            copy[k] = (endpoint_byte(k / 8, copies[k / 8][k % 8 / 2].0) % 16 + k % 2) as u8;
-        }
+        copy[..24].copy_from_slice(&c.copied_bytes());
         let bits = c.index_bits();
         Mode {
             align: fields(&|c_, e| 1 << (16 - c.endpoint_bits(c_, e))),

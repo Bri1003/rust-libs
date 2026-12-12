@@ -85,9 +85,7 @@ impl Kind {
         }
         Kind {
             symbol: Line(symbol),
-            residual: Line(std::array::from_fn(|k| {
-                residual[k / 8].to_le_bytes()[k % 8]
-            })),
+            residual: Line::of_words(residual),
             keep: Line(keep),
             copy: Line(copy),
             low: Bits::new(&sources(&c.fields(), ZERO), 0),

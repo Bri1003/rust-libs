@@ -62,7 +62,7 @@ pub(crate) fn state(endpoints: &[[u16; 4]; 3], indices: &[i8; 16]) -> [u64; 8] {
     for (pixel, v) in indices.iter().enumerate() {
         bytes[index_byte(0, pixel)] = (v << 4).cast_unsigned();
     }
-    std::array::from_fn(|w| u64::from_le_bytes(std::array::from_fn(|k| bytes[8 * w + k])))
+    super::words(&bytes)
 }
 
 /// What the symbols of lane 15 select.
@@ -144,6 +144,14 @@ impl Control {
             [(0, 0), (1, 0), (0, up), (1, 0)]
         })
     }
+
+    /// For the bytes of the endpoints, the ones they copy within their 16.
+    fn copied_bytes(self) -> [u8; 24] {
+        let copies = self.copies();
+        std::array::from_fn(|k| {
+            (endpoint_byte(k / 8, copies[k / 8][k % 8 / 2].0) % 16 + k % 2) as u8
+        })
+    }
 }
 
 /// The constant tables of BC6H.
@@ -201,8 +209,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        format,
-        rebuild::{dictionary, tests::Rng},
+        format::{self, Format},
+        rebuild::{
+            dictionary,
+            tests::{Rng, every_level_gives},
+        },
     };
 
     #[derive(Clone, Copy, Default)]
@@ -320,25 +331,16 @@ mod tests {
                 want.extend(pack(c, &st));
                 states.push(st);
             }
-            for level in Level::all() {
-                let mut ring = Ring::new();
-                ring.start(&t.dictionary);
-                let mut got = vec![0; want.len()];
-                // In two parts: the second goes on from the ring of the first.
-                let half = records.len() / 2;
-                let (a, b) = got.split_at_mut(16 * half);
-                let all = records.as_flattened();
-                assert_eq!(blocks(level, &all[..2 * half], 0, &mut ring, &t, a), Ok(()));
-                assert_eq!(
-                    blocks(level, &all[2 * half..], half, &mut ring, &t, b),
-                    Ok(())
-                );
-                let differs = got
-                    .chunks(16)
-                    .zip(want.chunks(16))
-                    .position(|(a, b)| a != b);
-                assert_eq!(differs, None, "{level:?}");
-            }
+            let all = records.as_flattened();
+            every_level_gives(
+                &want,
+                Format::Bc6h,
+                all,
+                &t.dictionary,
+                |level, records, first, ring, out| {
+                    assert_eq!(blocks(level, records, first, ring, &t, out), Ok(()));
+                },
+            );
         }
     }
 

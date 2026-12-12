@@ -180,7 +180,7 @@ impl State {
                 bytes[index_byte(set, pixel)] = self.ix[set][pixel] << 4;
             }
         }
-        std::array::from_fn(|w| u64::from_le_bytes(std::array::from_fn(|k| bytes[8 * w + k])))
+        super::words(&bytes)
     }
 }
 
@@ -383,8 +383,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        format,
-        rebuild::{dictionary, tests::Rng},
+        format::{self, Format},
+        rebuild::{
+            dictionary,
+            tests::{Rng, every_level_gives},
+        },
     };
 
     const INDEX_LANES: [[usize; 4]; 2] = [[11, 12, 13, 14], [6, 7, 8, 10]];
@@ -532,25 +535,16 @@ mod tests {
                 want.extend(pack(c, &st));
                 states.push(st);
             }
-            for level in Level::all() {
-                let mut ring = Ring::new();
-                ring.start(&t.dictionary);
-                let mut got = vec![0; want.len()];
-                // In two parts: the second goes on from the ring of the first.
-                let half = records.len() / 2;
-                let (a, b) = got.split_at_mut(16 * half);
-                let all = records.as_flattened();
-                assert_eq!(blocks(level, &all[..2 * half], 0, &mut ring, &t, a), Ok(()));
-                assert_eq!(
-                    blocks(level, &all[2 * half..], half, &mut ring, &t, b),
-                    Ok(())
-                );
-                let differs = got
-                    .chunks(16)
-                    .zip(want.chunks(16))
-                    .position(|(a, b)| a != b);
-                assert_eq!(differs, None, "{level:?}");
-            }
+            let all = records.as_flattened();
+            every_level_gives(
+                &want,
+                Format::Bc7,
+                all,
+                &t.dictionary,
+                |level, records, first, ring, out| {
+                    assert_eq!(blocks(level, records, first, ring, &t, out), Ok(()));
+                },
+            );
         }
     }
 

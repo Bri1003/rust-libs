@@ -75,13 +75,13 @@ blocks a second on a Zen 5 desktop CPU, `decode` / `decode_many`:
 
 | Format | fast-bcpack 0.2.0 | AVX-512 | AVX2 | SSE4.1 | Plain |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| BC1 | 403 | 601 / 1007 | 540 / 644 | 361 / 370 | 92 / 92 |
-| BC2 | 391 | 635 / 1000 | 578 / 677 | 377 / 378 | 73 / 73 |
-| BC3 | 387 | 650 / 1085 | 585 / 698 | 379 / 385 | 98 / 98 |
-| BC4 | 395 | 621 / 1057 | 567 / 668 | 366 / 367 | 95 / 95 |
-| BC5 | 411 | 657 / 1092 | 589 / 699 | 378 / 385 | 97 / 97 |
-| BC6H | 224 | 488 / 803 | 410 / 482 | 265 / 268 | 37 / 38 |
-| BC7 | 170 | 449 / 768 | 369 / 432 | 224 / 227 | 39 / 39 |
+| BC1 | 404 | 608 / 1001 | 543 / 645 | 363 / 373 | 92 / 92 |
+| BC2 | 391 | 634 / 990 | 580 / 666 | 377 / 382 | 73 / 73 |
+| BC3 | 388 | 652 / 1080 | 589 / 702 | 378 / 386 | 98 / 98 |
+| BC4 | 399 | 627 / 1058 | 567 / 682 | 367 / 375 | 94 / 95 |
+| BC5 | 412 | 657 / 1092 | 589 / 701 | 379 / 386 | 97 / 97 |
+| BC6H | 225 | 487 / 804 | 413 / 481 | 265 / 270 | 38 / 37 |
+| BC7 | 170 | 450 / 780 | 372 / 439 | 225 / 229 | 39 / 39 |
 
 The symbols of these streams are random, which real textures' are not: a real
 stream is smaller and decodes faster, and the figures are for comparing the
@@ -93,12 +93,12 @@ sixteen chunks of any size):
 | Path | BC1 | BC3 | BC5 | BC6H | BC7 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | AVX-512, `decode` | 1.47 | 1.66 | 1.55 | 2.01 | 2.84 |
-| AVX-512, `decode_many` | 2.27 | 1.56 | 2.72 | 2.35 | 3.83 |
-| AVX2, `decode` | 1.34 | 1.49 | 1.41 | 1.73 | 2.38 |
-| AVX2, `decode_many` | 1.59 | 1.53 | 1.73 | 1.94 | 2.69 |
-| SSE4.1, `decode` | 2.55 | 3.33 | 3.08 | 4.33 | 3.99 |
-| SSE4.1, `decode_many` | 2.70 | 3.39 | 3.31 | 4.37 | 4.11 |
-| plain | 0.71 | 0.97 | 0.89 | 0.62 | 0.75 |
+| AVX-512, `decode_many` | 2.27 | 1.56 | 2.72 | 2.37 | 3.85 |
+| AVX2, `decode` | 1.34 | 1.50 | 1.40 | 1.74 | 2.38 |
+| AVX2, `decode_many` | 1.61 | 1.54 | 1.73 | 1.93 | 2.72 |
+| SSE4.1, `decode` | 2.55 | 3.31 | 3.11 | 4.34 | 3.99 |
+| SSE4.1, `decode_many` | 2.71 | 3.34 | 3.36 | 4.39 | 4.11 |
+| plain | 0.72 | 0.97 | 0.89 | 0.62 | 0.75 |
 
 fast-bcpack has an AVX2 path and a scalar one. The corpus has only three chunks
 of BC3 and four of BC6H, too few to fill a batch.
@@ -126,9 +126,9 @@ design, state by state, and the rebuild of each format to a field-by-field one,
 for every control of BC6H and BC7.
 
 CI runs the AVX2, SSE4.1 and plain paths on Linux and Windows, the NEON one on
-macOS, and the unit tests under Miri, also for a big-endian CPU. Its machines need not have AVX-512: that
-path is tested where it is there. The repository holds no game data and none of
-the format's tables.
+macOS, and the unit tests under Miri, also for a big-endian CPU. Its machines
+need not have AVX-512: that path is tested where it is there. The repository
+holds no game data and none of the format's tables.
 
 ## Credits
 

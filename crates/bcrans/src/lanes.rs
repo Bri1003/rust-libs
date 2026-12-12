@@ -262,8 +262,9 @@ impl<const C: usize> Lanes<C> {
                 // A lane's alphabet has at least 4 bits, the narrowing takes
                 // at most 3.
                 let alphabet = chunk.alphabets[j] - (b >> 6);
-                chunk.model[j] = alphabet << 4 | b & 15;
-                self.set_model(c, j, models.at(alphabet << 4 | b & 15));
+                let model = alphabet << 4 | b & 15;
+                chunk.model[j] = model;
+                self.set_model(c, j, models.at(model));
                 return;
             }
             1 if chunk.long & bit != 0 => {

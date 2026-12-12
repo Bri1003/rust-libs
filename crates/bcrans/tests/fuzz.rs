@@ -10,7 +10,7 @@ mod common;
 use std::time::{Duration, Instant, SystemTime};
 
 use bcrans::{Path, Request};
-use common::{MODES, Pair, format, pair_of, table_bytes};
+use common::{MODES, format, ours, table_bytes, theirs};
 use fast_bcpack::encode;
 
 /// xorshift64*.
@@ -119,15 +119,12 @@ fn chunk(theirs: &fast_bcpack::Tables, r: &mut Rng) -> Chunk {
 fn round(seed: u64) -> [usize; 2] {
     let r = &mut Rng::new(seed);
     let mut bytes = table_bytes(seed);
-    let Pair { theirs, mut ours } = pair_of(&bytes, seed);
+    let theirs = theirs(&bytes, seed);
     let shaken = r.below(4) == 0;
     if shaken {
         shake_models(&mut bytes, r);
-        let (rank, dictionary) = encode::synthetic_bc2(seed);
-        ours = bcrans::Tables::parse(&bytes)
-            .and_then(|t| t.with_bc2(&rank, &dictionary))
-            .expect("models that sum to 2^16");
     }
+    let ours = ours(&bytes, seed);
     let mut counts = [0; 2];
     for _ in 0..10 {
         let chunks: Vec<Chunk> = (0..1 + r.below(6)).map(|_| chunk(&theirs, r)).collect();
