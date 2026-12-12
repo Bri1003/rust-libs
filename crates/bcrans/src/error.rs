@@ -4,8 +4,7 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The BC format number is not one this crate decodes: BC1 to BC7 are, 6
-    /// being BC6H.
+    /// The number is not that of a BC format: 1 to 7 are, 6 being BC6H.
     UnsupportedFormat(u8),
     /// The output buffer is empty or not a whole number of blocks.
     OutputSize {
@@ -24,8 +23,6 @@ pub enum Error {
         /// The lane.
         lane: usize,
     },
-    /// Something other than zero padding follows the stream.
-    TrailingBytes,
     /// A BC7 control code that the table file has no header for, or that has
     /// its reserved bit set; or a BC6H mode or partition that is undefined.
     Control {
@@ -48,7 +45,6 @@ impl fmt::Display for Error {
             Error::Tables(what) => write!(f, "bad table file: {what}"),
             Error::Truncated => f.write_str("the stream ends before its lanes do"),
             Error::EndState { lane } => write!(f, "lane {lane} ends in an illegal state"),
-            Error::TrailingBytes => f.write_str("the stream is followed by more than zero padding"),
             Error::Control { block } => write!(f, "block {block} has an undefined control"),
             Error::NoBc2Tables => f.write_str("BC2 needs its tables (Tables::with_bc2)"),
         }

@@ -8,283 +8,138 @@
 //!
 //! The crate holds none of those tables: the caller supplies them as one file,
 //! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk. [`decode_many`]
-//! unpacks several, two at a time, which is faster on a CPU with AVX-512. BC2
-//! has a rank table and a dictionary that the file lacks: [`Tables::with_bc2`]
-//! adds them.
+//! unpacks several at a time, which is faster. BC2 has a rank table and a
+//! dictionary that the file lacks: [`Tables::with_bc2`] adds them.
 //!
 //! ```no_run
+//! use bcrans::Format;
+//!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let tables = bcrans::Tables::parse(&std::fs::read("tables.bin")?)?;
 //! let chunk = std::fs::read("chunk.bin")?;
-//! let mut blocks = vec![0u8; 4096 * 16]; // 16 bytes a block for BC7; 8 for BC1 and BC4
-//! bcrans::decode(7, &chunk, &mut blocks, &tables)?;
+//! let mut blocks = vec![0u8; 4096 * Format::Bc7.block_bytes()];
+//! bcrans::decode(Format::Bc7, &chunk, &mut blocks, &tables)?;
 //! # Ok(())
 //! # }
 //! ```
 
-mod bc1;
-mod bc2;
-mod bc6h;
-mod bc6h_layout;
-mod bc7;
-mod bcn;
-mod engine;
+mod decode;
 mod error;
 mod format;
+mod lanes;
 mod model;
-mod table_file;
+mod rebuild;
+mod simd;
+mod tables;
 
-pub use bc2::{Bc2Dictionary, Bc2Rank};
 pub use error::Error;
-pub use table_file::{TABLES_SIZE, Tables};
+pub use format::Format;
+pub use rebuild::bc2::{Bc2Dictionary, Bc2Rank};
+pub use tables::{TABLES_SIZE, Tables};
 
-use format::{Mode, Records};
+use simd::Level;
 
 /// The crate's version. Decoded blocks depend on it and on the tables alone, so
 /// the two can key a cache of them.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Unpacks `chunk`, a stream of BC format `bc` (1 to 7, 6 being BC6H), into
-/// `out`, whose length gives the block count. BC2 needs [`Tables::with_bc2`].
-/// Zero padding may follow the stream; a stream that runs out, or is followed
-/// by anything else, is an error. `out` is left untouched on an error.
-pub fn decode(bc: u8, chunk: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), Error> {
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<Scratch> = const { std::cell::RefCell::new(Scratch::new()) };
-    }
-    SCRATCH.with(|s| decode_in(&mut s.borrow_mut(), bc, chunk, out, tables))
-}
-
-/// Working memory of [`decode_in`] and [`decode_many`]: sixteen bytes per
-/// element of the chunks being decoded, kept between calls so that a stream of
-/// chunks does not ask the system for fresh pages each time.
-#[derive(Debug, Default)]
-pub struct Scratch {
-    /// One buffer for each of the two chunks [`decode_many`] decodes at once.
-    records: Vec<Vec<u8>>,
-}
-
-impl Scratch {
-    /// Empty working memory; it grows to the largest chunks it is used on.
-    pub const fn new() -> Scratch {
-        Scratch {
-            records: Vec::new(),
-        }
-    }
-}
-
-/// [`decode`] with working memory of the caller's, to be reused.
-pub fn decode_in(
-    scratch: &mut Scratch,
-    bc: u8,
+/// Unpacks `chunk`, a stream of `format`, into `out`, whose length gives the
+/// block count, and returns how many bytes of `chunk` the stream has: what
+/// follows them is not looked at. On an error the blocks in `out` are of no
+/// use. BC2 needs [`Tables::with_bc2`].
+///
+/// The memory it works in is fixed, whatever the sizes of `chunk` and `out`.
+pub fn decode(
+    format: Format,
     chunk: &[u8],
     out: &mut [u8],
     tables: &Tables,
-) -> Result<(), Error> {
-    decode_on(Path::Best, scratch, bc, chunk, out, tables)
+) -> Result<usize, Error> {
+    decode_on(Path::Best, format, chunk, out, tables)
 }
 
 /// A chunk of [`decode_many`]: what [`decode`] takes.
 #[derive(Debug)]
 pub struct Request<'a> {
-    /// The BC format: 1 to 7, 6 being BC6H.
-    pub bc: u8,
+    /// The format of its blocks.
+    pub format: Format,
     /// The stream of the chunk.
     pub chunk: &'a [u8],
     /// Where its blocks go; its length gives the block count.
     pub out: &'a mut [u8],
 }
 
-/// [`decode`] on several chunks, two of them at a time: the lanes of a chunk
-/// are one chain of clocks, and the clocks of a second chunk fill what the
-/// first waits for. Each chunk is decoded as it would be alone, and gets its
-/// own result, in the order of `requests`; the `out` of one that fails is left
-/// untouched. A request needs no relation to the others.
-pub fn decode_many(
-    requests: &mut [Request<'_>],
-    tables: &Tables,
-    scratch: &mut Scratch,
-) -> Vec<Result<(), Error>> {
-    decode_many_on(Path::Best, requests, tables, scratch)
+/// [`decode`] on several chunks, two or four of them at a time: the lanes of a
+/// chunk are one chain of clocks, and the clocks of other chunks fill what it
+/// waits for. Each chunk is decoded as it would be alone, and gets its own
+/// result, in the order of `requests`. A request needs no relation to the
+/// others.
+pub fn decode_many(requests: &mut [Request<'_>], tables: &Tables) -> Vec<Result<usize, Error>> {
+    decode_many_on(Path::Best, requests, tables)
 }
 
-/// The code a chunk is decoded with: the vector registers of the CPU, or one
-/// of the paths below them. Every path gives the same result; the others are
-/// there for the tests and the benchmarks to compare.
+/// The code a chunk is decoded with. Every path gives the same result; the
+/// choice is there for the tests and the benchmarks to compare them.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
     /// The widest path the CPU has.
     Best,
-    /// Plain registers: a lane at a time, without vector instructions.
-    Scalar,
-    /// Sixteen lanes in AVX2 registers.
+    /// What the compiler makes for any CPU of the target.
+    Portable,
+    /// SSE4.1.
+    Sse41,
+    /// AVX2.
     Avx2,
-    /// The same on AVX-512 registers.
+    /// AVX-512 as Ice Lake and Zen 4 have it, up to VBMI2 and GFNI.
     Avx512,
+    /// NEON.
+    Neon,
 }
 
 impl Path {
-    /// Whether the CPU has what the path needs.
+    pub(crate) const WIDEST_FIRST: [Path; 5] = [
+        Path::Avx512,
+        Path::Avx2,
+        Path::Sse41,
+        Path::Neon,
+        Path::Portable,
+    ];
+
+    /// The paths the CPU has, the widest first.
     #[doc(hidden)]
-    pub fn supported(self) -> bool {
-        engine::supported(self)
+    pub fn all() -> impl Iterator<Item = Path> {
+        Path::WIDEST_FIRST
+            .into_iter()
+            .filter(|&path| Level::of(path).is_some())
     }
 }
 
-/// [`decode`] on a path of the caller's choosing.
+/// [`decode`] on a path of the caller's choosing, which the CPU must have.
 #[doc(hidden)]
 pub fn decode_on(
     path: Path,
-    scratch: &mut Scratch,
-    bc: u8,
+    format: Format,
     chunk: &[u8],
     out: &mut [u8],
     tables: &Tables,
-) -> Result<(), Error> {
-    let mut result = Ok(());
-    drive(
-        path,
-        &mut [Request { bc, chunk, out }],
-        tables,
-        scratch,
-        |_, r| result = r,
-    );
+) -> Result<usize, Error> {
+    let level = Level::of(path).expect("a path the CPU has");
+    let mut result = Ok(0);
+    let mut requests = [Request { format, chunk, out }];
+    decode::decode_all(level, &mut requests, tables, |_, r| result = r);
     result
 }
 
-/// [`decode_many`] on a path of the caller's choosing.
+/// [`decode_many`] on a path of the caller's choosing, which the CPU must have.
 #[doc(hidden)]
 pub fn decode_many_on(
     path: Path,
     requests: &mut [Request<'_>],
     tables: &Tables,
-    scratch: &mut Scratch,
-) -> Vec<Result<(), Error>> {
-    let mut results = vec![Ok(()); requests.len()];
-    drive(path, requests, tables, scratch, |i, r| results[i] = r);
+) -> Vec<Result<usize, Error>> {
+    let level = Level::of(path).expect("a path the CPU has");
+    let mut results = vec![Ok(0); requests.len()];
+    decode::decode_all(level, requests, tables, |i, r| results[i] = r);
     results
-}
-
-/// What a request needs before its lanes run: its mode and its symbols.
-fn prepare(r: &Request<'_>, tables: &Tables) -> Result<(Mode, usize), Error> {
-    let mode = Mode::from_bc(r.bc).ok_or(Error::UnsupportedFormat(r.bc))?;
-    if mode == Mode::Bc2 && tables.bc2.is_none() {
-        return Err(Error::NoBc2Tables);
-    }
-    let block_bytes = mode.block_bytes();
-    let target = r.out.len() / block_bytes * mode.symbols_per_block();
-    if r.out.is_empty()
-        || !r.out.len().is_multiple_of(block_bytes)
-        || target > (u32::MAX / 2) as usize
-    {
-        return Err(Error::OutputSize {
-            len: r.out.len(),
-            block_bytes,
-        });
-    }
-    Ok((mode, target))
-}
-
-/// Runs the requests, two at a time, and hands each one's result to `done`.
-fn drive(
-    path: Path,
-    requests: &mut [Request<'_>],
-    tables: &Tables,
-    scratch: &mut Scratch,
-    mut done: impl FnMut(usize, Result<(), Error>),
-) {
-    let mut pool = std::mem::take(&mut scratch.records);
-    pool.resize_with(2, Vec::new);
-    let mut slots: [Option<(usize, Mode, usize, engine::Job<'_>)>; 2] = [None, None];
-    let mut next = 0;
-    loop {
-        for slot in &mut slots {
-            while slot.is_none() && next < requests.len() {
-                let i = next;
-                next += 1;
-                match prepare(&requests[i], tables) {
-                    Ok((mode, target)) => {
-                        let mut rec = pool.pop().expect("a buffer for each slot");
-                        if rec.len() < target * 16 {
-                            rec.resize(target * 16, 0);
-                        }
-                        let job = engine::Job::new(
-                            &tables.models,
-                            mode.alphabet_bits(),
-                            target,
-                            requests[i].chunk,
-                            rec,
-                            path,
-                        );
-                        *slot = Some((i, mode, target, job));
-                    }
-                    Err(e) => done(i, Err(e)),
-                }
-            }
-        }
-        match &mut slots {
-            [None, None] => break,
-            [Some((.., a)), Some((.., b))] => engine::step(a, Some(b)),
-            [Some((.., a)), None] | [None, Some((.., a))] => engine::step(a, None),
-        }
-        for slot in &mut slots {
-            if slot.as_ref().is_some_and(|(.., job)| job.is_finished()) {
-                let (i, mode, target, job) = slot.take().expect("a finished job");
-                let (entropy, rec) = job.into_parts();
-                let r = &mut requests[i];
-                done(
-                    i,
-                    entropy.and_then(|consumed| {
-                        assemble(
-                            mode,
-                            &rec[..target * 16],
-                            &r.chunk[consumed..],
-                            r.out,
-                            tables,
-                        )
-                    }),
-                );
-                pool.push(rec);
-            }
-        }
-    }
-    scratch.records = pool;
-}
-
-/// The blocks of a chunk's symbols, `rest` being what followed its stream.
-fn assemble(
-    mode: Mode,
-    symbols: &[u8],
-    rest: &[u8],
-    out: &mut [u8],
-    tables: &Tables,
-) -> Result<(), Error> {
-    if rest.iter().any(|&b| b != 0) {
-        return Err(Error::TrailingBytes);
-    }
-    let records = Records::new(symbols);
-    match mode {
-        Mode::Bc1 => bc1::assemble(&records, &tables.bc1, out),
-        Mode::Bc2 => bc2::assemble(
-            &records,
-            tables
-                .bc2
-                .as_ref()
-                .expect("checked when the request was prepared"),
-            out,
-        ),
-        Mode::Bc3 => bcn::assemble(&records, &tables.bcn[0], out),
-        Mode::Bc4 => bcn::assemble(&records, &tables.bcn[1], out),
-        Mode::Bc5 => bcn::assemble(&records, &tables.bcn[2], out),
-        Mode::Bc6h => {
-            bc6h::validate(&records)?;
-            bc6h::assemble(&records, &tables.bc6h, out);
-        }
-        Mode::Bc7 => {
-            bc7::validate(&records, &tables.bc7)?;
-            bc7::assemble(&records, &tables.bc7, out);
-        }
-    }
-    Ok(())
 }

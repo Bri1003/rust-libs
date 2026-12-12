@@ -8,13 +8,13 @@
 //! HolyRoses (MIT). bcdec: Copyright (c) 2022 Sergii Kudlai (MIT or Unlicense).
 //! See NOTICE.
 
-pub(crate) const BITS: [[u8; 14]; 4] = [
+pub(super) const BITS: [[u8; 14]; 4] = [
     [10, 7, 11, 11, 11, 9, 8, 8, 8, 6, 10, 11, 12, 16],
     [5, 6, 5, 4, 4, 5, 6, 5, 5, 6, 10, 9, 8, 4],
     [5, 6, 4, 5, 4, 5, 5, 6, 5, 6, 10, 9, 8, 4],
     [5, 6, 4, 4, 5, 5, 5, 5, 6, 6, 10, 9, 8, 4],
 ];
-pub(crate) const PARTITIONS: [[u8; 16]; 32] = [
+pub(super) const PARTITIONS: [[u8; 16]; 32] = [
     [128, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 129],
     [128, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 129],
     [128, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 129],
@@ -48,9 +48,9 @@ pub(crate) const PARTITIONS: [[u8; 16]; 32] = [
     [128, 1, 129, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0],
     [128, 0, 129, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0],
 ];
-pub(crate) const PREFIX: [u8; 14] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15];
+pub(super) const PREFIX: [u8; 14] = [0, 1, 2, 6, 10, 14, 18, 22, 26, 30, 3, 7, 11, 15];
 // channel (3 = partition), endpoint, reverse bits on BC6H read, width, shift
-pub(crate) const OPS: [&[[u8; 5]]; 14] = [
+pub(super) const OPS: [&[[u8; 5]]; 14] = [
     &[
         [1, 2, 0, 1, 4],
         [2, 2, 0, 1, 4],

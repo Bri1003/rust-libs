@@ -1,5 +1,6 @@
 //! The speed of `decode` and `decode_many` against fast-bcpack, in megabytes of
-//! blocks a second, on the synthetic streams of fast-bcpack's encoder.
+//! blocks a second, on the synthetic streams of fast-bcpack's encoder: for every
+//! path the CPU has.
 //!
 //! `cargo bench -p bcrans`. The symbols of these streams are random, which
 //! real textures' are not: a stream of real blocks is smaller and decodes
@@ -7,7 +8,7 @@
 
 use std::{hint::black_box, time::Instant};
 
-use bcrans::{Path, Request};
+use bcrans::{Format, Path, Request};
 use fast_bcpack::{encode, format::Mode};
 
 /// The encoder's tables, with the subset counts of the BC7 dictionary entries
@@ -21,20 +22,9 @@ fn table_bytes(seed: u64) -> Vec<u8> {
     bytes
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-/// Runs `pass` enough times for a quarter of a second and returns megabytes a
-/// second of `bytes` per pass.
-fn rate(bytes: usize, reps: usize, mut pass: impl FnMut()) -> f64 {
-    let start = Instant::now();
-    for _ in 0..reps {
-        pass();
-    }
-    (bytes * reps) as f64 / 1e6 / start.elapsed().as_secs_f64()
-}
+/// Each chunk is timed on its own, and the best of these many times counts: what
+/// else the machine does then only adds to some of them.
+const ROUNDS: usize = 15;
 
 fn main() {
     let bytes = table_bytes(1);
@@ -45,77 +35,85 @@ fn main() {
     let ours = bcrans::Tables::parse(&bytes)
         .and_then(|t| t.with_bc2(&rank, &dictionary))
         .expect("our tables");
-    let wide = Path::Avx512.supported();
+    let paths: Vec<Path> = Path::all().collect();
     println!(
-        "bcrans {}, {} path; megabytes of blocks a second, one thread, median of 5",
-        bcrans::VERSION,
-        if wide {
-            "AVX-512"
-        } else if Path::Avx2.supported() {
-            "AVX2"
-        } else {
-            "scalar"
-        }
+        "bcrans {}; megabytes of blocks a second, one thread: decode / decode_many",
+        bcrans::VERSION
     );
-    println!("| format | fast-bcpack | decode | decode_many |");
-    println!("| --- | ---: | ---: | ---: |");
-    for (name, mode, bc, block_bytes) in [
-        ("BC1", Mode::Bc1, 1u8, 8usize),
-        ("BC2", Mode::Bc2, 2, 16),
-        ("BC3", Mode::Bc3, 3, 16),
-        ("BC4", Mode::Bc4, 4, 8),
-        ("BC5", Mode::Bc5, 5, 16),
-        ("BC6H", Mode::Bc6h, 6, 16),
-        ("BC7", Mode::Bc7, 7, 16),
+    print!("| format | fast-bcpack |");
+    paths.iter().for_each(|path| print!(" {path:?} |"));
+    print!("\n| --- | ---: |");
+    paths.iter().for_each(|_| print!(" ---: |"));
+    println!();
+    for (mode, bc) in [
+        (Mode::Bc1, 1),
+        (Mode::Bc2, 2),
+        (Mode::Bc3, 3),
+        (Mode::Bc4, 4),
+        (Mode::Bc5, 5),
+        (Mode::Bc6h, 6),
+        (Mode::Bc7, 7),
     ] {
-        let blocks = 32_768;
-        let size = blocks * block_bytes;
+        let format = Format::try_from(bc).expect("a BC number");
+        let size = 256 << 10;
+        let blocks = size / format.block_bytes();
         // Even seeds: the encoder makes the same stream of an even seed and the
         // next, and two equal chunks together would stop at the same clocks.
         let chunks: Vec<Vec<u8>> = (0..8)
             .map(|k| encode::synthetic(mode, 100 + 2 * k, blocks, 4_000, &theirs).0)
             .collect();
         let mut outs = vec![vec![0u8; size]; chunks.len()];
-        let total = size * chunks.len();
-        let mut alone = || {
-            for (chunk, out) in chunks.iter().zip(&mut outs) {
-                bcrans::decode(bc, chunk, out, &ours).expect("a synthetic stream");
-                black_box(&out);
-            }
+        // Megabytes a second of `of` blocks, from the best time of `pass`.
+        let rate = |of: usize, pass: &mut dyn FnMut()| {
+            let seconds = (0..ROUNDS).map(|_| {
+                let start = Instant::now();
+                pass();
+                start.elapsed().as_secs_f64()
+            });
+            of as f64 / 1e6 / seconds.fold(f64::MAX, f64::min)
         };
-        let mut theirs_pass = || {
-            let mut out = vec![0u8; size];
-            for chunk in &chunks {
-                fast_bcpack::decode(bc, chunk, &mut out, &theirs).expect("a synthetic stream");
-                black_box(&out);
-            }
-        };
-        let mut scratch = bcrans::Scratch::new();
-        let mut outs2 = vec![vec![0u8; size]; chunks.len()];
-        let mut together = || {
-            let mut requests: Vec<Request<'_>> = chunks
+        // The harmonic mean: the speed on all of them.
+        let mean =
+            |rates: Vec<f64>| rates.len() as f64 / rates.iter().map(|rate| 1.0 / rate).sum::<f64>();
+        let out = &mut vec![0u8; size];
+        let reference = mean(
+            chunks
                 .iter()
-                .zip(&mut outs2)
-                .map(|(chunk, out)| Request { bc, chunk, out })
-                .collect();
-            for r in bcrans::decode_many(&mut requests, &ours, &mut scratch) {
-                r.expect("a synthetic stream");
-            }
-            black_box(&outs2);
-        };
-        // A pass of each to warm up and to size the samples.
-        let once = Instant::now();
-        theirs_pass();
-        let reps = ((0.25 / once.elapsed().as_secs_f64()) as usize).max(1);
-        alone();
-        together();
-        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
-        for _ in 0..5 {
-            samples[0].push(rate(total, reps, &mut theirs_pass));
-            samples[1].push(rate(total, reps, &mut alone));
-            samples[2].push(rate(total, reps, &mut together));
+                .map(|chunk| {
+                    rate(size, &mut || {
+                        fast_bcpack::decode(bc, chunk, out, &theirs).expect("a synthetic stream");
+                        black_box(&out);
+                    })
+                })
+                .collect(),
+        );
+        print!("| {format:?} | {reference:.0} |");
+        for &path in &paths {
+            let alone = mean(
+                chunks
+                    .iter()
+                    .map(|chunk| {
+                        rate(size, &mut || {
+                            bcrans::decode_on(path, format, chunk, out, &ours)
+                                .expect("a synthetic stream");
+                            black_box(&out);
+                        })
+                    })
+                    .collect(),
+            );
+            let together = rate(size * chunks.len(), &mut || {
+                let mut requests: Vec<Request<'_>> = chunks
+                    .iter()
+                    .zip(&mut outs)
+                    .map(|(chunk, out)| Request { format, chunk, out })
+                    .collect();
+                for end in bcrans::decode_many_on(path, &mut requests, &ours) {
+                    end.expect("a synthetic stream");
+                }
+                black_box(&outs);
+            });
+            print!(" {alone:.0} / {together:.0} |");
         }
-        let [a, b, c] = samples.map(median);
-        println!("| {name} | {a:.0} | {b:.0} | {c:.0} |");
+        println!();
     }
 }

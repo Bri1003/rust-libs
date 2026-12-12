@@ -1,4 +1,4 @@
-//! What the BCPack modes share: lane layouts, the two references every block
+//! What the formats share: the lanes of each, the two references every block
 //! record starts with, and the residual codes.
 //!
 //! Every lane emits one symbol per 8 unpacked bytes: a 16-byte block has two
@@ -10,86 +10,70 @@
 //! distance within the chunk names that block before; a longer one reaches
 //! before the chunk, into a fixed dictionary of 255 entries.
 
-/// The formats this crate decodes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mode {
+use crate::error::Error;
+
+/// A block-compressed texture format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// BC1: two 5:6:5 colours and 2-bit indices, 8 bytes a block.
     Bc1,
+    /// BC2: BC1's colour and 4-bit alpha values. Needs [`Tables::with_bc2`](crate::Tables::with_bc2).
     Bc2,
+    /// BC3: BC1's colour and BC4's alpha.
     Bc3,
+    /// BC4: one channel, 8 bytes a block.
     Bc4,
+    /// BC5: two channels of BC4.
     Bc5,
+    /// BC6H: three half-float channels.
     Bc6h,
+    /// BC7.
     Bc7,
 }
 
-/// Symbol width of each lane, minus one (the `alphabet_bits` of the hardware).
-const BC1: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
-const BC2: [u8; 15] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7];
-const BC3: [u8; 12] = [3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7];
-const BC4: [u8; 12] = [7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
-const BC5: [u8; 12] = [3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5];
-const BC6H: [u8; 16] = [3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4];
-const BC7: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
-
-impl Mode {
-    /// The mode of BC format number `bc`, if this crate decodes it.
-    pub(crate) fn from_bc(bc: u8) -> Option<Mode> {
-        match bc {
-            1 => Some(Mode::Bc1),
-            2 => Some(Mode::Bc2),
-            3 => Some(Mode::Bc3),
-            4 => Some(Mode::Bc4),
-            5 => Some(Mode::Bc5),
-            6 => Some(Mode::Bc6h),
-            7 => Some(Mode::Bc7),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn block_bytes(self) -> usize {
+impl Format {
+    /// Bytes of a block: 8 for BC1 and BC4, 16 for the others.
+    pub const fn block_bytes(self) -> usize {
         match self {
-            Mode::Bc1 | Mode::Bc4 => 8,
+            Format::Bc1 | Format::Bc4 => 8,
             _ => 16,
         }
     }
 
     /// Symbols each lane emits per block.
-    pub(crate) fn symbols_per_block(self) -> usize {
+    pub(crate) const fn symbols_per_block(self) -> usize {
         self.block_bytes() / 8
     }
 
-    pub(crate) fn alphabet_bits(self) -> &'static [u8] {
+    /// Symbol width of each lane, minus one (the `alphabet_bits` of the hardware).
+    pub(crate) const fn alphabets(self) -> &'static [u8] {
         match self {
-            Mode::Bc1 => &BC1,
-            Mode::Bc2 => &BC2,
-            Mode::Bc3 => &BC3,
-            Mode::Bc4 => &BC4,
-            Mode::Bc5 => &BC5,
-            Mode::Bc6h => &BC6H,
-            Mode::Bc7 => &BC7,
+            Format::Bc1 => &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7],
+            Format::Bc2 => &[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7],
+            Format::Bc3 => &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7],
+            Format::Bc4 => &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5],
+            Format::Bc5 => &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5],
+            Format::Bc6h => &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4],
+            Format::Bc7 => &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4],
         }
     }
 }
 
-/// The decoded symbols of a chunk: one record of 16 bytes per element, byte
-/// `l` of the record of element `e` being lane `l`'s `e`-th symbol. A block of
-/// 8 bytes is one element, a block of 16 bytes two (E, then O).
-pub(crate) struct Records<'a> {
-    data: &'a [u8],
-}
+/// The format of a BC number: 1 to 7, 6 being BC6H.
+impl TryFrom<u8> for Format {
+    type Error = Error;
 
-impl<'a> Records<'a> {
-    pub(crate) fn new(data: &'a [u8]) -> Records<'a> {
-        Records { data }
-    }
-
-    pub(crate) fn elements(&self) -> usize {
-        self.data.len() / 16
-    }
-
-    #[inline]
-    pub(crate) fn element(&self, e: usize) -> &[u8; 16] {
-        self.data[e * 16..][..16].try_into().expect("16 bytes")
+    fn try_from(bc: u8) -> Result<Format, Error> {
+        Ok(match bc {
+            1 => Format::Bc1,
+            2 => Format::Bc2,
+            3 => Format::Bc3,
+            4 => Format::Bc4,
+            5 => Format::Bc5,
+            6 => Format::Bc6h,
+            7 => Format::Bc7,
+            _ => return Err(Error::UnsupportedFormat(bc)),
+        })
     }
 }
 
@@ -101,35 +85,37 @@ pub(crate) const fn unzigzag(v: u8) -> i32 {
 
 /// Two 4-bit symbols as one byte: `even` on bits 0, 2, 4, 6, `odd` on 1, 3, 5, 7.
 #[inline]
-pub(crate) fn interleave(even: u8, odd: u8) -> u8 {
-    let spread = |v: u8| {
-        let v = u32::from(v & 15);
-        let v = (v | v << 2) & 0x33;
-        ((v | v << 1) & 0x55) as u8
+pub(crate) const fn interleave(even: u8, odd: u8) -> u8 {
+    static PAIRS: [u8; 256] = {
+        let mut t = [0; 256];
+        let mut pair = 0;
+        while pair < 256 {
+            let mut bit = 0;
+            while bit < 8 {
+                t[pair] |= ((pair >> bit & 1) << (2 * (bit % 4) + bit / 4)) as u8;
+                bit += 1;
+            }
+            pair += 1;
+        }
+        t
     };
-    spread(even) | spread(odd) << 1
+    PAIRS[(even & 15 | odd << 4) as usize]
 }
 
-/// A byte split back into its even-bit and odd-bit nibbles.
-#[cfg(test)]
-#[inline]
-pub(crate) fn deinterleave(b: u8) -> (u8, u8) {
-    let gather = |v: u8| {
-        let v = u32::from(v) & 0x55;
-        let v = (v | v >> 1) & 0x33;
-        ((v | v >> 2) & 0x0F) as u8
-    };
-    (gather(b), gather(b >> 1))
-}
-
-/// The record's references `(endpoint, index)` from the lane-0 value `d` and
-/// the lane-1 value `x`.
+/// The references `(endpoint, index)` of a record from the lane-0 value `d`
+/// and the lane-1 value `x`.
 #[inline]
 pub(crate) fn references(d: u8, x: u8) -> (usize, usize) {
     (
-        ((i32::from(x) + unzigzag(d)) & 0xFF) as usize,
+        usize::from(x.wrapping_add(unzigzag(d) as u8)),
         usize::from(x),
     )
+}
+
+/// The references of a record of two elements, E and O.
+#[inline]
+pub(crate) fn references_of_pair([e, o]: &[[u8; 16]; 2]) -> (usize, usize) {
+    references(interleave(e[0], o[0]), interleave(e[1], o[1]))
 }
 
 #[cfg(test)]
@@ -137,14 +123,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nibbles_interleave_and_back() {
-        for b in 0..=255u8 {
-            let (e, o) = deinterleave(b);
-            assert_eq!(interleave(e, o), b);
-        }
+    fn nibbles_interleave() {
         assert_eq!(interleave(0b1111, 0), 0b0101_0101);
         assert_eq!(interleave(0, 0b1111), 0b1010_1010);
         assert_eq!(interleave(0b0001, 0b0010), 0b0000_1001);
+        // Only the low four bits count.
+        assert_eq!(interleave(0xF0, 0xF0), 0);
     }
 
     #[test]
@@ -159,19 +143,15 @@ mod tests {
     }
 
     #[test]
-    fn every_lane_has_the_alphabet_the_headers_assume() {
-        // A header narrows the alphabet by at most 3 bits, and a model has
-        // at most 8: a lane must have 4 to 8 bits.
-        for mode in [
-            Mode::Bc1,
-            Mode::Bc2,
-            Mode::Bc3,
-            Mode::Bc4,
-            Mode::Bc5,
-            Mode::Bc6h,
-            Mode::Bc7,
-        ] {
-            assert!(mode.alphabet_bits().iter().all(|b| (3..=7).contains(b)));
+    fn the_formats_are_the_bc_numbers() {
+        for bc in 0..=u8::MAX {
+            let format = Format::try_from(bc);
+            assert_eq!(format.is_ok(), (1..=7).contains(&bc));
+            // A header narrows the alphabet by at most 3 bits, and a model has
+            // at most 8: a lane must have 4 to 8 bits.
+            if let Ok(format) = format {
+                assert!(format.alphabets().iter().all(|b| (3..=7).contains(b)));
+            }
         }
     }
 }

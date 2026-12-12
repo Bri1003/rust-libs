@@ -2,7 +2,7 @@
 //! encoder: every mode, headers of two and three bytes, fragments of every
 //! size, padding, truncation, damage. Same bytes out, same streams refused.
 
-use bcrans::{Path, Request};
+use bcrans::{Error, Format, Path, Request};
 use fast_bcpack::{
     encode::{self, Fragment},
     format::{self, Mode},
@@ -49,41 +49,40 @@ const MODES: [(Mode, u8, usize); 7] = [
     (Mode::Bc7, 7, 16),
 ];
 
-/// Decodes with both and demands the same verdict and the same bytes.
+/// What fast-bcpack says of the stream that bcrans judged: it also refuses one
+/// with anything but zeros after it, of which bcrans tells where it ends.
+fn verdict(ours: &Result<usize, Error>, stream: &[u8]) -> bool {
+    ours.as_ref()
+        .is_ok_and(|&end| stream[end..].iter().all(|&b| b == 0))
+}
+
+fn format(bc: u8) -> Format {
+    Format::try_from(bc).expect("a BC number")
+}
+
+/// Decodes with both, on every path the CPU has, and demands the same verdict and
+/// the same bytes.
 #[track_caller]
 fn same(p: &Pair, bc: u8, stream: &[u8], size: usize, what: &str) -> bool {
     let mut theirs = vec![0xA5u8; size];
     let mut ours = vec![0xA5u8; size];
     let t = fast_bcpack::decode(bc, stream, &mut theirs, &p.theirs);
-    let o = bcrans::decode(bc, stream, &mut ours, &p.ours);
+    let o = bcrans::decode(format(bc), stream, &mut ours, &p.ours);
     assert_eq!(
         t.is_ok(),
-        o.is_ok(),
+        verdict(&o, stream),
         "{what}: fast-bcpack {t:?}, bcrans {o:?}"
     );
-    for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
-        if !path.supported() {
-            continue;
-        }
+    for path in Path::all() {
         let mut other = vec![0xA5u8; size];
-        let r = bcrans::decode_on(
-            path,
-            &mut bcrans::Scratch::new(),
-            bc,
-            stream,
-            &mut other,
-            &p.ours,
-        );
+        let r = bcrans::decode_on(path, format(bc), stream, &mut other, &p.ours);
         assert_eq!(o, r, "{what}: the best path and {path:?} disagree");
-        assert!(other == ours, "{what}: the best path and {path:?} differ");
+        if o.is_ok() {
+            assert!(other == ours, "{what}: the best path and {path:?} differ");
+        }
     }
     if t.is_ok() {
         assert!(theirs == ours, "{what}: the blocks differ");
-    } else {
-        assert!(
-            ours.iter().all(|&b| b == 0xA5),
-            "{what}: out touched on an error"
-        );
     }
     t.is_ok()
 }
@@ -136,19 +135,23 @@ fn long_chunks_decode_like_fast_bcpack() {
 }
 
 #[test]
-fn padding_is_accepted_and_anything_else_after_the_stream_is_not() {
+fn the_end_of_the_stream_is_told_whatever_follows() {
     let p = pair(9);
     for &(mode, bc, bytes) in &MODES {
         let (stream, _) = encode::synthetic(mode, 77, 300, 50, &p.theirs);
         let size = 300 * bytes;
-        assert!(same(&p, bc, &stream, size, "plain"));
-        for pad in [1usize, 2, 7, 100] {
-            let mut padded = stream.clone();
-            padded.extend(std::iter::repeat_n(0u8, pad));
-            assert!(same(&p, bc, &padded, size, "zero padding"));
-            let last = padded.len() - 1;
-            padded[last] = 1;
-            assert!(!same(&p, bc, &padded, size, "dirty padding"));
+        for pad in [0usize, 1, 2, 7, 100] {
+            for byte in [0u8, 1, 0xFF] {
+                let mut padded = stream.clone();
+                padded.extend(std::iter::repeat_n(byte, pad));
+                let ok = same(&p, bc, &padded, size, &format!("BC{bc}, {pad} of {byte}"));
+                assert_eq!(ok, pad == 0 || byte == 0);
+                for path in Path::all() {
+                    let mut out = vec![0; size];
+                    let end = bcrans::decode_on(path, format(bc), &padded, &mut out, &p.ours);
+                    assert_eq!(end, Ok(stream.len()), "BC{bc} on {path:?}");
+                }
+            }
         }
     }
 }
@@ -206,15 +209,18 @@ fn damaged_streams_get_the_same_verdict() {
 }
 
 #[test]
-fn bad_sizes_and_formats_are_refused() {
+fn bad_sizes_are_refused() {
     let p = pair(2);
-    let (stream, _) = encode::synthetic(Mode::Bc1, 1, 4, 8, &p.theirs);
-    let mut out = vec![0u8; 32];
-    assert!(bcrans::decode(0, &stream, &mut out, &p.ours).is_err());
-    assert!(bcrans::decode(9, &stream, &mut out, &p.ours).is_err());
-    assert!(bcrans::decode(8, &stream, &mut out, &p.ours).is_err());
-    assert!(bcrans::decode(1, &stream, &mut [], &p.ours).is_err());
-    assert!(bcrans::decode(1, &stream, &mut out[..31], &p.ours).is_err());
+    for &(mode, bc, block_bytes) in &MODES {
+        let (stream, _) = encode::synthetic(mode, 1, 4, 8, &p.theirs);
+        let mut out = vec![0u8; 4 * block_bytes];
+        for len in [0, 1, 4 * block_bytes - 1] {
+            assert_eq!(
+                bcrans::decode(format(bc), &stream, &mut out[..len], &p.ours),
+                Err(Error::OutputSize { len, block_bytes })
+            );
+        }
+    }
 }
 
 /// A stream from lane symbols, in fragments of 97.
@@ -327,8 +333,8 @@ fn extreme_symbols_wrap_the_same_way() {
 #[test]
 fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
     let p = pair(11);
-    // Chunks of every mode, short and long, some damaged: a batch of them
-    // runs two at a time and each one must give what fast-bcpack gives.
+    // Chunks of every mode, short and long, some damaged: several run at a time
+    // and each one must give what fast-bcpack gives.
     let mut chunks: Vec<(u8, Vec<u8>, usize)> = Vec::new();
     for round in 0..14u64 {
         let (mode, bc, bytes) = MODES[(round as usize * 3) % MODES.len()];
@@ -341,29 +347,26 @@ fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
             &p.theirs,
         );
         if round % 5 == 4 {
-            // Cut short: the same refusal, and nothing written.
+            // Cut short: the same refusal.
             stream.truncate(stream.len() / 2);
         }
         chunks.push((bc, stream, blocks * bytes));
     }
-    chunks.push((9, vec![0; 8], 64));
-    for take in [1usize, 2, 3, 5, chunks.len()] {
-        for path in [Path::Best, Path::Scalar, Path::Avx2, Path::Avx512] {
-            if !path.supported() {
-                continue;
-            }
+    // Not a whole number of blocks.
+    chunks.push((7, vec![0; 8], 63));
+    for take in [0usize, 1, 2, 3, 4, 5, chunks.len()] {
+        for path in Path::all() {
             let mut outs: Vec<Vec<u8>> = chunks[..take].iter().map(|c| vec![0xA5u8; c.2]).collect();
             let mut requests: Vec<Request<'_>> = chunks[..take]
                 .iter()
                 .zip(outs.iter_mut())
                 .map(|(c, out)| Request {
-                    bc: c.0,
+                    format: format(c.0),
                     chunk: &c.1,
                     out,
                 })
                 .collect();
-            let results =
-                bcrans::decode_many_on(path, &mut requests, &p.ours, &mut bcrans::Scratch::new());
+            let results = bcrans::decode_many_on(path, &mut requests, &p.ours);
             drop(requests);
             assert_eq!(results.len(), take);
             for (k, ((bc, stream, size), out)) in chunks[..take].iter().zip(&outs).enumerate() {
@@ -372,17 +375,12 @@ fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
                 let what = format!("{path:?} of {take}: chunk {k} (BC{bc})");
                 assert_eq!(
                     t.is_ok(),
-                    results[k].is_ok(),
+                    verdict(&results[k], stream),
                     "{what}: {t:?} against {:?}",
                     results[k]
                 );
                 if t.is_ok() {
                     assert!(&theirs == out, "{what}: the blocks differ");
-                } else {
-                    assert!(
-                        out.iter().all(|&b| b == 0xA5),
-                        "{what}: out touched on an error"
-                    );
                 }
             }
         }
@@ -433,7 +431,8 @@ fn one_region_bc6h_modes_ignore_the_partition() {
             s[2][1] = 3;
             s[14][0] = 5;
             let mut out = [0u8; 16];
-            bcrans::decode(6, &restream(Mode::Bc6h, &s), &mut out, &p.ours).expect("a block");
+            bcrans::decode(Format::Bc6h, &restream(Mode::Bc6h, &s), &mut out, &p.ours)
+                .expect("a block");
             out
         };
         for part in 1..32 {
@@ -504,7 +503,7 @@ fn bc2_follows_the_endpoint_reference_for_alpha_and_the_index_one_for_positions(
     ]
     .concat();
     let mut out = vec![0u8; 32];
-    bcrans::decode(2, &stream, &mut out, &ours).expect("decodes");
+    bcrans::decode(Format::Bc2, &stream, &mut out, &ours).expect("decodes");
     assert_eq!(out, want);
 }
 
@@ -516,7 +515,7 @@ fn bc2_needs_its_tables_and_checks_them() {
     let (stream, _) = encode::synthetic(Mode::Bc2, 1, 4, 64, &p.theirs);
     let mut out = [0u8; 64];
     assert_eq!(
-        bcrans::decode(2, &stream, &mut out, &bare),
+        bcrans::decode(Format::Bc2, &stream, &mut out, &bare),
         Err(bcrans::Error::NoBc2Tables)
     );
     assert!(
@@ -528,7 +527,7 @@ fn bc2_needs_its_tables_and_checks_them() {
         )
         .is_err()
     );
-    assert!(bcrans::decode(2, &stream, &mut out, &p.ours).is_ok());
+    assert!(bcrans::decode(Format::Bc2, &stream, &mut out, &p.ours).is_ok());
 
     let with = |rank: &[[u8; 4]; 256], dictionary: &bcrans::Bc2Dictionary| {
         let theirs = fast_bcpack::Tables::parse(&bytes)
@@ -568,6 +567,19 @@ fn bc2_needs_its_tables_and_checks_them() {
             }
             assert_eq!(with(&rank, &d), ok, "field {field} = {v}");
         }
+    }
+}
+
+/// The paths that the test run counts on, so that one which is not there fails it
+/// instead of going untested: `BCRANS_PATHS` names them.
+#[test]
+fn the_paths_the_run_names_are_there() {
+    let all: Vec<String> = Path::all().map(|path| format!("{path:?}")).collect();
+    for path in std::env::var("BCRANS_PATHS")
+        .iter()
+        .flat_map(|p| p.split(','))
+    {
+        assert!(all.iter().any(|p| p == path), "{path} is not among {all:?}");
     }
 }
 

@@ -3,12 +3,12 @@
 use std::fmt;
 
 use crate::{
-    bc1,
-    bc2::{self, Bc2Dictionary, Bc2Rank},
-    bc6h, bc7,
-    bcn::{self, Layout, State as BcnState},
     error::Error,
-    model::{MAX_SEGMENTS, MODELS, Model, ModelSet},
+    model::{MAX_SEGMENTS, MODELS, Model, Models},
+    rebuild::{
+        bc2::{self, Bc2Dictionary, Bc2Rank},
+        bc6h, bc7, bcn, dictionary,
+    },
 };
 
 const DICTIONARY: usize = 255;
@@ -30,12 +30,14 @@ pub const TABLES_SIZE: usize = MODELS * MAX_SEGMENTS * 2
 /// the BC7 control codes, and the dictionaries that stand in for the blocks
 /// before a chunk. Build it once and share it between threads.
 pub struct Tables {
-    pub(crate) models: ModelSet,
-    pub(crate) bc1: bc1::Tables,
-    pub(crate) bcn: [bcn::Tables; 3],
+    pub(crate) models: Models,
+    pub(crate) bc1: bcn::Tables<1>,
+    pub(crate) bc2: Option<bcn::Tables<2>>,
+    pub(crate) bc3: bcn::Tables<2>,
+    pub(crate) bc4: bcn::Tables<1>,
+    pub(crate) bc5: bcn::Tables<2>,
     pub(crate) bc6h: bc6h::Tables,
     pub(crate) bc7: bc7::Tables,
-    pub(crate) bc2: Option<bc2::Tables>,
 }
 
 impl fmt::Debug for Tables {
@@ -44,16 +46,13 @@ impl fmt::Debug for Tables {
     }
 }
 
-struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
+struct Reader<'a>(&'a [u8]);
 
 impl Reader<'_> {
     fn take<const N: usize>(&mut self) -> [u8; N] {
-        let head = &self.bytes[self.at..self.at + N];
-        self.at += N;
-        head.try_into().expect("N bytes")
+        let (head, rest) = self.0.split_first_chunk().expect("the size was checked");
+        self.0 = rest;
+        *head
     }
 
     fn u8(&mut self) -> u8 {
@@ -63,18 +62,6 @@ impl Reader<'_> {
     fn u16(&mut self) -> u16 {
         u16::from_le_bytes(self.take())
     }
-
-    fn i16(&mut self) -> i16 {
-        i16::from_le_bytes(self.take())
-    }
-}
-
-fn dictionary_entry_error(layout: &Layout) -> Error {
-    Error::Tables(match layout.mode {
-        crate::format::Mode::Bc3 => "a BC3 dictionary entry is out of range",
-        crate::format::Mode::Bc4 => "a BC4 dictionary entry is out of range",
-        _ => "a BC5 dictionary entry is out of range",
-    })
 }
 
 impl Tables {
@@ -89,66 +76,57 @@ impl Tables {
         if bytes.len() != TABLES_SIZE {
             return Err(Error::Tables("the table file has the wrong size"));
         }
-        let mut r = Reader { bytes, at: 0 };
+        let mut r = Reader(bytes);
         let mut models = Vec::with_capacity(MODELS);
         for m in 0..MODELS {
             let freq: [u16; MAX_SEGMENTS] = std::array::from_fn(|_| r.u16());
             models.push(Model::new(m / 16, freq).map_err(Error::Tables)?);
         }
 
-        let rank1: [u8; 256] = r.take();
-        let rank3_alpha: [u8; 64] = r.take();
-        let rank3_colour: [u8; 256] = r.take();
-        let ranks = [rank3_alpha, r.take(), r.take()];
-        let mut control = vec![None; 512];
-        for c in &mut control {
-            *c = match r.u16() {
+        let bc1_quads = r.take();
+        let bc3_pairs = r.take();
+        let bc3_quads = r.take();
+        let bc4_pairs = r.take();
+        let bc5_pairs = r.take();
+        let mut controls = Vec::with_capacity(512);
+        for _ in 0..512 {
+            controls.push(match r.u16() {
                 0 => None,
                 w => Some(
                     bc7::Control::from_word(w)
                         .ok_or(Error::Tables("a BC7 control word is no BC7 header"))?,
                 ),
-            };
+            });
         }
 
-        let mut bc1_dictionary = Vec::with_capacity(DICTIONARY);
-        for _ in 0..DICTIONARY {
-            let (e, p) = (r.take::<6>(), r.take::<16>());
-            let wide = e.iter().zip(bcn::COLOUR_BITS).any(|(&v, w)| v >> w != 0);
-            if wide || p.iter().any(|&p| p > 3) {
-                return Err(Error::Tables("a BC1 dictionary entry is out of range"));
-            }
-            bc1_dictionary.push((e, p));
-        }
-        let bc1 = bc1::Tables::new(&rank1, &bc1_dictionary);
+        let bc1_dictionary = dictionary(|_| {
+            let (ep, ix) = (r.take(), r.take());
+            let colour = bcn::colour_state(&ep, &ix);
+            Ok([colour.ok_or(Error::Tables("a BC1 dictionary entry is out of range"))?])
+        })?;
+        let bc3_dictionary = dictionary(|_| {
+            let (colour, alpha) = (r.take(), r.take());
+            let alpha = bcn::alpha_state(alpha, &r.take());
+            let colour = bcn::colour_state(&colour, &r.take());
+            alpha
+                .zip(colour)
+                .map(|(alpha, colour)| [alpha, colour])
+                .ok_or(Error::Tables("a BC3 dictionary entry is out of range"))
+        })?;
+        let bc4_dictionary = dictionary(|_| {
+            let alpha = bcn::alpha_state(r.take(), &r.take());
+            Ok([alpha.ok_or(Error::Tables("a BC4 dictionary entry is out of range"))?])
+        })?;
+        let bc5_dictionary = dictionary(|_| {
+            let (red, green) = (r.take(), r.take());
+            let red = bcn::alpha_state(red, &r.take());
+            let green = bcn::alpha_state(green, &r.take());
+            red.zip(green)
+                .map(|(red, green)| [red, green])
+                .ok_or(Error::Tables("a BC5 dictionary entry is out of range"))
+        })?;
 
-        let mut tables = Vec::with_capacity(3);
-        for (layout, rank) in [&bcn::BC3, &bcn::BC4, &bcn::BC5].into_iter().zip(ranks) {
-            let mut dictionary = Vec::with_capacity(DICTIONARY);
-            for _ in 0..DICTIONARY {
-                let mut st = BcnState::default();
-                let n = layout.endpoints();
-                st.ep[..n].fill_with(|| r.u8());
-                // BC3 stores the colour endpoints before the alpha ones.
-                if layout.colour_ix != 0 {
-                    st.ep.rotate_right(2);
-                }
-                st.ix[..layout.indices()].fill_with(|| r.u8());
-                let wide = (0..n).any(|j| u32::from(st.ep[j]) >> layout.ep_bits[j] != 0)
-                    || (0..layout.indices()).any(|p| u32::from(st.ix[p]) >> layout.ix_bits(p) != 0);
-                if wide {
-                    return Err(dictionary_entry_error(layout));
-                }
-                dictionary.push(st);
-            }
-            let quads = (layout.colour_ix != 0).then_some(&rank3_colour);
-            tables.push(bcn::Tables::new(layout, &rank, quads, &dictionary));
-        }
-        let bcn: [bcn::Tables; 3] = tables.try_into().ok().expect("three modes");
-
-        let mut ring = Box::new([bc6h::Predictors::default(); 256]);
-        // The first entry stands for the block -1: slot 255, until a block takes it.
-        for k in 0..DICTIONARY {
+        let bc6h_dictionary = dictionary(|_| {
             // The endpoint entry's mode byte plays no part in decoding.
             r.u8();
             let e: [u16; 12] = std::array::from_fn(|_| r.u16());
@@ -157,24 +135,19 @@ impl Tables {
                 11..=14 => true,
                 _ => return Err(Error::Tables("a BC6H dictionary entry has no mode")),
             };
-            let ix: [i16; 16] = std::array::from_fn(|_| r.i16());
+            let ix: [i16; 16] = std::array::from_fn(|_| r.u16().cast_signed());
             let limit = if wide { 8 } else { 4 };
             if ix.iter().any(|v| !(-limit..limit).contains(v)) {
                 return Err(Error::Tables("a BC6H dictionary entry is out of range"));
             }
-            ring[DICTIONARY - k] = bc6h::Predictors {
-                // The entry holds the channels of an endpoint together; the
-                // rebuild keeps an endpoint's channels apart.
-                endpoints: std::array::from_fn(|j| e[3 * (j % 4) + j / 4]),
-                // The decoder keeps positions four bits wide.
-                indices: ix.iter().enumerate().fold(0, |acc, (p, &v)| {
-                    acc | (u64::from((if wide { v } else { v * 2 }) as u16) & 15) << (4 * p)
-                }),
-            };
-        }
+            // The entry holds the channels of an endpoint together, and its
+            // indices as wide as its mode has them.
+            let endpoints = std::array::from_fn(|c| std::array::from_fn(|k| e[3 * k + c]));
+            let indices = ix.map(|v| if wide { v as i8 } else { v as i8 * 2 });
+            Ok(bc6h::state(&endpoints, &indices))
+        })?;
 
-        let mut dictionary = Vec::with_capacity(DICTIONARY);
-        for _ in 0..DICTIONARY {
+        let bc7_dictionary = dictionary(|_| {
             let word = r.u16();
             let rows: [u16; 24] = std::array::from_fn(|_| r.u16());
             let bits: [u8; 2] = r.take();
@@ -182,7 +155,7 @@ impl Tables {
             if rows.iter().any(|v| v & 0xFF != 0) || bits.iter().any(|&b| b > 4) {
                 return Err(Error::Tables("a BC7 dictionary entry is out of range"));
             }
-            dictionary.push(bc7::State {
+            let state = bc7::State {
                 // An entry without a subset count builds on its first row alone.
                 subsets: ((word & 0xFF) >> 6).max(1) as u8,
                 ep: std::array::from_fn(|row| {
@@ -195,16 +168,19 @@ impl Tables {
                         b => ((ix[16 * set + p] as u8) & ((1 << b) - 1)) << (4 - b),
                     })
                 }),
-            });
-        }
-        debug_assert_eq!(r.at, TABLES_SIZE);
+            };
+            Ok(state.words())
+        })?;
+        debug_assert!(r.0.is_empty());
         Ok(Tables {
-            models: ModelSet::new(&models),
-            bc1,
-            bcn,
-            bc6h: bc6h::Tables { ring },
-            bc7: bc7::Tables::new(control, dictionary),
+            models: Models::new(models),
+            bc1: bcn::Tables::new([0; 64], bc1_quads, bc1_dictionary),
             bc2: None,
+            bc3: bcn::Tables::new(bc3_pairs, bc3_quads, bc3_dictionary),
+            bc4: bcn::Tables::new(bc4_pairs, [0; 256], bc4_dictionary),
+            bc5: bcn::Tables::new(bc5_pairs, [0; 256], bc5_dictionary),
+            bc6h: bc6h::Tables::new(bc6h_dictionary),
+            bc7: bc7::Tables::new(controls, bc7_dictionary),
         })
     }
 
@@ -214,7 +190,7 @@ impl Tables {
     /// alpha values held 8 below the stored ones, R0 G0 B0 R1 G1 B1, and 16
     /// positions on the colour line. Without them BC2 chunks are refused.
     pub fn with_bc2(mut self, rank: &Bc2Rank, dictionary: &Bc2Dictionary) -> Result<Tables, Error> {
-        self.bc2 = Some(bc2::Tables::new(rank, dictionary)?);
+        self.bc2 = Some(bc2::tables(rank, dictionary)?);
         Ok(self)
     }
 }
