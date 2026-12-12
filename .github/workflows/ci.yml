@@ -52,13 +52,22 @@ jobs:
       - run: cargo +${{ matrix.rust }} check -p ${{ matrix.crate }}
 
   # The unsafe code of bcrans: the SSE4.1 and the AVX2 paths. Miri lacks some
-  # instructions of the other two.
+  # instructions of the other two. The plain path on a big-endian CPU too, which
+  # no runner is.
   miri:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            flags: -C target-feature=+avx2,+popcnt
+          - target: s390x-unknown-linux-gnu
+            flags: ""
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      - run: cargo +nightly miri test -p bcrans --lib
+      - run: cargo +nightly miri test -p bcrans --lib --target ${{ matrix.target }}
         env:
-          RUSTFLAGS: -C target-feature=+avx2,+popcnt
+          RUSTFLAGS: ${{ matrix.flags }}

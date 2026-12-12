@@ -156,13 +156,15 @@ pub(crate) trait Wide: Ops {
     }
     #[inline(always)]
     unsafe fn of_words(a: &[u64; 4]) -> Self {
+        let bytes = a.map(u64::to_le);
         // SAFETY: the caller's.
-        unsafe { Self::load(a.as_ptr().cast()) }
+        unsafe { Self::load(bytes.as_ptr().cast()) }
     }
     #[inline(always)]
     unsafe fn store_words(self, a: &mut [u64; 4]) {
         // SAFETY: the caller's.
         unsafe { self.store(a.as_mut_ptr().cast()) }
+        *a = a.map(u64::from_le);
     }
     #[inline(always)]
     unsafe fn of_pair(low: &[u8; 16], high: &[u8; 16]) -> Self {
@@ -181,6 +183,8 @@ pub(crate) trait Wide: Ops {
             self.low().store(low.as_mut_ptr().cast());
             self.high().store(high.as_mut_ptr().cast());
         }
+        *low = low.map(u64::from_le);
+        *high = high.map(u64::from_le);
     }
     /// The bytes 4 to 7 of each half through a table; 0 in the others.
     #[inline(always)]

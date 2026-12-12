@@ -493,3 +493,225 @@ pub(super) fn blocks<L: Layout<E, H>, const E: usize, const H: usize>(
         layout: std::marker::PhantomData,
     });
 }
+
+#[cfg(test)]
+mod tests {
+    //! The rebuilds against the straightforward one, field by field.
+
+    use std::array::from_fn;
+
+    use super::*;
+    use crate::{
+        format::{Format, interleave, references, unzigzag},
+        rebuild::{bc2::Bc2, dictionary, tests::Rng},
+    };
+
+    /// Where a symbol is: its lane, and 0 for the first of the block, E, or 1
+    /// for O.
+    type At = (usize, usize);
+
+    /// A half-block by where the symbols of its fields are.
+    enum Fields {
+        /// The two endpoints, and the pairs of pixels.
+        Alpha([At; 2], [At; 8]),
+        /// R0 G0 B0 R1 G1 B1, and the quadrants.
+        Colour([At; 6], [At; 4]),
+        /// The pixels of BC2, whose reference is the endpoints'.
+        Values([At; 16]),
+    }
+
+    /// The endpoints of a half-block, and what it has for each pixel.
+    type State = ([u8; 6], [u8; 16]);
+
+    const COLOUR_BITS: [u32; 6] = [5, 6, 5, 5, 6, 5];
+
+    impl Fields {
+        fn any(&self, r: &mut Rng) -> State {
+            let mut field = |bits: u32| r.next() as u8 >> (8 - bits);
+            match self {
+                Fields::Alpha(..) => ([field(8), field(8), 0, 0, 0, 0], from_fn(|_| field(3))),
+                Fields::Colour(..) => (COLOUR_BITS.map(&mut field), from_fn(|_| field(2))),
+                Fields::Values(_) => ([0; 6], from_fn(|_| field(4))),
+            }
+        }
+
+        fn word(&self, (ends, pixels): &State) -> u64 {
+            match self {
+                Fields::Alpha(..) => alpha_state([ends[0], ends[1]], pixels).unwrap(),
+                Fields::Colour(..) => colour_state(ends, pixels).unwrap(),
+                Fields::Values(_) => packed(pixels, 4, |v| v),
+            }
+        }
+
+        fn next(
+            &self,
+            record: &[[u8; 16]],
+            ends: &State,
+            positions: &State,
+            pairs: &[u8; 64],
+            quads: &[u8; 256],
+        ) -> State {
+            let symbol = |(lane, element): At| record[element][lane];
+            let sum = |reference: u8, at: At, bits: u32| {
+                reference.wrapping_add(unzigzag(symbol(at)) as u8) & (0xFF >> (8 - bits))
+            };
+            let mut state = ([0; 6], [0; 16]);
+            match self {
+                Fields::Alpha(e, p) => {
+                    for (k, &at) in e.iter().enumerate() {
+                        state.0[k] = sum(ends.0[k], at, 8);
+                    }
+                    for pixel in 0..16 {
+                        let rank = pairs[usize::from(symbol(p[pixel / 2]))];
+                        state.1[pixel] = (positions.1[pixel] + (rank >> (4 * (pixel % 2)) & 7)) & 7;
+                    }
+                }
+                Fields::Colour(e, q) => {
+                    for (k, &at) in e.iter().enumerate() {
+                        state.0[k] = sum(ends.0[k], at, COLOUR_BITS[k]);
+                    }
+                    for pixel in 0..16 {
+                        let (x, y) = (pixel % 4, pixel / 4);
+                        let rank = quads[usize::from(symbol(q[y / 2 * 2 + x / 2]))];
+                        let residual = rank >> (2 * (y % 2 * 2 + x % 2)) & 3;
+                        state.1[pixel] = (positions.1[pixel] + residual) & 3;
+                    }
+                }
+                Fields::Values(v) => {
+                    for (pixel, &at) in v.iter().enumerate() {
+                        state.1[pixel] = sum(ends.1[pixel], at, 4);
+                    }
+                }
+            }
+            state
+        }
+
+        fn block(&self, (ends, pixels): &State) -> u64 {
+            let e = ends.map(u64::from);
+            match self {
+                Fields::Alpha(..) => {
+                    let codes = packed(pixels, 3, |p| [0, 2, 3, 4, 5, 6, 7, 1][usize::from(p)]);
+                    e[0] ^ 128 | (e[1] ^ 128) << 8 | codes << 16
+                }
+                Fields::Colour(..) => {
+                    let codes = packed(pixels, 2, |p| [0, 2, 3, 1][usize::from(p)]);
+                    let colour = |e: &[u64]| e[0] << 11 | e[1] << 5 | e[2];
+                    colour(&e[..3]) | colour(&e[3..]) << 16 | codes << 32
+                }
+                Fields::Values(_) => packed(pixels, 4, |v| v ^ 8),
+            }
+        }
+    }
+
+    /// The codes of the pixels, `bits` each.
+    fn packed(pixels: &[u8; 16], bits: usize, code: impl Fn(u8) -> u8) -> u64 {
+        let place = |(k, &p): (usize, &u8)| u64::from(code(p)) << (bits * k);
+        pixels.iter().enumerate().map(place).sum()
+    }
+
+    /// Two symbols of each lane from `first` on.
+    fn both<const N: usize>(first: usize) -> [At; N] {
+        from_fn(|k| (first + k / 2, k % 2))
+    }
+
+    fn check<L: Layout<E, H>, const E: usize, const H: usize>(format: Format, fields: [Fields; H]) {
+        let mut r = Rng::new(3);
+        let pairs = from_fn(|_| r.next() as u8);
+        let quads = from_fn(|_| r.next() as u8);
+        let mut states: Vec<[State; H]> = (0..255)
+            .map(|_| fields.each_ref().map(|f| f.any(&mut r)))
+            .collect();
+        let entry = |k: usize| Ok(from_fn(|h| fields[h].word(&states[254 - k][h])));
+        let t = Tables::new(pairs, quads, dictionary(entry).unwrap());
+
+        // The last block is without another beside it.
+        let records: Vec<[[u8; 16]; E]> = (0..if cfg!(miri) { 41 } else { 1001 })
+            .map(|_| {
+                let near = r.one_in(2);
+                from_fn(|_| {
+                    let mut record = [0; 16];
+                    for (lane, &bits) in format.alphabets().iter().enumerate() {
+                        record[lane] = r.next() as u8 >> (7 - bits);
+                        if near && lane < 2 {
+                            record[lane] &= 3;
+                        }
+                    }
+                    record
+                })
+            })
+            .collect();
+
+        let mut want = Vec::new();
+        for record in &records {
+            let lane = |lane: usize| match E {
+                1 => record[0][lane],
+                _ => interleave(record[0][lane], record[1][lane]),
+            };
+            let (er, xr) = references(lane(0), lane(1));
+            let back = |by: usize, h: usize| match by {
+                0 => ([0; 6], [0; 16]),
+                _ => states[states.len() - by][h],
+            };
+            let state: [State; H] =
+                from_fn(|h| fields[h].next(record, &back(er, h), &back(xr, h), &pairs, &quads));
+            for (f, s) in fields.iter().zip(&state) {
+                want.extend(f.block(s).to_le_bytes());
+            }
+            states.push(state);
+        }
+
+        for level in Level::all() {
+            let mut ring = Ring::new();
+            ring.start(&t.dictionary);
+            let mut got = vec![0; want.len()];
+            // In two parts: the second goes on from the ring of the first.
+            let half = records.len() / 2;
+            let (a, b) = got.split_at_mut(8 * H * half);
+            let (first, second) = records.as_flattened().split_at(E * half);
+            blocks::<L, E, H>(level, first, 0, &mut ring, &t, a);
+            blocks::<L, E, H>(level, second, half, &mut ring, &t, b);
+            let differs = got
+                .chunks(8 * H)
+                .zip(want.chunks(8 * H))
+                .position(|(a, b)| a != b);
+            assert_eq!(differs, None, "{format:?} on {level:?}");
+        }
+    }
+
+    #[test]
+    fn every_level_rebuilds_what_the_fields_say() {
+        let colour = |[r, g, b]: [usize; 3]| [(r, 0), (g, 0), (b, 0), (r, 1), (g, 1), (b, 1)];
+        check::<Bc1, 1, 1>(
+            Format::Bc1,
+            [Fields::Colour(
+                from_fn(|k| (2 + k, 0)),
+                from_fn(|k| (8 + k, 0)),
+            )],
+        );
+        check::<Bc2, 2, 2>(
+            Format::Bc2,
+            [
+                Fields::Values(both(2)),
+                Fields::Colour(colour([10, 11, 12]), both(13)),
+            ],
+        );
+        check::<Bc3, 2, 2>(
+            Format::Bc3,
+            [
+                Fields::Alpha(both(2), both(3)),
+                Fields::Colour(colour([7, 8, 9]), both(10)),
+            ],
+        );
+        check::<Bc4, 1, 1>(
+            Format::Bc4,
+            [Fields::Alpha([(2, 0), (3, 0)], from_fn(|k| (4 + k, 0)))],
+        );
+        check::<Bc5, 2, 2>(
+            Format::Bc5,
+            [
+                Fields::Alpha(both(2), both(4)),
+                Fields::Alpha(both(3), both(8)),
+            ],
+        );
+    }
+}

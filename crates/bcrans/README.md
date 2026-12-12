@@ -112,7 +112,7 @@ megabytes: here no path has those.
 ```sh
 cargo test -p bcrans
 BCRANS_FUZZ_SECONDS=600 cargo test -p bcrans --test fuzz -- --nocapture
-cargo +nightly miri test -p bcrans --lib
+RUSTFLAGS="-C target-feature=+avx2,+popcnt" cargo +nightly miri test -p bcrans --lib
 ```
 
 The tests decode synthetic streams and tables, made by the encoder of
@@ -122,11 +122,11 @@ three bytes, fragments of every size, truncation, damage, on every path the CPU
 has and with chunks decoded together. The fuzz test does the same on random
 streams, good and damaged, for as long as it is told. Below that, each vector
 operation is held to the plain one, the kernels of the lanes to the clock of the
-design, state by state, and the BC6H and BC7 rebuilds to a field-by-field one for
-every control.
+design, state by state, and the rebuild of each format to a field-by-field one,
+for every control of BC6H and BC7.
 
 CI runs the AVX2, SSE4.1 and plain paths on Linux and Windows, the NEON one on
-macOS, and the unit tests under Miri. Its machines need not have AVX-512: that
+macOS, and the unit tests under Miri, also for a big-endian CPU. Its machines need not have AVX-512: that
 path is tested where it is there. The repository holds no game data and none of
 the format's tables.
 
