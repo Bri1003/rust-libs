@@ -190,9 +190,6 @@ const fn endpoint_byte(subset: usize, ch: usize, end: usize) -> usize {
     8 * ch + 2 * subset + end
 }
 
-/// A byte of every state that is 0.
-const ZERO: usize = endpoint_byte(2, 0, 1) + 1;
-
 /// The lane, from 16 for an O symbol, of the residual of an endpoint's channel.
 fn endpoint_symbol(subsets: usize, subset: usize, ch: usize, end: usize) -> Option<u8> {
     let lane = match (subset, ch) {
@@ -273,12 +270,13 @@ impl Control {
             5 => &[0, 1],
             _ => &[0],
         };
+        let anchors = self.anchors();
         for &set in sets {
             let bits = u32::from(INDEX_BITS[mode][set]);
             fields.extend((0..16).map(|pixel| Field::State {
                 byte: index_byte(set, pixel),
                 from: 8 - bits,
-                bits: bits - u32::from(self.anchors() >> pixel & 1),
+                bits: bits - u32::from(anchors >> pixel & 1),
             }));
         }
         fields
@@ -316,29 +314,25 @@ impl Tables {
 
 /// The tables of the codes, and of the 18 kinds of blocks there are when the
 /// partition does not count: `code` gets the index of its kind.
-fn by_kind<K, C>(
+fn by_kind<K, C: Clone>(
     controls: &[Option<Control>],
     kind: impl Fn(Control) -> K,
     code: impl Fn(Control, u16) -> C,
-    undefined: impl Fn() -> C,
+    undefined: C,
 ) -> (Vec<K>, Box<[C; CODES]>) {
     // An undefined code names the first kind.
     let mut seen = vec![Control::default()];
     let mut kinds = vec![kind(Control::default())];
-    let mut codes = Vec::with_capacity(CODES);
-    for c in controls {
-        codes.push(match *c {
-            None => undefined(),
-            Some(c) => {
-                let any = Control { partition: 0, ..c };
-                let at = seen.iter().position(|&k| k == any).unwrap_or_else(|| {
-                    seen.push(any);
-                    kinds.push(kind(any));
-                    seen.len() - 1
-                });
-                code(c, at as u16)
-            }
+    let mut codes = vec![undefined; CODES];
+    for (place, c) in codes.iter_mut().zip(controls) {
+        let Some(c) = *c else { continue };
+        let any = Control { partition: 0, ..c };
+        let at = seen.iter().position(|&k| k == any).unwrap_or_else(|| {
+            seen.push(any);
+            kinds.push(kind(any));
+            seen.len() - 1
         });
+        *place = code(c, at as u16);
     }
     (kinds, codes.try_into().ok().expect("every code"))
 }
@@ -484,14 +478,13 @@ mod tests {
         block.to_le_bytes()
     }
 
-    /// Every control a BC7 header can hold.
+    /// Every control a BC7 header can hold, or with Miri some.
     fn controls() -> Vec<Option<Control>> {
-        let controls: Vec<_> = (0..=u16::MAX)
-            .filter_map(Control::from_word)
-            .map(Some)
-            .collect();
+        let all = (0..=u16::MAX).filter_map(Control::from_word);
+        let controls: Vec<_> = all.map(Some).collect();
         assert_eq!(controls.len(), 285);
-        controls
+        let step = if cfg!(miri) { 19 } else { 1 };
+        controls.into_iter().step_by(step).collect()
     }
 
     fn entry(r: &mut Rng) -> State {
@@ -512,7 +505,7 @@ mod tests {
                 controls.clone(),
                 dictionary(|k| Ok(entries[k].words())).unwrap(),
             );
-            let mut records: Vec<[[u8; 16]; 2]> = (0..if cfg!(miri) { 300 } else { 5000 })
+            let mut records: Vec<[[u8; 16]; 2]> = (0..if cfg!(miri) { 40 } else { 5000 })
                 .map(|_| [0, 1].map(|_| std::array::from_fn(|_| r.next() as u8)))
                 .collect();
             for [e, o] in &mut records {

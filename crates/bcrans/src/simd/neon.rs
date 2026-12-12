@@ -137,6 +137,10 @@ impl Ops for Neon {
         }
     }
     #[inline(always)]
+    unsafe fn shuffle_wrapping(self, at: Self) -> Self {
+        unsafe { self.shuffle(at.and(Self::splat(0x8F))) }
+    }
+    #[inline(always)]
     unsafe fn second_words(self) -> Self {
         unsafe { Neon(vextq_u8::<8>(self.0, vdupq_n_u8(0))) }
     }

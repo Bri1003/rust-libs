@@ -348,7 +348,7 @@ impl<W: Wide> Registers<1> for Masks<W> {
             let places = places.add_bytes(W::of(&AFTER[before]));
             let next = stream.cast::<[u8; 8]>().read();
             *stream = stream.add(served.count_ones() as usize);
-            (W::splat_word(next).shuffle(places), served)
+            (W::splat_word(next).shuffle_wrapping(places), served)
         }
     }
 

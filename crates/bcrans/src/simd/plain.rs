@@ -173,12 +173,16 @@ impl Ops for Plain {
     }
     #[inline(always)]
     unsafe fn shuffle(self, at: Self) -> Self {
-        Plain(at.0.map(|k| {
-            if k < 0x80 {
-                self.0[usize::from(k & 15)]
-            } else {
-                0
-            }
+        Plain(at.0.map(|k| match k {
+            0x80.. => 0,
+            k => self.0[usize::from(k)],
+        }))
+    }
+    #[inline(always)]
+    unsafe fn shuffle_wrapping(self, at: Self) -> Self {
+        Plain(at.0.map(|k| match k {
+            0x80.. => 0,
+            k => self.0[usize::from(k & 15)],
         }))
     }
     #[inline(always)]

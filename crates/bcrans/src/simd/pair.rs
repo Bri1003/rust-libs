@@ -41,7 +41,8 @@ impl<H: Half> Ops for Pair<H> {
         add_bytes(b) sub_bytes(b) add_halves(b) sub_halves(b) add_words(b)
         mul_low(b) mul_high(b) mul_words(b) join_bytes(by) join_halves(by)
         min(b) equal_bytes(b) equal(b) at_least(b) greater(b)
-        shift_left_words(by) shift_right_words(by) shuffle(at) second_words()
+        shift_left_words(by) shift_right_words(by) shuffle(at) shuffle_wrapping(at)
+        second_words()
     }
     #[inline(always)]
     unsafe fn shift_left_halves<const N: i32>(self) -> Self {

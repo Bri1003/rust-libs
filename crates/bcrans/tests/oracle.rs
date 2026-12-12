@@ -2,63 +2,14 @@
 //! encoder: every mode, headers of two and three bytes, fragments of every
 //! size, padding, truncation, damage. Same bytes out, same streams refused.
 
+mod common;
+
 use bcrans::{Error, Format, Path, Request};
+use common::{MODES, Pair, format, pair, table_bytes, verdict};
 use fast_bcpack::{
     encode::{self, Fragment},
-    format::{self, Mode},
+    format::Mode,
 };
-
-struct Pair {
-    theirs: fast_bcpack::Tables,
-    ours: bcrans::Tables,
-}
-
-/// The synthetic table file, with the subset counts of its BC7 dictionary
-/// entries (bits 6-7 of their control word) made to vary: the encoder's
-/// tables leave them zero.
-fn table_bytes(seed: u64) -> Vec<u8> {
-    let mut bytes = encode::synthetic_tables(seed);
-    let first = bytes.len() - 255 * 116;
-    for k in 0..255 {
-        let at = first + 116 * k;
-        bytes[at] |= ((k as u8).wrapping_mul(7).wrapping_add(seed as u8) % 4) << 6;
-    }
-    bytes
-}
-
-fn pair(seed: u64) -> Pair {
-    let bytes = table_bytes(seed);
-    let (rank, dictionary) = encode::synthetic_bc2(seed);
-    Pair {
-        theirs: fast_bcpack::Tables::parse(&bytes)
-            .and_then(|t| t.with_bc2(&rank, &dictionary))
-            .expect("their tables"),
-        ours: bcrans::Tables::parse(&bytes)
-            .and_then(|t| t.with_bc2(&rank, &dictionary))
-            .expect("our tables"),
-    }
-}
-
-const MODES: [(Mode, u8, usize); 7] = [
-    (Mode::Bc1, 1, 8),
-    (Mode::Bc2, 2, 16),
-    (Mode::Bc3, 3, 16),
-    (Mode::Bc4, 4, 8),
-    (Mode::Bc5, 5, 16),
-    (Mode::Bc6h, 6, 16),
-    (Mode::Bc7, 7, 16),
-];
-
-/// What fast-bcpack says of the stream that bcrans judged: it also refuses one
-/// with anything but zeros after it, of which bcrans tells where it ends.
-fn verdict(ours: &Result<usize, Error>, stream: &[u8]) -> bool {
-    ours.as_ref()
-        .is_ok_and(|&end| stream[end..].iter().all(|&b| b == 0))
-}
-
-fn format(bc: u8) -> Format {
-    Format::try_from(bc).expect("a BC number")
-}
 
 /// Decodes with both, on every path the CPU has, and demands the same verdict and
 /// the same bytes.
@@ -262,17 +213,12 @@ fn a_bad_bc7_control_refuses_the_chunk_whole() {
         size,
         "reserved bit"
     ));
-    // A code the table has no header for: find one, put it in the last block.
-    let used: std::collections::HashSet<u16> = lanes[15]
-        .chunks(2)
-        .map(|c| (c[1] & 15) << 5 | (c[0] & 31))
-        .collect();
+    // A code the table has no header for, in the last block.
     let bytes = table_bytes(3);
     let words = &bytes[2304 + 704..2304 + 704 + 1024];
     let unused = (0..512u16)
         .find(|&code| words[2 * code as usize] == 0 && words[2 * code as usize + 1] == 0)
         .expect("512 codes, 285 used");
-    let _ = used;
     let mut unknown = lanes.clone();
     unknown[15][2 * 299] = unused & 31;
     unknown[15][2 * 299 + 1] = unused >> 5;
@@ -283,6 +229,26 @@ fn a_bad_bc7_control_refuses_the_chunk_whole() {
         size,
         "unknown control"
     ));
+}
+
+#[test]
+fn a_bad_control_is_told_wherever_the_stream_ends_after_it() {
+    let p = pair(3);
+    let (_, mut lanes) = encode::synthetic(Mode::Bc7, 5, 300, 50, &p.theirs);
+    lanes[15][2 * 10 + 1] |= 16;
+    let stream = restream(Mode::Bc7, &lanes);
+    for path in Path::all() {
+        for cut in [stream.len() / 4, stream.len() / 2, stream.len() - 1] {
+            let end = bcrans::decode_on(
+                path,
+                Format::Bc7,
+                &stream[..cut],
+                &mut [0; 300 * 16],
+                &p.ours,
+            );
+            assert_eq!(end, Err(Error::Control { block: 10 }), "{path:?} at {cut}");
+        }
+    }
 }
 
 #[test]
@@ -394,9 +360,9 @@ fn rows(lanes: usize, blocks: usize) -> Vec<Vec<u16>> {
 
 /// Block `b`'s references in lanes 0 and 1.
 fn refs(s: &mut [Vec<u16>], b: usize, endpoint: usize, index: usize) {
-    let (d, x) = format::reference_codes(endpoint, index);
+    let (d, x) = fast_bcpack::format::reference_codes(endpoint, index);
     for (l, v) in [(0, d), (1, x)] {
-        let (e, o) = format::deinterleave(v);
+        let (e, o) = fast_bcpack::format::deinterleave(v);
         s[l][2 * b] = e;
         s[l][2 * b + 1] = o;
     }
@@ -481,9 +447,9 @@ fn bc2_follows_the_endpoint_reference_for_alpha_and_the_index_one_for_positions(
         .expect("tables");
     let mut s = rows(15, 2);
     refs(&mut s, 0, 1, 0);
-    s[2][0] = format::zigzag(1); // pixel 0's alpha
-    s[10][0] = format::zigzag(-1); // R0
-    s[11][1] = format::zigzag(2); // G1
+    s[2][0] = fast_bcpack::format::zigzag(1); // pixel 0's alpha
+    s[10][0] = fast_bcpack::format::zigzag(-1); // R0
+    s[11][1] = fast_bcpack::format::zigzag(2); // G1
     s[13][0] = 5; // top-left quadrant
     refs(&mut s, 1, 1, 2);
     let stream = restream(Mode::Bc2, &s);

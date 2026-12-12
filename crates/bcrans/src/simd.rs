@@ -109,6 +109,8 @@ pub(crate) trait Ops: Copy {
     /// In each 16 bytes, the bytes of it at `at`, which are under 16; 0 where
     /// the top bit of `at` is set.
     unsafe fn shuffle(self, at: Self) -> Self;
+    /// [`Ops::shuffle`] by the low four bits of an `at` that may be over 15.
+    unsafe fn shuffle_wrapping(self, at: Self) -> Self;
     /// In each 16 bytes, the last eight and then 0.
     unsafe fn second_words(self) -> Self;
 
@@ -273,6 +275,7 @@ mod tests {
                 put("shift_left_words", a.shift_left_words(by));
                 put("shift_right_words", a.shift_right_words(by));
                 put("shuffle", a.shuffle(b.and(W::splat(0x8F))));
+                put("shuffle_wrapping", a.shuffle_wrapping(b));
                 put("second_words", a.second_words());
                 put(
                     "lookup_64",

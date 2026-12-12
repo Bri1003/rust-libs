@@ -9,42 +9,40 @@ pub(super) enum Field {
     State { byte: usize, from: u32, bits: u32 },
 }
 
-/// The bits of a block: those of the header in their place, and the byte of the
-/// state that holds each of the others, with its place there.
-pub(super) struct Layout {
-    pub(super) header: u128,
-    pub(super) from: [(u8, u8); 128],
+impl Field {
+    fn bits(&self) -> u32 {
+        let (Field::Header { bits, .. } | Field::State { bits, .. }) = *self;
+        bits
+    }
 }
 
-impl Layout {
-    /// From the fields of the block. `zero` is a byte that is 0 in every state,
-    /// for the bits of the header.
-    pub(super) fn new(fields: &[Field], zero: usize) -> Layout {
-        let mut layout = Layout {
-            header: 0,
-            from: [(zero as u8, 0); 128],
-        };
-        let mut at = 0;
-        for &f in fields {
-            match f {
-                Field::Header { bits, value } => {
-                    layout.header |= u128::from(value) << at;
-                    at += bits as usize;
-                }
-                Field::State { byte, from, bits } => {
-                    for k in from..from + bits {
-                        layout.from[at] = ((byte as u32 + k / 8) as u8, (k % 8) as u8);
-                        at += 1;
-                    }
-                }
+/// The halves of a block that has nothing but what `fields` have of its header.
+pub(super) fn header(fields: &[Field]) -> [u64; 2] {
+    let (mut header, mut at) = (0, 0);
+    for f in fields {
+        if let Field::Header { value, .. } = *f {
+            header |= u128::from(value) << at;
+        }
+        at += f.bits();
+    }
+    [header as u64, (header >> 64) as u64]
+}
+
+/// For each bit of a block of these `fields`, the byte of the state that holds it
+/// and its place there; for those of the header `zero`, a byte that is 0 in every
+/// state.
+pub(super) fn sources(fields: &[Field], zero: usize) -> [(u8, u8); 128] {
+    let mut sources = [(zero as u8, 0); 128];
+    let mut at = 0;
+    for f in fields {
+        if let Field::State { byte, from, bits } = *f {
+            for k in 0..bits {
+                let bit = from + k;
+                sources[(at + k) as usize] = ((byte as u32 + bit / 8) as u8, (bit % 8) as u8);
             }
         }
-        debug_assert_eq!(at, 128);
-        layout
+        at += f.bits();
     }
-
-    /// The halves of the header.
-    pub(super) fn header_words(&self) -> [u64; 2] {
-        [self.header as u64, (self.header >> 64) as u64]
-    }
+    debug_assert_eq!(at, 128);
+    sources
 }

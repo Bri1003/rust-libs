@@ -9,12 +9,15 @@ use core::arch::x86_64::*;
 use super::{
     super::{
         avx512::{Bits, Line, matrix},
-        layout::Layout,
+        layout::{header, sources},
         pixels::{index_residual, index_symbol},
     },
-    CODES, Control, INDEX_BITS, ZERO, control_code, endpoint_byte, endpoint_symbol,
+    CODES, Control, INDEX_BITS, control_code, endpoint_byte, endpoint_symbol,
 };
 use crate::format;
+
+/// A byte of every state that is 0.
+const ZERO: usize = endpoint_byte(2, 0, 1) + 1;
 
 /// What the blocks of a kind share.
 #[derive(Clone)]
@@ -41,10 +44,6 @@ struct Code {
 pub(super) struct Tables {
     kinds: Vec<Kind>,
     codes: Box<[Code; CODES]>,
-}
-
-fn layout(c: Control) -> Layout {
-    Layout::new(&c.fields(), ZERO)
 }
 
 impl Kind {
@@ -91,17 +90,17 @@ impl Kind {
             })),
             keep: Line(keep),
             copy: Line(copy),
-            low: Bits::new(layout(c).from.first_chunk().expect("the first half")),
+            low: Bits::new(&sources(&c.fields(), ZERO), 0),
         }
     }
 }
 
 impl Code {
     fn new(c: Control, kind: u16) -> Code {
-        let layout = layout(c);
+        let fields = c.fields();
         Code {
-            high: Bits::new(layout.from.last_chunk().expect("the second half")),
-            header: layout.header_words()[0],
+            high: Bits::new(&sources(&fields, ZERO), 1),
+            header: header(&fields)[0],
             kind,
             undefined: false,
         }
@@ -109,7 +108,7 @@ impl Code {
 
     fn undefined() -> Code {
         Code {
-            high: Bits::new(&[(ZERO as u8, 0); 64]),
+            high: Bits::new(&[(ZERO as u8, 0); 128], 0),
             header: 0,
             kind: 0,
             undefined: true,
@@ -119,7 +118,7 @@ impl Code {
 
 impl Tables {
     pub(super) fn new(controls: &[Option<Control>]) -> Tables {
-        let (kinds, codes) = super::by_kind(controls, Kind::new, Code::new, Code::undefined);
+        let (kinds, codes) = super::by_kind(controls, Kind::new, Code::new, Code::undefined());
         Tables { kinds, codes }
     }
 }

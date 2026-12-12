@@ -135,8 +135,14 @@ mod tests {
 
     #[test]
     fn a_step_undoes_the_encoder() {
-        for alphabet in 0..8 {
-            for q in 0..4 {
+        // Miri takes its time for every slot.
+        let (alphabets, steepness) = if cfg!(miri) {
+            (2..3, 1..2)
+        } else {
+            (0..8, 0..4)
+        };
+        for alphabet in alphabets {
+            for q in steepness.clone() {
                 let freq = frequencies(alphabet, q);
                 let model = Model::new(alphabet, freq).expect("a model");
                 // The slots in order, by the definition of the format.

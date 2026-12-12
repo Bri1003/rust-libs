@@ -8,33 +8,19 @@
 
 use std::{hint::black_box, time::Instant};
 
-use bcrans::{Format, Path, Request};
-use fast_bcpack::{encode, format::Mode};
+#[path = "../tests/common/mod.rs"]
+mod common;
 
-/// The encoder's tables, with the subset counts of the BC7 dictionary entries
-/// made to vary, as the tests do.
-fn table_bytes(seed: u64) -> Vec<u8> {
-    let mut bytes = encode::synthetic_tables(seed);
-    let first = bytes.len() - 255 * 116;
-    for k in 0..255 {
-        bytes[first + 116 * k] |= ((k as u8).wrapping_mul(7).wrapping_add(seed as u8) % 4) << 6;
-    }
-    bytes
-}
+use bcrans::{Path, Request};
+use common::{MODES, Pair, format, pair};
+use fast_bcpack::encode;
 
 /// Each chunk is timed on its own, and the best of these many times counts: what
 /// else the machine does then only adds to some of them.
 const ROUNDS: usize = 15;
 
 fn main() {
-    let bytes = table_bytes(1);
-    let (rank, dictionary) = encode::synthetic_bc2(1);
-    let theirs = fast_bcpack::Tables::parse(&bytes)
-        .and_then(|t| t.with_bc2(&rank, &dictionary))
-        .expect("their tables");
-    let ours = bcrans::Tables::parse(&bytes)
-        .and_then(|t| t.with_bc2(&rank, &dictionary))
-        .expect("our tables");
+    let Pair { theirs, ours } = pair(1);
     let paths: Vec<Path> = Path::all().collect();
     println!(
         "bcrans {}; megabytes of blocks a second, one thread: decode / decode_many",
@@ -45,18 +31,10 @@ fn main() {
     print!("\n| --- | ---: |");
     paths.iter().for_each(|_| print!(" ---: |"));
     println!();
-    for (mode, bc) in [
-        (Mode::Bc1, 1),
-        (Mode::Bc2, 2),
-        (Mode::Bc3, 3),
-        (Mode::Bc4, 4),
-        (Mode::Bc5, 5),
-        (Mode::Bc6h, 6),
-        (Mode::Bc7, 7),
-    ] {
-        let format = Format::try_from(bc).expect("a BC number");
+    for (mode, bc, block_bytes) in MODES {
+        let format = format(bc);
         let size = 256 << 10;
-        let blocks = size / format.block_bytes();
+        let blocks = size / block_bytes;
         // Even seeds: the encoder makes the same stream of an even seed and the
         // next, and two equal chunks together would stop at the same clocks.
         let chunks: Vec<Vec<u8>> = (0..8)

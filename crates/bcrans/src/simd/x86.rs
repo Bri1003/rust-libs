@@ -80,8 +80,14 @@ unsafe fn lookup_64<R: Ops>(v: R, table: &[u8; 64]) -> R {
             unreachable!("64 bytes are four times 16")
         };
         let odd = v.shift_left_halves::<3>();
-        let ab = odd.pick(R::splat_16(a).shuffle(v), R::splat_16(b).shuffle(v));
-        let cd = odd.pick(R::splat_16(c).shuffle(v), R::splat_16(d).shuffle(v));
+        let ab = odd.pick(
+            R::splat_16(a).shuffle_wrapping(v),
+            R::splat_16(b).shuffle_wrapping(v),
+        );
+        let cd = odd.pick(
+            R::splat_16(c).shuffle_wrapping(v),
+            R::splat_16(d).shuffle_wrapping(v),
+        );
         v.shift_left_halves::<2>().pick(ab, cd)
     }
 }
@@ -105,7 +111,8 @@ impl Ops for Xmm {
         equal_bytes => _mm_cmpeq_epi8,
         equal => _mm_cmpeq_epi16,
         greater => _mm_cmpgt_epi16,
-        shuffle => _mm_shuffle_epi8;
+        shuffle => _mm_shuffle_epi8,
+        shuffle_wrapping => _mm_shuffle_epi8;
         max(_mm_max_epu16) andnot(_mm_andnot_si128) blendv(_mm_blendv_epi8)
         maddubs(_mm_maddubs_epi16) slli(_mm_slli_epi16) srli(_mm_srli_epi16)
         bsrli(_mm_bsrli_si128) set1_epi8(_mm_set1_epi8) set1_epi16(_mm_set1_epi16)
@@ -193,6 +200,7 @@ impl<const VBMI: bool> Ops for Ymm<VBMI> {
         equal => _mm256_cmpeq_epi16,
         greater => _mm256_cmpgt_epi16,
         shuffle => _mm256_shuffle_epi8,
+        shuffle_wrapping => _mm256_shuffle_epi8,
         shift_left_words => _mm256_sllv_epi64,
         shift_right_words => _mm256_srlv_epi64;
         max(_mm256_max_epu16) andnot(_mm256_andnot_si256) blendv(_mm256_blendv_epi8)

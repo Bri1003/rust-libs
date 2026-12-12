@@ -5,9 +5,10 @@
 use super::{
     super::{
         Ring,
+        layout::{header, sources},
         pixels::{Anchors, Indices},
     },
-    Control, MODES, REGIONS, endpoint_byte,
+    Control, MODES, REGIONS, ZERO, endpoint_byte,
 };
 use crate::{
     format,
@@ -89,7 +90,7 @@ impl Mode {
             }))
         };
         let copies = c.copies();
-        let layout = c.layout();
+        let sources = sources(&c.fields(), ZERO);
         let mut copy = [0x80; 32];
         for k in 0..24 {
             copy[k] = (endpoint_byte(k / 8, copies[k / 8][k % 8 / 2].0) % 16 + k % 2) as u8;
@@ -101,10 +102,10 @@ impl Mode {
             copy: Bytes(copy),
             up: fields(&|c_, e| 1 << copies[c_][e].1),
             bits: std::array::from_fn(|k| {
-                Bits::new(layout.from[32 * k..][..32].try_into().expect("32 bits"))
+                Bits::new(sources[32 * k..][..32].try_into().expect("32 bits"))
             }),
             indices: Indices::new([bits, 0], [128 - 16 * bits, 0]),
-            header: layout.header_words()[0],
+            header: header(&c.fields())[0],
         }
     }
 }
@@ -113,7 +114,7 @@ impl Tables {
     pub(super) fn new() -> Tables {
         let region = |c: Control| Region {
             anchors: Anchors::new([c.index_bits(), 0], [c.anchors(), 0]),
-            header: c.layout().header_words()[1],
+            header: header(&c.fields())[1],
         };
         let partitions = (0..REGIONS).map(|partition| Control { mode: 0, partition });
         let none = Control {

@@ -36,11 +36,7 @@ mod wide;
 
 use modes::{BITS, OPS, PARTITIONS, PREFIX};
 
-use super::{
-    Ring,
-    layout::{Field, Layout},
-    pixels::index_byte,
-};
+use super::{Ring, layout::Field, pixels::index_byte};
 use crate::simd::Level;
 
 const MODES: usize = 14;
@@ -128,17 +124,13 @@ impl Control {
                 bits,
             }
         }));
-        let bits = self.index_bits();
+        let (bits, anchors) = (self.index_bits(), self.anchors());
         fields.extend((0..16).map(|pixel| Field::State {
             byte: index_byte(0, pixel),
             from: 8 - bits,
-            bits: bits - u32::from(self.anchors() >> pixel & 1),
+            bits: bits - u32::from(anchors >> pixel & 1),
         }));
         fields
-    }
-
-    fn layout(self) -> Layout {
-        Layout::new(&self.fields(), ZERO)
     }
 
     /// What the two halves of each channel are, for the state a block leaves: the
@@ -304,7 +296,7 @@ mod tests {
             let t = Tables::new(
                 dictionary(|k| Ok(state(&entries[k].endpoints, &entries[k].indices))).unwrap(),
             );
-            let mut records: Vec<[[u8; 16]; 2]> = (0..if cfg!(miri) { 500 } else { 5000 })
+            let mut records: Vec<[[u8; 16]; 2]> = (0..if cfg!(miri) { 40 } else { 5000 })
                 .map(|_| [0, 1].map(|_| std::array::from_fn(|_| r.next() as u8)))
                 .collect();
             for (k, [e, o]) in records.iter_mut().enumerate() {

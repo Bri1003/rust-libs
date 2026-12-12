@@ -7,10 +7,10 @@
 use super::{
     super::{
         Ring, halves,
-        layout::{Field, Layout},
+        layout::{Field, header},
         pixels::{Anchors, Indices, Symbols, index_byte, ones, place, symbols},
     },
-    CODES, Control, INDEX_BITS, ZERO, control_code, endpoint_byte, endpoint_symbol,
+    CODES, Control, INDEX_BITS, control_code, endpoint_byte, endpoint_symbol,
 };
 use crate::{
     format,
@@ -177,7 +177,7 @@ impl Code {
                 INDEX_BITS[usize::from(c.mode)].map(u32::from),
                 [c.anchors(), 1],
             ),
-            header: Layout::new(&c.fields(), ZERO).header_words(),
+            header: header(&c.fields()),
             kind,
             undefined: false,
         }
@@ -186,7 +186,7 @@ impl Code {
 
 impl Tables {
     pub(super) fn new(controls: &[Option<Control>]) -> Tables {
-        let (kinds, codes) = super::by_kind(controls, Kind::new, Code::new, || Code::UNDEFINED);
+        let (kinds, codes) = super::by_kind(controls, Kind::new, Code::new, Code::UNDEFINED);
         Tables { kinds, codes }
     }
 

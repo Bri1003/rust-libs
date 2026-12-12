@@ -26,11 +26,12 @@ pub(super) struct Bits {
 }
 
 impl Bits {
-    /// From the byte and the bit of each.
-    pub(super) fn new(from: &[(u8, u8); 64]) -> Bits {
+    /// Those of a half of a block, from all of its [`super::layout::sources`].
+    pub(super) fn new(sources: &[(u8, u8); 128], half: usize) -> Bits {
+        let of = &sources[64 * half..];
         Bits {
-            byte: Line(from.map(|(byte, _)| byte)),
-            bit: Line(std::array::from_fn(|k| (k % 8 * 8) as u8 + from[k].1)),
+            byte: Line(std::array::from_fn(|k| of[k].0)),
+            bit: Line(std::array::from_fn(|k| (k % 8 * 8) as u8 + of[k].1)),
         }
     }
 

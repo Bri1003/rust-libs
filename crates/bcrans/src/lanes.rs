@@ -378,7 +378,8 @@ impl<const C: usize> Lanes<C> {
     }
 
     /// One clock of every lane of chunk `c`. Tells whether anything happened:
-    /// if nothing did, nothing ever will.
+    /// if nothing did, nothing ever will. A lane that fails does not stop the
+    /// others, as it does not in a run.
     pub(crate) fn clock(
         &mut self,
         c: usize,
@@ -389,6 +390,7 @@ impl<const C: usize> Lanes<C> {
         let shift = 16 * c;
         let mut served = 0;
         let mut changed = false;
+        let mut failed = None;
         let valid = self.valid >> shift & 0xFFFF;
         for j in (0..16).filter(|j| valid >> j & 1 != 0) {
             let bit = 1u32 << (shift + j);
@@ -417,7 +419,10 @@ impl<const C: usize> Lanes<C> {
                 changed = true;
             }
             if (self.payload | self.draining) & bit != 0 {
-                changed |= self.decode(c, j, models)?;
+                match self.decode(c, j, models) {
+                    Ok(any) => changed |= any,
+                    Err(e) => failed = failed.or(Some(e)),
+                }
             } else if let Some(b) = byte {
                 self.ib[c][j] = 0;
                 self.fed &= !bit;
@@ -433,7 +438,10 @@ impl<const C: usize> Lanes<C> {
             self.slots &= !half;
             self.chunks[c].element += 1;
         }
-        Ok(changed | released)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(changed | released),
+        }
     }
 
     /// Lane `j`, out of its header and not waiting, renormalises its state and

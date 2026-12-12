@@ -6,9 +6,10 @@ use core::arch::x86_64::*;
 use super::{
     super::{
         avx512::{Bits, Line, matrix},
+        layout::{header, sources},
         pixels::{index_byte, index_residual, index_symbol},
     },
-    Control, MODES, REGIONS, endpoint_byte,
+    Control, MODES, REGIONS, ZERO, endpoint_byte,
 };
 use crate::format;
 
@@ -57,7 +58,7 @@ impl Mode {
         for (k, byte) in copy.iter_mut().enumerate().take(24) {
             *byte = (endpoint_byte(k / 8, copies[k / 8][k % 8 / 2].0) % 16 + k % 2) as u8;
         }
-        let layout = c.layout();
+        let fields = c.fields();
         Mode {
             align: halves(|ch, e| 16 - c.endpoint_bits(ch, e) as u16, 4 - bits as u16),
             keep: halves(
@@ -66,8 +67,8 @@ impl Mode {
             ),
             copy: Line(copy),
             up: halves(|ch, e| copies[ch][e].1 as u16, 0),
-            low: Bits::new(layout.from.first_chunk().expect("the first half")),
-            header: layout.header_words()[0],
+            low: Bits::new(&sources(&fields, ZERO), 0),
+            header: header(&fields)[0],
         }
     }
 }
@@ -156,10 +157,10 @@ impl Tables {
             modes: (0..MODES).map(Mode::new).collect(),
             codes: controls
                 .map(|c| {
-                    let layout = c.layout();
+                    let fields = c.fields();
                     Code {
-                        high: Bits::new(layout.from.last_chunk().expect("the second half")),
-                        header: layout.header_words()[1],
+                        high: Bits::new(&sources(&fields, ZERO), 1),
+                        header: header(&fields)[1],
                     }
                 })
                 .collect(),
