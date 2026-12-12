@@ -15,7 +15,7 @@ tag.
 ```toml
 [dependencies]
 hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.3.1" }
-bcrans = { git = "https://github.com/Bri1003/rust-libs", tag = "bcrans-v0.1.0" }
+bcrans = { git = "https://github.com/Bri1003/rust-libs", tag = "bcrans-v0.2.0" }
 ```
 
 Each crate is versioned on its own; its tags are named
