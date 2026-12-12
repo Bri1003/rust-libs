@@ -453,7 +453,7 @@ pub(crate) fn assemble(rec: &Records, t: &Tables, out: &mut [u8]) {
         ring[255 - k] = *st;
     }
     let zero = State::default();
-    for (i, block) in out.chunks_exact_mut(16).enumerate() {
+    for (i, block) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
         let (er, xr) = format::references(
             format::interleave(even[0], odd[0]),
@@ -576,7 +576,7 @@ mod reference {
             ring[255 - k] = *st;
         }
         let zero = State::default();
-        for (i, block) in out.chunks_exact_mut(16).enumerate() {
+        for (i, block) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let (even, odd) = (rec.element(2 * i), rec.element(2 * i + 1));
             let eo = |lane: usize, h: usize| if h == 0 { even[lane] } else { odd[lane] };
             let (er, xr) = format::references(
@@ -601,7 +601,7 @@ mod reference {
                 ..State::default()
             };
             let common = subsets.min(usize::from(e.subsets));
-            for row in 0..subsets {
+            for (row, ep) in st.ep.iter_mut().enumerate().take(subsets) {
                 let from = if row < common { row } else { 0 };
                 for (ch, &p) in prec.iter().enumerate() {
                     if p == 0 {
@@ -614,7 +614,7 @@ mod reference {
                         let base = e.ep[from][col] & (0xFF << shift);
                         let res =
                             lane.map_or(0, |lane| (format::unzigzag(eo(lane, end)) << shift) as u8);
-                        st.ep[row][col] = base.wrapping_add(res);
+                        ep[col] = base.wrapping_add(res);
                     }
                 }
             }
@@ -699,9 +699,9 @@ mod reference {
         let bits = INDEX_BITS[usize::from(c.mode)];
         let mut set = |s: usize| {
             let b = u32::from(bits[s]);
-            for p in 0..16 {
+            for (p, &index) in st.ix[s].iter().enumerate() {
                 let anchor = u32::from(anchors >> p & 1);
-                w.put(u32::from(st.ix[s][p] >> (4 - b)), b - anchor);
+                w.put(u32::from(index >> (4 - b)), b - anchor);
             }
         };
         match mode {

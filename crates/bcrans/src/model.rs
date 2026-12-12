@@ -72,12 +72,10 @@ impl Model {
     #[cfg(test)]
     pub(crate) fn inverse(&self, cf: u16) -> u8 {
         let cf = u32::from(cf);
-        let mut seg = 0;
-        for k in 1..self.segments {
-            if cf >= self.base[k] {
-                seg = k;
-            }
-        }
+        let seg = (1..self.segments)
+            .rev()
+            .find(|&k| cf >= self.base[k])
+            .unwrap_or(0);
         let start = if seg == 0 { 0 } else { 1u32 << (seg - 1) };
         (start + (cf - self.base[seg]) / u32::from(self.freq[seg])) as u8
     }
