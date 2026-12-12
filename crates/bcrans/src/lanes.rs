@@ -85,8 +85,8 @@ pub(crate) struct Lanes<const C: usize> {
     count: Columns<C>,
     rows: Rows<C>,
     /// The lanes whose input buffer is full, those that hold a symbol, and
-    /// those whose slot of the symbol vector is full. A lane that the format or
-    /// `C` does not have is in the last two, and so waits forever.
+    /// those whose slot of the symbol vector is full. A lane that is not there,
+    /// for the format, the chunk or `C`, is in the last two, and so waits forever.
     fed: u32,
     holding: u32,
     slots: u32,
@@ -132,7 +132,7 @@ fn legal_end_state(x: u32) -> bool {
 }
 
 impl<const C: usize> Lanes<C> {
-    /// No chunk: every lane is done.
+    /// No chunk.
     pub(crate) fn new(level: Level) -> Lanes<C> {
         let none = [[0; 16]; C];
         Lanes {
@@ -140,7 +140,7 @@ impl<const C: usize> Lanes<C> {
             xl: none,
             ib: none,
             sym: none,
-            count: none,
+            count: [[1; 16]; C],
             rows: Rows {
                 past: [none; 8],
                 base: [none; 9],
@@ -148,13 +148,13 @@ impl<const C: usize> Lanes<C> {
                 magic: [none; 9],
             },
             fed: 0,
-            holding: !0 ^ !0 >> (32 - 16 * C),
-            slots: !0 ^ !0 >> (32 - 16 * C),
-            valid: !0 >> (32 - 16 * C),
+            holding: !0,
+            slots: !0,
+            valid: 0,
             headers: 0,
             payload: 0,
             draining: 0,
-            done: !0 >> (32 - 16 * C),
+            done: 0,
             bias: match level {
                 #[cfg(target_arch = "x86_64")]
                 Level::Avx512 => 0,
@@ -196,22 +196,10 @@ impl<const C: usize> Lanes<C> {
         self.chunks[c] = chunk;
     }
 
-    /// Takes chunk `c` away: its lanes are done, and no run stops for them.
+    /// Takes chunk `c` away: what is left is a chunk without lanes, for which no
+    /// run stops.
     pub(crate) fn remove(&mut self, c: usize) {
-        let half = 0xFFFF << (16 * c);
-        for set in [
-            &mut self.fed,
-            &mut self.holding,
-            &mut self.slots,
-            &mut self.headers,
-            &mut self.payload,
-            &mut self.draining,
-        ] {
-            *set &= !half;
-        }
-        self.valid |= half;
-        self.done |= half;
-        self.chunks[c] = Chunk::default();
+        self.start(c, &[], 0);
     }
 
     /// Bytes of its stream chunk `c` was served.
@@ -516,6 +504,10 @@ mod tests {
         let mut l = Lanes::new(level);
         let mut records = [[[0; 16]; 64]; C];
         for (c, records) in records.iter_mut().enumerate() {
+            // A place without a chunk.
+            if c == 1 && r.one_in(4) {
+                continue;
+            }
             let lanes = 12 + r.next() as usize % 5;
             l.start(c, &[7; 16][..lanes], 1000);
             for (j, first) in records[0][..lanes].iter_mut().enumerate() {
@@ -585,7 +577,7 @@ mod tests {
                 let buffers = [&mut records_a, &mut records_b].map(|records| {
                     records
                         .each_mut()
-                        .map(|records| Some((&stream[..], &mut records[..])))
+                        .map(|records| (&stream[..], &mut records[..]))
                 });
                 let events = Width::run(level, [&mut a, &mut b], buffers, 1);
                 for (l, records, want, wanted, events) in [
@@ -594,6 +586,10 @@ mod tests {
                 ] {
                     let mut all = true;
                     for c in 0..C {
+                        if want.valid >> (16 * c) & 0xFFFF == 0 {
+                            l.chunks[c] = Chunk::default();
+                            continue;
+                        }
                         let end = l.settle(c, (events >> (16 * c)) as u16, &models);
                         let clock = want.clock(c, &stream, &mut wanted[c], &models);
                         assert_eq!(end, clock.map(drop), "{level:?}");

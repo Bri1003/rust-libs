@@ -5,24 +5,37 @@ use super::{Half, Ops};
 /// 16 bytes without any instruction of the CPU's own: what the others are held
 /// to, and what runs where there are none.
 #[derive(Clone, Copy)]
-pub(super) struct Plain([u8; 16]);
+pub(super) struct Plain([u64; 2]);
 
 impl Plain {
     #[inline(always)]
+    fn of_bytes(v: [u8; 16]) -> Self {
+        // SAFETY: both are 16 bytes, of which any are a value.
+        Plain(unsafe { transmute::<[u8; 16], [u64; 2]>(v) }.map(u64::from_le))
+    }
+
+    #[inline(always)]
+    fn to_bytes(self) -> [u8; 16] {
+        // SAFETY: as above.
+        unsafe { transmute::<[u64; 2], [u8; 16]>(self.0.map(u64::to_le)) }
+    }
+
+    #[inline(always)]
     fn bytes(self, b: Self, f: impl Fn(u8, u8) -> u8) -> Self {
-        Plain(from_fn(|k| f(self.0[k], b.0[k])))
+        let (a, b) = (self.to_bytes(), b.to_bytes());
+        Self::of_bytes(from_fn(|k| f(a[k], b[k])))
     }
 
     #[inline(always)]
     fn to_halves(self) -> [u16; 8] {
-        // SAFETY: both are 16 bytes, of which any are a value.
-        unsafe { transmute::<[u8; 16], [u16; 8]>(self.0) }.map(u16::from_le)
+        // SAFETY: as above.
+        unsafe { transmute::<[u64; 2], [u16; 8]>(self.0.map(u64::to_le)) }.map(u16::from_le)
     }
 
     #[inline(always)]
     fn of_halves(v: [u16; 8]) -> Self {
         // SAFETY: as above.
-        Plain(unsafe { transmute::<[u16; 8], [u8; 16]>(v.map(u16::to_le)) })
+        Plain(unsafe { transmute::<[u16; 8], [u64; 2]>(v.map(u16::to_le)) }.map(u64::from_le))
     }
 
     #[inline(always)]
@@ -32,17 +45,8 @@ impl Plain {
     }
 
     #[inline(always)]
-    fn to_words(self) -> [u64; 2] {
-        // SAFETY: as above.
-        unsafe { transmute::<[u8; 16], [u64; 2]>(self.0) }.map(u64::from_le)
-    }
-
-    #[inline(always)]
-    fn each_word(self, b: Self, f: impl Fn(u64, u64) -> u64) -> Self {
-        let (a, b) = (self.to_words(), b.to_words());
-        let v = [f(a[0], b[0]), f(a[1], b[1])].map(u64::to_le);
-        // SAFETY: as above.
-        Plain(unsafe { transmute::<[u64; 2], [u8; 16]>(v) })
+    fn words_with(self, b: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Plain([f(self.0[0], b.0[0]), f(self.0[1], b.0[1])])
     }
 }
 
@@ -53,7 +57,7 @@ fn mask(condition: bool) -> u16 {
 impl Ops for Plain {
     #[inline(always)]
     unsafe fn splat(v: u8) -> Self {
-        Plain([v; 16])
+        Self::of_bytes([v; 16])
     }
     #[inline(always)]
     unsafe fn splat_halves(v: u16) -> Self {
@@ -61,27 +65,27 @@ impl Ops for Plain {
     }
     #[inline(always)]
     unsafe fn splat_word(v: [u8; 8]) -> Self {
-        Plain(from_fn(|k| v[k % 8]))
+        Plain([u64::from_le_bytes(v); 2])
     }
     #[inline(always)]
     unsafe fn splat_16(v: &[u8; 16]) -> Self {
-        Plain(*v)
+        Self::of_bytes(*v)
     }
     #[inline(always)]
     unsafe fn and(self, b: Self) -> Self {
-        self.bytes(b, |a, b| a & b)
+        self.words_with(b, |a, b| a & b)
     }
     #[inline(always)]
     unsafe fn or(self, b: Self) -> Self {
-        self.bytes(b, |a, b| a | b)
+        self.words_with(b, |a, b| a | b)
     }
     #[inline(always)]
     unsafe fn xor(self, b: Self) -> Self {
-        self.bytes(b, |a, b| a ^ b)
+        self.words_with(b, |a, b| a ^ b)
     }
     #[inline(always)]
     unsafe fn except(self, b: Self) -> Self {
-        self.bytes(b, |a, b| a & !b)
+        self.words_with(b, |a, b| a & !b)
     }
     #[inline(always)]
     unsafe fn pick(self, a: Self, b: Self) -> Self {
@@ -105,7 +109,7 @@ impl Ops for Plain {
     }
     #[inline(always)]
     unsafe fn add_words(self, b: Self) -> Self {
-        self.each_word(b, u64::wrapping_add)
+        self.words_with(b, u64::wrapping_add)
     }
     #[inline(always)]
     unsafe fn mul_low(self, b: Self) -> Self {
@@ -117,7 +121,7 @@ impl Ops for Plain {
     }
     #[inline(always)]
     unsafe fn mul_words(self, b: Self) -> Self {
-        self.each_word(b, |a, b| (a & 0xFFFF_FFFF) * (b & 0xFFFF_FFFF))
+        self.words_with(b, |a, b| (a & 0xFFFF_FFFF) * (b & 0xFFFF_FFFF))
     }
     #[inline(always)]
     unsafe fn join_bytes(self, by: Self) -> Self {
@@ -133,7 +137,7 @@ impl Ops for Plain {
             let of = |i: usize| u32::from(a[i]) * u32::from(by[i]);
             of(2 * k) + of(2 * k + 1)
         });
-        Plain(from_fn(|k| sums[k / 4].to_le_bytes()[k % 4]))
+        Plain([0, 2].map(|k| u64::from(sums[k]) | u64::from(sums[k + 1]) << 32))
     }
     #[inline(always)]
     unsafe fn min(self, b: Self) -> Self {
@@ -165,33 +169,32 @@ impl Ops for Plain {
     }
     #[inline(always)]
     unsafe fn shift_left_words(self, by: Self) -> Self {
-        self.each_word(by, |a, by| a.unbounded_shl(by as u32))
+        self.words_with(by, |a, by| a.unbounded_shl(by as u32))
     }
     #[inline(always)]
     unsafe fn shift_right_words(self, by: Self) -> Self {
-        self.each_word(by, |a, by| a.unbounded_shr(by as u32))
+        self.words_with(by, |a, by| a.unbounded_shr(by as u32))
     }
     #[inline(always)]
     unsafe fn shuffle(self, at: Self) -> Self {
-        Plain(at.0.map(|k| match k {
-            0x80.. => 0,
-            k => self.0[usize::from(k)],
-        }))
+        debug_assert!(at.to_bytes().iter().all(|k| !(16..0x80).contains(k)));
+        // SAFETY: the caller's.
+        unsafe { self.shuffle_wrapping(at) }
     }
     #[inline(always)]
     unsafe fn shuffle_wrapping(self, at: Self) -> Self {
-        Plain(at.0.map(|k| match k {
-            0x80.. => 0,
-            k => self.0[usize::from(k & 15)],
-        }))
+        // Without a branch on the top bit.
+        let bytes = self.to_bytes();
+        let top = |k: u8| (k.cast_signed() >> 7).cast_unsigned();
+        Self::of_bytes(at.to_bytes().map(|k| bytes[usize::from(k & 15)] & !top(k)))
     }
     #[inline(always)]
     unsafe fn second_words(self) -> Self {
-        Plain(from_fn(|k| if k < 8 { self.0[k + 8] } else { 0 }))
+        Plain([self.0[1], 0])
     }
     #[inline(always)]
     unsafe fn lookup_64(self, table: &[u8; 64]) -> Self {
-        Plain(self.0.map(|k| table[usize::from(k & 63)]))
+        Self::of_bytes(self.to_bytes().map(|k| table[usize::from(k & 63)]))
     }
 }
 
@@ -199,30 +202,27 @@ impl Half for Plain {
     #[inline(always)]
     unsafe fn load(a: *const u8) -> Self {
         // SAFETY: the caller's.
-        unsafe { Plain(a.cast::<[u8; 16]>().read()) }
+        Self::of_bytes(unsafe { a.cast::<[u8; 16]>().read() })
     }
     #[inline(always)]
     unsafe fn store(self, a: *mut u8) {
         // SAFETY: the caller's.
-        unsafe { a.cast::<[u8; 16]>().write(self.0) }
+        unsafe { a.cast::<[u8; 16]>().write(self.to_bytes()) }
     }
     #[inline(always)]
     unsafe fn words(self) -> [u64; 2] {
-        self.to_words()
+        self.0
     }
     #[inline(always)]
     unsafe fn is_zero(self) -> bool {
-        self.0 == [0; 16]
+        self.0 == [0; 2]
     }
     #[inline(always)]
     unsafe fn narrow(self, high: Self) -> Self {
-        Plain(from_fn(|k| {
-            if k < 8 {
-                self.0[2 * k]
-            } else {
-                high.0[2 * k - 16]
-            }
-        }))
+        let (low, high) = (self.to_bytes(), high.to_bytes());
+        Self::of_bytes(from_fn(
+            |k| if k < 8 { low[2 * k] } else { high[2 * k - 16] },
+        ))
     }
     #[inline(always)]
     unsafe fn set(self, high: Self) -> u32 {
@@ -231,6 +231,7 @@ impl Half for Plain {
     }
     #[inline(always)]
     unsafe fn tops(self) -> u32 {
-        (0..16).fold(0, |acc, k| acc | u32::from(self.0[k] >> 7) << k)
+        let bytes = self.to_bytes();
+        (0..16).fold(0, |acc, k| acc | u32::from(bytes[k] >> 7) << k)
     }
 }

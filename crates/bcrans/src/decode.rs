@@ -2,6 +2,8 @@
 //! small buffer of records, and the blocks are rebuilt from it while it is in
 //! the first level of cache.
 
+use std::cmp::Reverse;
+
 use crate::{
     Request,
     error::Error,
@@ -22,9 +24,15 @@ pub(crate) fn decode_all(
     tables: &Tables,
     done: impl FnMut(usize, Result<usize, Error>),
 ) {
+    let requests = requests.iter_mut().enumerate();
     if requests.len() <= 1 || level == Level::Portable {
         return Crew::<1, 1>::new(level).decode(requests, tables, done);
     }
+    // The longest first: the short ones fill the places beside them, and none is
+    // left to run long after the others.
+    let mut requests: Vec<_> = requests.collect();
+    requests.sort_by_key(|(_, request)| Reverse(request.chunk.len()));
+    let requests = requests.into_iter();
     #[cfg(target_arch = "x86_64")]
     if level == Level::Avx512 {
         return Crew::<2, 2>::new(level).decode(requests, tables, done);
@@ -74,13 +82,12 @@ where
         }
     }
 
-    fn decode(
+    fn decode<'b: 'a>(
         &mut self,
-        requests: &'a mut [Request<'_>],
+        mut waiting: impl Iterator<Item = (usize, &'a mut Request<'b>)>,
         tables: &'a Tables,
         mut done: impl FnMut(usize, Result<usize, Error>),
     ) {
-        let mut waiting = requests.iter_mut().enumerate();
         loop {
             // Every place gets a chunk whose lanes a run can step, while there
             // are any.
@@ -138,21 +145,22 @@ where
             let mut windows = self.windows.each_mut();
             let jobs = &self.jobs;
             let mut n = 0;
-            let mut buffers = windows.each_mut().map(|windows| {
+            let buffers = windows.each_mut().map(|windows| {
                 n += 1;
                 let mut c = 0;
                 windows.each_mut().map(|window| {
                     c += 1;
-                    let job = jobs[n - 1][c - 1].as_ref()?;
-                    Some((job.stream, &mut window[..]))
+                    let stream = jobs[n - 1][c - 1]
+                        .as_ref()
+                        .map_or(&[][..], |job| job.stream);
+                    (stream, &mut window[..])
                 })
             });
             let mut events = [0; N];
             if live == [true; N] {
                 events = Width::run(self.level, self.lanes.each_mut(), buffers, clocks);
             } else {
-                for n in (0..N).filter(|&n| live[n]) {
-                    let buffers = std::mem::replace(&mut buffers[n], std::array::from_fn(|_| None));
+                for (n, buffers) in buffers.into_iter().enumerate().filter(|&(n, _)| live[n]) {
                     [events[n]] = Width::run(self.level, [&mut self.lanes[n]], [buffers], clocks);
                 }
             }

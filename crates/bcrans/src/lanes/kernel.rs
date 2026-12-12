@@ -18,6 +18,8 @@
 //! several chunks in one loop, each filling what the others wait for: two in a
 //! register where one is wide enough, and several registers one after another.
 
+use std::ptr;
+
 #[cfg(target_arch = "x86_64")]
 use super::avx512::Avx512;
 use super::{
@@ -26,9 +28,9 @@ use super::{
 };
 use crate::simd::{Level, Task, Wide};
 
-/// The streams and the records of the chunks of a [`Lanes`]: `None` for a
-/// chunk that is not there.
-pub(crate) type Buffers<'a, const C: usize> = [Option<(&'a [u8], &'a mut [[u8; 16]])>; C];
+/// The streams and the records of the chunks of a [`Lanes`]. Where there is no
+/// chunk the stream is empty, and the records are written over.
+pub(crate) type Buffers<'a, const C: usize> = [(&'a [u8], &'a mut [[u8; 16]]); C];
 
 /// The same as the clock takes them.
 type Pointers<const C: usize> = ([*const u8; C], [*mut [u8; 16]; C]);
@@ -421,28 +423,25 @@ pub(crate) trait Width<const C: usize>: Sized {
 }
 
 impl<'a, const C: usize, const N: usize> Run<'a, C, N> {
-    /// Checks that every chunk has room for `clocks`. One that is not there has
-    /// `nowhere`: its lanes ask for no byte and end no element, so a run reads
-    /// and writes only there.
-    fn new(
-        groups: [&'a mut Lanes<C>; N],
-        buffers: [Buffers<'_, C>; N],
-        clocks: usize,
-        nowhere: &mut [u8; 16],
-    ) -> Self {
-        let nowhere: *mut [u8; 16] = nowhere;
-        let none = ([nowhere.cast::<u8>().cast_const(); C], [nowhere; C]);
-        let mut pointers = [none; N];
+    /// Checks that every chunk has room for `clocks`. Where there is none, the
+    /// lanes ask for no byte, and the clock takes them for a whole element every
+    /// time.
+    fn new(groups: [&'a mut Lanes<C>; N], buffers: [Buffers<'_, C>; N], clocks: usize) -> Self {
+        let mut pointers = [([ptr::null(); C], [ptr::null_mut(); C]); N];
         for (n, buffers) in buffers.into_iter().enumerate() {
-            for (c, buffer) in buffers.into_iter().enumerate() {
-                if let Some((stream, records)) = buffer {
-                    let room = groups[n].room(c, stream, records.len());
+            for (c, (stream, records)) in buffers.into_iter().enumerate() {
+                let l = &mut *groups[n];
+                let start = records.as_mut_ptr();
+                pointers[n].1[c] = start;
+                if l.valid >> (16 * c) & 0xFFFF != 0 {
+                    let room = l.room(c, stream, records.len());
                     assert!(clocks <= room, "a run has its room");
                     pointers[n].0[c] = stream.as_ptr();
-                    pointers[n].1[c] = records.as_mut_ptr();
                 } else {
-                    let half = 0xFFFF << (16 * c);
-                    assert!(groups[n].done & half == half, "the buffers of every chunk");
+                    assert!(clocks < records.len(), "a run has its room");
+                    l.chunks[c].element = 0;
+                    // The feeder looks at its window whoever asks.
+                    pointers[n].0[c] = start.cast::<u8>().cast_const();
                 }
             }
         }
@@ -466,12 +465,11 @@ impl Width<1> for Lanes<1> {
         if level == Level::Portable {
             let mut buffers = buffers.into_iter();
             return groups.map(|l| match buffers.next() {
-                Some([Some((stream, records))]) => plain::run(l, stream, records, clocks),
-                _ => 0,
+                Some([(stream, records)]) => plain::run(l, stream, records, clocks),
+                None => 0,
             });
         }
-        let mut nowhere = [0; 16];
-        let run = Run::new(groups, buffers, clocks, &mut nowhere);
+        let run = Run::new(groups, buffers, clocks);
         match level {
             #[cfg(target_arch = "x86_64")]
             // SAFETY: a level is only made where the CPU has its instructions,
@@ -491,8 +489,7 @@ impl Width<2> for Lanes<2> {
         clocks: usize,
     ) -> [u32; N] {
         assert_eq!(level, Level::Avx512, "two chunks take a 512-bit register");
-        let mut nowhere = [0; 16];
-        let run = Run::new(groups, buffers, clocks, &mut nowhere);
+        let run = Run::new(groups, buffers, clocks);
         // SAFETY: as for one chunk.
         unsafe { run_avx512(run) }
     }
