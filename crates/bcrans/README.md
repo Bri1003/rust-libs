@@ -71,28 +71,27 @@ blocks a second, median of five; a Zen 5 desktop CPU, AVX-512 path):
 
 | Format | fast-bcpack 0.1.2 | `decode` | `decode_many` |
 | --- | ---: | ---: | ---: |
-| BC1 | 382 | 353 | 457 |
-| BC2 | 379 | 348 | 451 |
-| BC3 | 370 | 357 | 445 |
-| BC4 | 383 | 372 | 476 |
-| BC5 | 337 | 371 | 392 |
-| BC6H | 215 | 204 | 242 |
-| BC7 | 162 | 162 | 186 |
+| BC1 | 386 | 438 | 552 |
+| BC2 | 376 | 487 | 608 |
+| BC3 | 375 | 446 | 555 |
+| BC4 | 378 | 460 | 572 |
+| BC5 | 395 | 497 | 632 |
+| BC6H | 221 | 258 | 291 |
+| BC7 | 168 | 203 | 227 |
 
 The symbols of these streams are random, which real textures' are not: a real
 stream is smaller and decodes faster, and the figures are for comparing the
 columns. On a corpus of real streams, on the same CPU and one thread, the speed
-of this crate over fast-bcpack's, by path:
+of this crate over fast-bcpack's, by path (the lower of two runs):
 
 | Path | BC1 | BC3 | BC5 | BC6H | BC7 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| AVX-512, `decode` | 1.04 | 1.11 | 1.15 | 1.02 | 1.19 |
-| AVX-512, `decode_many` | 1.21 | 1.06 | 1.35 | 1.04 | 1.22 |
-| AVX2 | 0.77 | 0.82 | 0.76 | 0.80 | 0.93 |
-| scalar (against its scalar path) | 0.76 | | 0.97 | 0.85 | 0.89 |
+| AVX-512, `decode` | 1.14 | 1.15 | 1.23 | 1.21 | 1.41 |
+| AVX-512, `decode_many` | 1.47 | 1.51 | 1.62 | 1.47 | 1.50 |
+| AVX2 | 1.04 | 1.07 | 1.11 | 1.10 | 1.34 |
+| scalar (against its scalar path) | 1.14 | 1.43 | 1.31 | 1.28 | 1.25 |
 
-Without AVX-512 this crate is slower than fast-bcpack, on BC7 less so, and its
-scalar path is as slow on BC1.
+fast-bcpack has no AVX-512 path: the first two rows are against its AVX2 one.
 
 ## Tests
 
@@ -114,8 +113,9 @@ of the format's tables.
 See [NOTICE](NOTICE): silicon-rans (Microsoft) for the lane decoder, bcpack-rs
 (Ahmet Dedeler) for the description of the format, and
 [fast-bcpack](https://github.com/SergeAx/fast-bcpack) (Sergey Aksenov), from
-which the BC2 and BC6H reconstruction is ported (those files keep its header) and
-whose encoder and decoder the tests and the benchmark are held against.
+which the BC2 and BC6H reconstruction is ported and the kernels' symbol search and
+state update are adapted (those files keep its header), and whose encoder and
+decoder the tests and the benchmark are held against.
 
 ## License
 

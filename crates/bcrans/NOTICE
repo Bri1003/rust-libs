@@ -77,10 +77,13 @@ repository). It owes the following to the work of others.
 
    The BC2 and BC6H reconstruction in src/bc2.rs, src/bc6h.rs and
    src/bc6h_layout.rs is ported from fast-bcpack 0.1.2, adapted to the records
-   of bcrans' lane decoder; those files keep fast-bcpack's header. The rest of
-   bcrans is not derived from its code. fast-bcpack is also a development
-   dependency: the tests and the benchmark use its synthetic-stream encoder,
-   and check that bcrans decodes what it decodes, byte for byte.
+   of bcrans' lane decoder. From its AVX2 decoder (src/rans/avx2.rs) come the
+   symbol search by segments, with its tables (`Segments` in src/model.rs),
+   and the update of a lane's state in the clock that makes its symbol, which
+   the kernels in src/engine share. The files ported, and src/engine/avx2.rs,
+   keep fast-bcpack's header. fast-bcpack is also a development dependency: the
+   tests and the benchmark use its synthetic-stream encoder, and check that
+   bcrans decodes what it decodes, byte for byte.
 
    fast-bcpack takes the following from others, and so does bcrans through it:
 

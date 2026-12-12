@@ -27,10 +27,7 @@ mod plain;
 
 use crate::{Path, error::Error, model::ModelSet};
 
-use lanes::Lanes;
-
-/// What a machine has moved: position, slots, and the sums of the counters.
-type Progress = (usize, u32, u32, u32, u32);
+use lanes::{Lanes, Stop};
 
 /// What the lanes are run in once they are in step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,83 +273,93 @@ impl<'a> Machine<'a> {
         released
     }
 
-    /// Whether a kernel may take over: every lane is in PROC, with payload to
-    /// read, or in DRAIN.
-    fn burst_ready(&self) -> bool {
-        let lanes = self.ctrl.0[..self.n].iter().zip(&self.in_rem.0);
-        lanes.into_iter().all(|(&ctrl, &in_rem)| match ctrl {
-            PROC => in_rem > 0,
-            DRAIN => true,
-            _ => false,
-        })
-    }
-
-    /// The lanes' hand-over to a kernel, if they are fit for one: the lanes,
-    /// and what the machine had moved before.
-    fn burst_begin(&mut self, rec: &[u8]) -> Option<(Lanes, Progress)> {
-        if !self.burst_ready() {
-            return None;
-        }
-        let before = self.progress();
-        Lanes::enter(self, rec).map(|lanes| (lanes, before))
-    }
-
-    fn progress(&self) -> Progress {
-        let sum = |r: &Row| r.0[..self.n].iter().fold(0u32, |a, &v| a.wrapping_add(v));
-        (
-            self.pos,
-            self.slots,
-            sum(&self.in_rem),
-            sum(&self.out_rem),
-            sum(&self.written),
-        )
-    }
-
     /// The kernel of the machine's level on its lanes.
-    fn kernel(&self, lanes: &mut Lanes, rec: &mut [u8]) -> (usize, u32) {
+    fn kernel(&self, lanes: &mut Lanes, rec: &mut [u8]) -> Stop {
         match self.level {
             // SAFETY: the level is only Avx512 where the CPU has what the
-            // kernel enables, and the lanes are in PROC or DRAIN.
+            // kernel enables.
             #[cfg(target_arch = "x86_64")]
             Level::Avx512 => unsafe { avx512::run(lanes, &self.rows, self.stream, rec) },
             // SAFETY: as above, for AVX2 and POPCNT.
             #[cfg(target_arch = "x86_64")]
             Level::Avx2 => unsafe { avx2::run(lanes, &self.rows, self.stream, rec) },
-            Level::Plain => plain::run(lanes, self.models, self.stream, rec),
+            Level::Plain => plain::run(lanes, self, rec),
         }
     }
 
-    /// Takes the lanes back from a kernel that ran `ran` clocks, and does
-    /// the end of the last clock as the scalar clock does. Returns the clocks
-    /// run, and whether the lanes moved at all: lanes that cannot move are
-    /// stuck.
-    fn burst_end(
-        &mut self,
-        lanes: Lanes,
-        before: Progress,
-        (ran, ended): (usize, u32),
-        rec: &mut [u8],
-    ) -> Result<(usize, bool), Error> {
-        lanes.leave(self, rec);
-        if ended != 0 {
-            // A lane that has read its last byte, or whose state has run
-            // down, ends its fragment, or itself.
-            for j in (0..self.n).filter(|&j| ended >> j & 1 != 0) {
-                self.transition(j)?;
+    /// Makes the constants of lane `j`'s model the kernels'.
+    #[cfg(target_arch = "x86_64")]
+    fn set_row(&mut self, j: usize) {
+        let model = self.model.0[j];
+        self.rows
+            .set(j, model, &self.models.segments[model as usize]);
+    }
+
+    /// What the last clock of a kernel left to do on its lanes.
+    fn events(&mut self, lanes: &mut Lanes, events: u16) -> Result<(), Error> {
+        let mut rest = events;
+        while rest != 0 {
+            self.event(lanes, rest.trailing_zeros() as usize)?;
+            rest &= rest - 1;
+        }
+        Ok(())
+    }
+
+    /// Lane `j` holds a byte of its header, has read its payload or has run
+    /// its state down: what phase 1 of a clock does then.
+    fn event(&mut self, l: &mut Lanes, j: usize) -> Result<(), Error> {
+        let bit = 1u16 << j;
+        if l.headers & bit != 0 {
+            self.ib.0[j] = u32::from(l.ib[j]);
+            l.ib[j] = 0;
+            l.ibf &= !bit;
+            self.header(j);
+            if self.ctrl.0[j] == PROC {
+                l.headers &= !bit;
+                l.begin_payload(j, self.in_rem.0[j]);
+                #[cfg(target_arch = "x86_64")]
+                self.set_row(j);
             }
-            self.release();
+            return Ok(());
         }
-        Ok((ran, ended != 0 || self.progress() != before))
+        if l.more_payload(j) {
+            return Ok(());
+        }
+        // A lane that made a symbol in the clock did so from a state above
+        // the floor, which the update has changed since.
+        let made = l.symf & bit != 0;
+        self.x1.0[j] = if made { u32::MAX } else { l.state(j) };
+        self.in_rem.0[j] = 0;
+        self.out_rem.0[j] = 1;
+        self.transition(j)?;
+        l.in_payload &= !bit;
+        l.draining &= !bit;
+        if self.ctrl.0[j] == DRAIN {
+            l.draining |= bit;
+        } else {
+            l.headers |= bit;
+            l.set_state(j, self.x1.0[j]);
+        }
+        Ok(())
     }
 
-    /// Runs the kernel for as long as it may.
+    /// Runs the kernel until it halts, or `events` times. Returns the clocks run.
     #[cfg(test)]
-    fn burst(&mut self, rec: &mut [u8]) -> Result<(usize, bool), Error> {
-        let Some((mut lanes, before)) = self.burst_begin(rec) else {
-            return Ok((0, false));
+    fn burst(&mut self, rec: &mut [u8], events: usize) -> Result<usize, Error> {
+        let Some(mut lanes) = Lanes::enter(self) else {
+            return Ok(0);
         };
-        let ran = self.kernel(&mut lanes, rec);
-        self.burst_end(lanes, before, ran, rec)
+        let mut ran = 0;
+        for _ in 0..events {
+            let stop = self.kernel(&mut lanes, rec);
+            ran += stop.ran;
+            if stop.halted {
+                break;
+            }
+            self.events(&mut lanes, stop.events)?;
+        }
+        lanes.leave(self);
+        Ok(ran)
     }
 
     /// The element the lanes are on: lanes whose slot is full have written it.
@@ -368,43 +375,11 @@ impl<'a> Machine<'a> {
     /// Tells whether anything happened.
     fn phase1(&mut self, j: usize) -> Result<bool, Error> {
         match self.ctrl.0[j] {
-            HDR0 => {
+            HDR0 | HDR1 | HDR2 => {
                 if self.ibf.0[j] == 0 {
                     return Ok(false);
                 }
-                let b = self.ib.0[j] as u8;
-                self.ibf.0[j] = 0;
-                self.in_rem.0[j] = 0;
-                self.ctrl.0[j] = HDR1;
-                self.q[j] = b & 15;
-                self.hdr3[j] = b & 0x20 != 0;
-                self.flush[j] = b & 0x10 != 0;
-                // A lane's alphabet has at least 4 bits, the narrowing takes at most 3.
-                self.eab[j] = self.alphabet_bits[j] - (b >> 6);
-                Ok(true)
-            }
-            HDR1 => {
-                if self.ibf.0[j] == 0 {
-                    return Ok(false);
-                }
-                self.ibf.0[j] = 0;
-                self.model.0[j] = u32::from(self.eab[j]) * 16 + u32::from(self.q[j]);
-                if self.hdr3[j] {
-                    self.in_rem.0[j] = self.ib.0[j];
-                    self.ctrl.0[j] = HDR2;
-                } else {
-                    self.in_rem.0[j] = self.ib.0[j] + 1;
-                    self.ctrl.0[j] = PROC;
-                }
-                Ok(true)
-            }
-            HDR2 => {
-                if self.ibf.0[j] == 0 {
-                    return Ok(false);
-                }
-                self.ibf.0[j] = 0;
-                self.in_rem.0[j] = (self.ib.0[j] << 8 | (self.in_rem.0[j] & 0xFF)) + 257;
-                self.ctrl.0[j] = PROC;
+                self.header(j);
                 Ok(true)
             }
             PROC | DRAIN => {
@@ -430,6 +405,37 @@ impl<'a> Machine<'a> {
                 Ok(self.transition(j)? || reads || produces)
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Lane `j`, in its header, reads the byte it holds.
+    fn header(&mut self, j: usize) {
+        let b = self.ib.0[j];
+        self.ibf.0[j] = 0;
+        match self.ctrl.0[j] {
+            HDR0 => {
+                self.in_rem.0[j] = 0;
+                self.ctrl.0[j] = HDR1;
+                self.q[j] = b as u8 & 15;
+                self.hdr3[j] = b & 0x20 != 0;
+                self.flush[j] = b & 0x10 != 0;
+                // A lane's alphabet has at least 4 bits, the narrowing takes at most 3.
+                self.eab[j] = self.alphabet_bits[j] - (b as u8 >> 6);
+            }
+            HDR1 => {
+                self.model.0[j] = u32::from(self.eab[j]) * 16 + u32::from(self.q[j]);
+                if self.hdr3[j] {
+                    self.in_rem.0[j] = b;
+                    self.ctrl.0[j] = HDR2;
+                } else {
+                    self.in_rem.0[j] = b + 1;
+                    self.ctrl.0[j] = PROC;
+                }
+            }
+            _ => {
+                self.in_rem.0[j] = (b << 8 | (self.in_rem.0[j] & 0xFF)) + 257;
+                self.ctrl.0[j] = PROC;
+            }
         }
     }
 
@@ -494,6 +500,8 @@ impl<'a> Machine<'a> {
 /// step; the result is the same on every path.
 pub(crate) struct Job<'a> {
     m: Machine<'a>,
+    /// The lanes, while they are a kernel's.
+    lanes: Option<Lanes>,
     rec: Vec<u8>,
     target: usize,
     quiet: u32,
@@ -523,6 +531,7 @@ impl<'a> Job<'a> {
         );
         Job {
             m: Machine::new(models, alphabet_bits, target, stream, path),
+            lanes: None,
             rec,
             target,
             quiet: 0,
@@ -540,124 +549,95 @@ impl<'a> Job<'a> {
         (self.result.expect("a finished job"), self.rec)
     }
 
-    /// The scalar clocks that bring the lanes to where a kernel can take them
-    /// over, and the lanes handed over; `None` if the job is done first.
-    fn ready(&mut self) -> Option<(Lanes, Progress)> {
-        loop {
-            if self.result.is_some() {
-                return None;
+    /// The clocks of the machine that bring the lanes to where a kernel can
+    /// take them over; `false` if the job is done first.
+    fn ready(&mut self) -> bool {
+        while self.lanes.is_none() && self.result.is_none() {
+            self.lanes = Lanes::enter(&mut self.m);
+            if self.lanes.is_none() {
+                self.clock();
             }
-            if let Some(taken) = self.m.burst_begin(&self.rec[..self.target * 16]) {
-                return Some(taken);
-            }
-            self.scalar(Ok((0, false)));
+        }
+        self.result.is_none()
+    }
+
+    /// What the kernel of a pair takes of a job that is ready.
+    #[cfg(target_arch = "x86_64")]
+    fn side(&mut self) -> avx512::Side<'_> {
+        avx512::Side {
+            lanes: self.lanes.as_mut().expect("a job that is ready"),
+            rows: &self.m.rows,
+            stream: self.m.stream,
+            rec: &mut self.rec[..self.target * 16],
         }
     }
 
-    /// The scalar clock that follows a burst, and what tells a chunk that is
-    /// done or stuck.
-    fn scalar(&mut self, burst: Result<(usize, bool), Error>) {
-        let result = self.scalar_clock(burst);
-        if let Some(r) = result {
-            self.result = Some(r);
+    /// Runs the job to its end.
+    fn run(&mut self) {
+        while self.ready() {
+            let lanes = self.lanes.as_mut().expect("a job that is ready");
+            let stop = self.m.kernel(lanes, &mut self.rec[..self.target * 16]);
+            self.after(stop);
         }
     }
 
-    fn scalar_clock(
-        &mut self,
-        burst: Result<(usize, bool), Error>,
-    ) -> Option<Result<usize, Error>> {
-        let (ran, moved) = match burst {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        if moved {
+    /// What a kernel that stopped leaves to do.
+    fn after(&mut self, stop: Stop) {
+        if stop.ran > 0 {
             self.quiet = 0;
-        } else if ran > 0 {
-            self.quiet += 1;
         }
-        let rec = &mut self.rec[..self.target * 16];
-        let changed = match self.m.clock(rec) {
-            Ok(c) => c,
-            Err(e) => return Some(Err(e)),
-        };
-        if self.m.finished() {
-            return Some(
-                match (0..self.m.n).find(|&j| !legal_end_state(self.m.final_state[j])) {
+        let lanes = self.lanes.as_mut().expect("the lanes a kernel ran");
+        if let Err(e) = self.m.events(lanes, stop.events) {
+            self.result = Some(Err(e));
+        } else if stop.halted {
+            lanes.leave(&mut self.m);
+            self.lanes = None;
+            self.clock();
+        }
+    }
+
+    /// A clock of the machine, and what tells a chunk that is done or stuck.
+    fn clock(&mut self) {
+        let m = &mut self.m;
+        match m.clock(&mut self.rec[..self.target * 16]) {
+            Err(e) => self.result = Some(Err(e)),
+            Ok(_) if m.finished() => {
+                let illegal = (0..m.n).find(|&j| !legal_end_state(m.final_state[j]));
+                self.result = Some(match illegal {
                     Some(lane) => Err(Error::EndState { lane }),
-                    None => Ok(self.m.pos),
-                },
-            );
-        }
-        if changed {
-            self.quiet = 0;
-        } else {
-            self.quiet += 1;
-            if self.quiet >= PATIENCE {
-                return Some(Err(Error::Truncated));
+                    None => Ok(m.pos),
+                });
+            }
+            Ok(true) => self.quiet = 0,
+            Ok(false) => {
+                self.quiet += 1;
+                if self.quiet >= PATIENCE {
+                    self.result = Some(Err(Error::Truncated));
+                }
             }
         }
-        None
     }
 }
 
-/// A round for one or two jobs that are not finished: the scalar clocks that
-/// bring each one's lanes in step, a burst of the kernel (two chunks in one
-/// loop where there are two and the CPU has AVX-512), and a scalar clock of
-/// each.
+/// Runs one or two jobs until one is finished: two in one loop where the CPU
+/// has AVX-512, one after the other elsewhere.
 pub(crate) fn step(a: &mut Job<'_>, b: Option<&mut Job<'_>>) {
-    let mut b = b;
-    let ta = a.ready();
-    let tb = b.as_deref_mut().and_then(Job::ready);
-    let rec_a = &mut a.rec[..a.target * 16];
-    match (ta, tb, b) {
-        #[cfg(target_arch = "x86_64")]
-        (Some((mut la, before_a)), Some((mut lb, before_b)), Some(b))
-            if a.m.level == Level::Avx512 && b.m.level == Level::Avx512 =>
-        {
-            let rec_b = &mut b.rec[..b.target * 16];
-            // SAFETY: both jobs are at the level Avx512, which is only set
-            // where the CPU has what the kernel enables, and the lanes are
-            // in PROC or DRAIN.
-            let [ran_a, ran_b] = unsafe {
-                avx512::run_pair(
-                    avx512::Side {
-                        lanes: &mut la,
-                        rows: &a.m.rows,
-                        stream: a.m.stream,
-                        rec: rec_a,
-                    },
-                    avx512::Side {
-                        lanes: &mut lb,
-                        rows: &b.m.rows,
-                        stream: b.m.stream,
-                        rec: rec_b,
-                    },
-                )
-            };
-            let (ra, rb) = (
-                a.m.burst_end(la, before_a, ran_a, rec_a),
-                b.m.burst_end(lb, before_b, ran_b, rec_b),
-            );
-            a.scalar(ra);
-            b.scalar(rb);
+    let Some(b) = b else {
+        return a.run();
+    };
+    #[cfg(target_arch = "x86_64")]
+    if a.m.level == Level::Avx512 && b.m.level == Level::Avx512 {
+        while a.ready() & b.ready() {
+            // SAFETY: the level Avx512 is only set where the CPU has what
+            // the kernel enables.
+            let [stop_a, stop_b] = unsafe { avx512::run_pair(a.side(), b.side()) };
+            a.after(stop_a);
+            b.after(stop_b);
         }
-        (ta, tb, b) => {
-            let ra = ta.map(|(mut lanes, before)| {
-                let ran = a.m.kernel(&mut lanes, rec_a);
-                a.m.burst_end(lanes, before, ran, rec_a)
-            });
-            if let Some(ra) = ra {
-                a.scalar(ra);
-            }
-            if let (Some(b), Some((mut lanes, before))) = (b, tb) {
-                let rec_b = &mut b.rec[..b.target * 16];
-                let ran = b.m.kernel(&mut lanes, rec_b);
-                let rb = b.m.burst_end(lanes, before, ran, rec_b);
-                b.scalar(rb);
-            }
-        }
+        return;
     }
+    a.run();
+    b.run();
 }
 
 #[cfg(test)]
@@ -699,22 +679,67 @@ mod tests {
         }
     }
 
-    /// The vector clocks and the scalar ones, from the same arbitrary state
-    /// of lanes that are in the middle of their payloads or running down,
+    /// What lane `j` goes on from: its state with the update of a symbol that
+    /// waits, and its input buffer.
+    fn settled(m: &Machine<'_>, j: usize) -> (u32, u32) {
+        let x = m.x1.0[j];
+        (
+            if m.symf.0[j] != 0 {
+                m.advance(j, x, m.sym.0[j])
+            } else {
+                x
+            },
+            m.ibf.0[j] & m.ib.0[j],
+        )
+    }
+
+    /// The same lanes, and the same symbols handed over: what a record has
+    /// past those is the kernels' to write on.
+    fn assert_same(what: &str, a: (&Machine<'_>, &[u8]), b: (&Machine<'_>, &[u8])) {
+        let ((m, rec), (v, vector_rec)) = (a, b);
+        let n = m.n;
+        for (name, a, b) in [
+            ("ctrl", &m.ctrl, &v.ctrl),
+            ("ibf", &m.ibf, &v.ibf),
+            ("symf", &m.symf, &v.symf),
+            ("in_rem", &m.in_rem, &v.in_rem),
+            ("out_rem", &m.out_rem, &v.out_rem),
+            ("model", &m.model, &v.model),
+            ("written", &m.written, &v.written),
+        ] {
+            assert_eq!(a.0[..n], b.0[..n], "{what}: {name}");
+        }
+        for j in 0..n {
+            assert_eq!(settled(m, j), settled(v, j), "{what}: lane {j}");
+            let waits = m.symf.0[j] != 0;
+            assert!(!waits || m.sym.0[j] == v.sym.0[j], "{what}: symbol {j}");
+        }
+        let flags = |m: &Machine<'_>| (m.hdr3, m.flush, m.q, m.eab, m.done, m.final_state);
+        assert_eq!(flags(m), flags(v), "{what}: header and end");
+        assert_eq!((m.slots, m.pos), (v.slots, v.pos), "{what}: slots");
+        let e = m.element();
+        assert_eq!(rec[..e * 16], vector_rec[..e * 16], "{what}: records");
+        for j in (0..n).filter(|&j| m.slots >> j & 1 != 0) {
+            assert_eq!(rec[e * 16 + j], vector_rec[e * 16 + j], "{what}: slot {j}");
+        }
+    }
+
+    /// The clocks of the kernels and the machine's, from the same arbitrary
+    /// state of lanes in their headers, in their payloads or running down,
     /// must end in the same state with the same records.
     #[test]
-    fn the_vector_clocks_step_like_the_scalar_ones() {
+    fn the_kernels_step_like_the_machine() {
         for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
             if path.supported() {
-                vector_clocks_step_like_scalar_ones_on(path);
+                kernel_steps_like_the_machine_on(path);
             }
         }
     }
 
-    fn vector_clocks_step_like_scalar_ones_on(path: Path) {
+    fn kernel_steps_like_the_machine_on(path: Path) {
         let models = sample_set();
         let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-        let (mut ended, mut failed, mut declined, mut stopped) = (0, 0, 0, 0);
+        let (mut events, mut failed, mut declined, mut slot_zero, mut borrows) = (0, 0, 0, 0, 0);
         // Miri runs a few hundred times slower: a few rounds of the same kinds.
         let rounds = if cfg!(miri) { 60 } else { 6000 };
         for round in 0..rounds {
@@ -729,111 +754,110 @@ mod tests {
             let mut m = Machine::new(&models, bits, target, &stream, Path::Scalar);
             let mut rec = vec![0u8; target * 16];
             let crowded = r.below(3);
-            let mixed = r.below(4) == 0;
             let draining = r.below(3);
+            let headers = r.below(4) == 0;
+            let symbols = [3, 4, 50, 170][r.below(4) as usize];
             for j in 0..n {
                 let drain = draining == 2 || (draining == 1 && r.below(4) == 0);
-                m.ctrl.0[j] = if drain { DRAIN } else { PROC };
+                m.ctrl.0[j] = match r.below(3) {
+                    _ if headers && r.below(3) == 0 => [HDR0, HDR1, HDR2][r.below(3) as usize],
+                    _ if drain => DRAIN,
+                    _ => PROC,
+                };
+                let payload = m.ctrl.0[j] == PROC;
+                m.eab[j] = bits[j] - r.below(4) as u8;
+                m.q[j] = r.below(16) as u8;
+                m.hdr3[j] = r.below(2) == 0;
                 m.flush[j] = r.below(5) == 0;
                 m.x1.0[j] = edge_state(&mut r);
                 if drain && m.x1.0[j] <= L && r.below(4) != 0 {
                     m.x1.0[j] = L + 1 + r.below(1 << 20);
                 }
-                m.ibf.0[j] = r.mask(if crowded == 0 { 8 } else { 2 });
-                m.ib.0[j] = r.next() & 0xFF;
-                m.symf.0[j] = r.mask(2);
-                let spread = if r.below(3) == 0 { 3 } else { 1000 };
-                m.in_rem.0[j] = if drain { 0 } else { 2 + r.below(spread) };
-                m.out_rem.0[j] = [0, 1, 2, r.below(50), 1000, 70_000][r.below(6) as usize];
-                m.model.0[j] = (u32::from(bits[j]) - 3 + r.below(4).min(u32::from(bits[j]) - 3))
-                    * 16
-                    + r.below(16);
-                // The symbol that waits to update the state is the one the
-                // state holds, but in some rounds any symbol.
-                m.sym.0[j] = if mixed {
-                    r.below(1 << bits[j].min(8))
+                m.ibf.0[j] = if payload {
+                    r.mask(if crowded == 0 { 8 } else { 2 })
                 } else {
-                    u32::from(models.inverse(m.model.0[j] as usize, m.x1.0[j]))
+                    0
                 };
-                // The slot 0 is the scalar clock's: nothing waits to update from it.
-                let c = models.fw[(m.model.0[j] as usize) << 8 | m.sym.0[j] as usize] & 0xFFFF;
-                if !mixed && (m.x1.0[j] & 0xFFFF) < c {
-                    m.symf.0[j] = 0;
+                m.ib.0[j] = r.next() & 0xFF;
+                let spread = if r.below(3) == 0 { 3 } else { 1000 };
+                m.in_rem.0[j] = match m.ctrl.0[j] {
+                    PROC => 1 + r.below(spread),
+                    HDR2 => r.below(256),
+                    _ => 0,
+                };
+                m.model.0[j] = u32::from(bits[j] - r.below(4) as u8) * 16 + r.below(16);
+                // On the slot 0, also a product whose low half is zero: the
+                // -1 of its update borrows from the high one.
+                if m.x1.0[j] & 0xFFFF == 0 && m.x1.0[j] > L && r.below(2) == 0 {
+                    let freq = models
+                        .advance(m.model.0[j] as usize, 1 << 16, 0)
+                        .wrapping_add(1);
+                    let step = 0x1_0000u32 >> freq.trailing_zeros().min(16);
+                    let high = (0x101u32.next_multiple_of(step)) + step * r.below(4);
+                    if high <= 0xFFFF {
+                        m.x1.0[j] = high << 16;
+                        borrows += usize::from(m.x1.0[j].wrapping_mul(freq) == 0);
+                    }
                 }
-                let slot = m.symf.0[j] != 0 && r.below(3) == 0;
+                // The symbol that waits is the one of the state, which is above
+                // the floor; a lane begins a header with none.
+                let holds = m.x1.0[j] > L && (payload || m.ctrl.0[j] == DRAIN);
+                m.symf.0[j] = if holds { r.mask(2) } else { 0 };
+                m.sym.0[j] = u32::from(models.inverse(m.model.0[j] as usize, m.x1.0[j]));
+                slot_zero += usize::from(m.symf.0[j] != 0 && m.x1.0[j] & 0xFFFF == 0);
+                let slot = r.below(3) == 0;
                 m.slots |= u32::from(slot) << j;
                 m.written.0[j] = (elem + usize::from(slot)) as u32;
+                let made = u32::from(slot) + u32::from(m.symf.0[j] != 0);
+                m.out_rem.0[j] = symbols + r.below(2) * r.below(20) - made;
                 if slot {
                     rec[elem * 16 + j] = 1 + r.below(255) as u8;
                 }
             }
+            if m.slots.count_ones() as usize == n {
+                m.slots &= !1;
+                m.written.0[0] -= 1;
+            }
             let mut vector_rec = rec.clone();
             let mut v = clone_machine(&m, path);
-            if !v.burst_ready() {
-                continue;
-            }
             let what = format!("{path:?} round {round} {mode:?}");
-            let ctrl_before = m.ctrl.0;
-            let Ok((ran, _)) = v.burst(&mut vector_rec) else {
+            let ctrl = m.ctrl.0;
+            let Ok(ran) = v.burst(&mut vector_rec, 1 + r.below(12) as usize) else {
                 // A lane that ended with a state it may not end in: the
-                // scalar clocks refuse it too, within the run.
+                // machine refuses it too, within the run.
                 failed += 1;
                 assert!(
-                    (0..200).any(|_| m.clock(&mut rec).is_err()),
-                    "{what}: the scalar clocks accept what the vector ones refuse"
+                    (0..2000).any(|_| m.clock(&mut rec).is_err()),
+                    "{what}: the machine accepts what the kernel refuses"
                 );
                 continue;
             };
-            if ran == 0 {
-                // Declined, or stopped at the slot 0: nothing happened.
-                declined += 1;
-                assert_eq!(m.x1.0, v.x1.0, "{what}: a declined run moves nothing");
-                assert_eq!(rec, vector_rec, "{what}: a declined run writes nothing");
-                continue;
-            }
-            stopped += usize::from(v.ctrl.0[..n] == ctrl_before[..n]);
-            ended += usize::from(v.ctrl.0[..n] != ctrl_before[..n]);
+            declined += usize::from(ran == 0);
+            events += usize::from(v.ctrl.0 != ctrl);
             for _ in 0..ran {
-                m.clock(&mut rec).expect("a clock the vector ones ran");
+                m.clock(&mut rec).expect("a clock the kernel ran");
             }
-            for (name, a, b) in [
-                ("ctrl", &m.ctrl, &v.ctrl),
-                ("x1", &m.x1, &v.x1),
-                ("ib", &m.ib, &v.ib),
-                ("ibf", &m.ibf, &v.ibf),
-                ("sym", &m.sym, &v.sym),
-                ("symf", &m.symf, &v.symf),
-                ("in_rem", &m.in_rem, &v.in_rem),
-                ("out_rem", &m.out_rem, &v.out_rem),
-            ] {
-                assert_eq!(a.0[..n], b.0[..n], "{what} after {ran}: {name}");
-            }
-            assert_eq!(m.written.0[..n], v.written.0[..n], "{what}: written");
-            assert_eq!(m.done[..n], v.done[..n], "{what}: done");
-            assert_eq!(
-                m.final_state[..n],
-                v.final_state[..n],
-                "{what}: final states"
+            assert_same(
+                &format!("{what} after {ran}"),
+                (&m, &rec),
+                (&v, &vector_rec),
             );
-            assert_eq!(m.flush[..n], v.flush[..n], "{what}: flush");
-            assert_eq!(
-                (m.slots, m.pos),
-                (v.slots, v.pos),
-                "{what}: slots and position"
-            );
-            assert_eq!(rec, vector_rec, "{what}: records");
         }
         // The cases that matter did come up.
         assert!(
-            cfg!(miri) || (ended > 200 && failed > 20 && stopped > 200 && declined < 3000),
-            "ended {ended}, failed {failed}, stopped {stopped}, declined {declined}"
+            cfg!(miri)
+                || (events > 2000
+                    && failed > 20
+                    && declined < rounds / 2
+                    && slot_zero > 100
+                    && borrows > 100),
+            "events {events}, failed {failed}, declined {declined}, slot 0 {slot_zero}, borrows {borrows}"
         );
     }
 
-    /// Counters the kernel counts only so far: lanes with more payload, and
-    /// more symbols to make, than it counts run on across its stops.
+    /// Payloads longer than a kernel counts run on across its stops.
     #[test]
-    fn lanes_with_long_counters_run_on_like_the_scalar_clocks() {
+    fn long_payloads_run_on_like_the_machine() {
         for path in [Path::Scalar, Path::Avx2, Path::Avx512] {
             if !path.supported() {
                 continue;
@@ -842,57 +866,30 @@ mod tests {
             let mut r = Rng(0x1234_5678_9ABC_DEF1);
             let bits = Mode::Bc1.alphabet_bits();
             let n = bits.len();
-            // Miri: a shorter stream, the same target, which the run does not reach.
-            let bytes = if cfg!(miri) { 40_000 } else { 1_000_000 };
+            let bytes = if cfg!(miri) { 20_000 } else { 400_000 };
             let stream: Vec<u8> = (0..bytes).map(|_| r.next() as u8).collect();
             let target = 150_000;
-            let c = lanes::COUNT_MAX;
             let mut m = Machine::new(&models, bits, target, &stream, Path::Scalar);
             let mut rec = vec![0u8; target * 16];
             for j in 0..n {
                 m.ctrl.0[j] = PROC;
                 m.x1.0[j] = L + 1 + r.below(1 << 24);
-                // Counters the kernel counts out many times over, a lane's own or
-                // the clamp's.
-                m.in_rem.0[j] = [20_000, 80_000, 2_000_000][j % 3];
-                m.out_rem.0[j] = [1_000_000_000, 30_000][j % 2];
-                m.model.0[j] = (u32::from(bits[j]) - 3) * 16 + r.below(16);
+                m.in_rem.0[j] = [2_000_000, 80_000][j % 2];
+                m.model.0[j] = u32::from(bits[j]) * 16 + r.below(16);
             }
             let mut v = clone_machine(&m, path);
             let mut vector_rec = rec.clone();
-            let (mut stops, mut still) = (0, 0);
-            while v.pos + 2 * FEED_WINDOW <= stream.len() && stops < 300_000 && still < 100 {
-                let before = (v.pos, v.slots);
-                let (ran, _) = v.burst(&mut vector_rec).expect("a burst");
-                for _ in 0..ran {
-                    m.clock(&mut rec).expect("a clock the vector ones ran");
-                }
-                stops += 1;
-                if ran == 0 || stops % 2 == 0 {
-                    // The clock the kernel left to the scalar code.
-                    m.clock(&mut rec).expect("a clock");
-                    v.clock(&mut vector_rec).expect("a clock");
-                }
-                still = if (v.pos, v.slots) == before {
-                    still + 1
-                } else {
-                    0
-                };
-                let at = format!("{path:?} stop {stops}");
-                assert_eq!(m.x1.0[..n], v.x1.0[..n], "{at}: x1");
-                assert_eq!(m.in_rem.0[..n], v.in_rem.0[..n], "{at}: in_rem");
-                assert_eq!(m.out_rem.0[..n], v.out_rem.0[..n], "{at}: out_rem");
-                assert_eq!(m.written.0[..n], v.written.0[..n], "{at}: written");
-                assert_eq!((m.slots, m.pos), (v.slots, v.pos), "{at}: slots");
-                assert_eq!(m.ctrl.0[..n], v.ctrl.0[..n], "{at}: ctrl");
+            let ran = v.burst(&mut vector_rec, usize::MAX).expect("a burst");
+            for _ in 0..ran {
+                m.clock(&mut rec).expect("a clock the kernel ran");
             }
-            assert_eq!(rec, vector_rec, "{path:?}: records");
-            // The counters of both kinds ran past what the kernel counts.
+            assert_same(&format!("{path:?}"), (&m, &rec), (&v, &vector_rec));
             assert!(
-                m.in_rem.0[0] < 20_000 - 4 * c && m.out_rem.0[0] < 1_000_000_000 - 4 * c,
-                "{path:?}: the run was too short: {} {}",
-                m.in_rem.0[0],
-                m.out_rem.0[0]
+                v.pos + 2 * FEED_WINDOW > stream.len()
+                    && 2_000_000 - m.in_rem.0[0] > 4 * lanes::COUNT_MAX,
+                "{path:?}: the run was too short: {} of {}",
+                v.pos,
+                stream.len()
             );
         }
     }

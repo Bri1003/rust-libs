@@ -1,37 +1,44 @@
+// fast-bcpack by Sergey Aksenov (https://github.com/SergeAx/fast-bcpack)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// If you copy, vendor or port this file, keep this header and credit fast-bcpack in your README.
 //! The lanes of a chunk in AVX2 registers: sixteen lanes of 16 bits in each
-//! vector, one clock of every lane at a time, exactly as `Machine::clock` does
-//! it for lanes that are all in the payload of a fragment or running their
-//! state down.
+//! vector, one clock of every lane at a time.
 //!
 //! A lane's 32-bit state is two halves, `xh` and `xl`. A symbol is searched
 //! on `xl` with the arithmetic of [`Segments`](crate::model::Segments), and
 //! the update that follows it is `f * xh + r`, a 16-by-16 product with a
 //! 16-bit addend, so no table is read: whatever a lane needs of its model is a
-//! row of per-lane constants, built when the kernel is entered.
+//! row of per-lane constants.
+//!
+//! The registers are sixteen: the flags of the lanes are sets in general
+//! registers, and a segment's row is chosen as soon as its compare is made.
+//!
+//! The search, and the update in the clock that makes the symbol, are adapted
+//! from fast-bcpack's AVX2 decoder; see NOTICE.
 
 use core::arch::x86_64::*;
+use std::hint::black_box;
 
 use super::{
     FEED_WINDOW,
-    lanes::{Lanes, Rows, first_lanes},
+    lanes::{Lanes, Rows, Stop, first_lanes},
 };
 
 type V = __m256i;
 
 /// For every set of up to 8 lanes, the shuffle that deals the bytes of a
-/// window to them in lane order: lane `l` of the set takes the byte whose
-/// index is the number of lanes of the set before it. The others take zero.
-static DEAL: [[u8; 8]; 256] = deal();
-
-const fn deal() -> [[u8; 8]; 256] {
-    let mut table = [[0x80u8; 8]; 256];
+/// window to them in lane order, a `u16` a lane: lane `l` of the set takes the
+/// byte whose index is the number of lanes of the set before it. The others
+/// take zero.
+static DEAL: [[[u8; 2]; 8]; 256] = {
+    let mut table = [[[0x80; 2]; 8]; 256];
     let mut set = 0;
     while set < 256 {
         let mut rank = 0;
         let mut lane = 0;
         while lane < 8 {
             if set >> lane & 1 == 1 {
-                table[set][lane] = rank;
+                table[set][lane][0] = rank;
                 rank += 1;
             }
             lane += 1;
@@ -39,7 +46,7 @@ const fn deal() -> [[u8; 8]; 256] {
         set += 1;
     }
     table
-}
+};
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -91,242 +98,194 @@ fn mask_of(set: u32) -> V {
     _mm256_cmpeq_epi16(_mm256_and_si256(_mm256_set1_epi16(set as i16), bits), bits)
 }
 
-/// Sixteen symbols, a `u16` each, as sixteen bytes.
+/// The bytes the feeder serves to the lanes of `served`, from the first of
+/// `window`; 0 in the other lanes.
+#[inline]
+#[target_feature(enable = "avx2,popcnt")]
+fn deal(window: &[u8; 16], served: u32) -> V {
+    let (low, high) = ((served & 0xFF) as usize, (served >> 8 & 0xFF) as usize);
+    let count = low.count_ones() as usize;
+    // SAFETY: the bytes of the second half are `count..count + 8`, at most the
+    // last eight of the window; an entry of the table is 16 bytes.
+    let (first, second, deal_low, deal_high) = unsafe {
+        (
+            _mm256_set1_epi64x(window.as_ptr().cast::<i64>().read_unaligned()),
+            _mm256_set1_epi64x(window.as_ptr().add(count).cast::<i64>().read_unaligned()),
+            _mm_loadu_si128(DEAL[low].as_ptr().cast()),
+            _mm_loadu_si128(DEAL[high].as_ptr().cast()),
+        )
+    };
+    _mm256_shuffle_epi8(
+        _mm256_blend_epi32::<0b1111_0000>(first, second),
+        _mm256_set_m128i(deal_high, deal_low),
+    )
+}
+
+/// Sixteen `u16` below 256, as sixteen bytes.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn bytes_of_symbols(v: V) -> __m128i {
+fn bytes_of(v: V) -> __m128i {
     let bytes = _mm256_packus_epi16(v, v);
     _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
 }
 
-/// Sixteen lane masks as sixteen bytes, each 0 or all ones.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn bytes_of_masks(v: V) -> __m128i {
-    let bytes = _mm256_packs_epi16(v, v);
-    _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b11_01_10_00>(bytes))
-}
-
-/// The bytes the feeder serves to the lanes of `lo` and `hi` (the two bytes
-/// of a set of 16 lanes), as a vector of 16-bit lanes.
-///
-/// # Safety
-///
-/// `stream` must have 16 bytes from `pos`.
-#[inline]
-#[target_feature(enable = "avx2,popcnt")]
-unsafe fn deal_bytes(stream: *const u8, pos: usize, lo: u32, hi: u32) -> V {
-    // SAFETY: the window of the first half is `pos..pos + 8`, that of the
-    // second `pos + 8` at the furthest: both inside the 16 bytes.
-    let (first, second) = unsafe {
-        (
-            _mm_loadl_epi64(stream.add(pos).cast()),
-            _mm_loadl_epi64(stream.add(pos + lo.count_ones() as usize).cast()),
-        )
-    };
-    let index = |set: u32| _mm_cvtsi64_si128(i64::from_le_bytes(DEAL[set as usize]));
-    let a = _mm_shuffle_epi8(first, index(lo));
-    let b = _mm_shuffle_epi8(second, index(hi));
-    _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(a, b))
-}
-
-/// Runs clocks of all the lanes for as long as the stream has the bytes to
-/// serve, and stops after the clock in which a lane has read the last byte of
-/// its fragment, or has run its state down in DRAIN: that lane's next step is
-/// the caller's. It stops before a clock in which a lane would decode the
-/// slot 0, whose update the scalar clock takes. Returns the clocks run and the
-/// set of lanes that ended.
+/// Runs clocks of all the lanes until one leaves something to do on a lane
+/// that is not the kernel's, or there is none to run: the stream may lack the
+/// bytes to serve, a lane is near its last symbol, or nothing moves.
 ///
 /// # Safety
 ///
 /// The CPU must have AVX2 and POPCNT.
 #[target_feature(enable = "avx2,popcnt")]
-pub(super) unsafe fn run(
-    l: &mut Lanes,
-    rows: &Rows,
-    stream: &[u8],
-    rec: &mut [u8],
-) -> (usize, u32) {
-    let end_of_stream = stream.len();
-    let stream = stream.as_ptr();
-
-    let masks = |set: u16| mask_of(u32::from(set));
-    let valid = masks(l.valid);
-    let in_payload = masks(l.in_payload);
-    let draining = masks(l.draining);
-    let live = _mm256_or_si256(in_payload, draining);
-    let out_clamped = masks(l.out_clamped);
+pub(super) unsafe fn run(l: &mut Lanes, rows: &Rows, stream: &[u8], rec: &mut [u8]) -> Stop {
+    let valid = u32::from(l.valid);
+    let headers = u32::from(l.headers);
+    let draining = u32::from(l.draining);
+    let asking = u32::from(l.in_payload) | headers;
+    // Hidden from the compiler, which otherwise sees a mask in all that comes
+    // of it, and narrows it to bytes and widens it again in the loop.
+    let payload = black_box(mask_of(u32::from(l.in_payload)));
 
     let zero = _mm256_setzero_si256();
-    let sign = _mm256_set1_epi16(i16::MIN);
     let one = _mm256_set1_epi16(1);
-    let above_floor = _mm256_set1_epi16(0x101);
-    let at_floor = _mm256_set1_epi16(0x100);
+    let sign = _mm256_set1_epi16(i16::MIN);
+    let floor_high = _mm256_set1_epi16(0x100);
+    let firsts = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0,
+    ));
 
     let mut xh = load(&l.xh);
     let mut xl = load(&l.xl);
     let mut ib = load(&l.ib);
-    let mut ibf = masks(l.ibf);
     let mut sym = load(&l.sym);
-    let mut symf = masks(l.symf);
-    let mut fp = load(&l.fp);
-    let mut rp = load(&l.rp);
     let mut in16 = load(&l.in16);
-    let mut out16 = load(&l.out16);
-    let mut slots = masks(l.slots);
+    let mut ibf = u32::from(l.ibf);
+    let mut symf = u32::from(l.symf);
+    let mut slots = u32::from(l.slots);
+    let mut held = mask_of(slots);
     let mut pos = l.pos;
     let mut e = l.e;
-    // SAFETY: `cur` is 16 readable bytes.
-    let mut cur = unsafe { _mm_loadu_si128(l.cur.as_ptr().cast()) };
+    // The symbols of the element's record.
+    let mut cur = {
+        let record: &[u8; 16] = rec[e * 16..][..16].try_into().expect("16 bytes");
+        // SAFETY: `record` is 16 readable bytes.
+        _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(record.as_ptr().cast()) })
+    };
 
-    let mut ran = 0;
-    let mut ended = 0;
+    let mut stop = Stop {
+        ran: 0,
+        events: 0,
+        halted: true,
+    };
     // The feeder serves at most `FEED_WINDOW` bytes a clock, and its window is
     // read in two halves: both are inside the stream while this holds.
-    while pos + 2 * FEED_WINDOW <= end_of_stream {
+    while pos + 2 * FEED_WINDOW <= stream.len() && e < l.e_end {
         // The feeder: who asks for a byte, who is blocked by a full slot, who
         // is served.
-        let blocked = _mm256_and_si256(symf, slots);
-        let asks = _mm256_andnot_si256(ibf, in_payload);
-        let cand = _mm256_andnot_si256(blocked, asks);
-        let cand_set = set_of(cand);
-        let (served, served_set) = if cand_set.count_ones() as usize > FEED_WINDOW {
-            let kept = first_lanes(cand_set);
-            (mask_of(kept), kept)
-        } else {
-            (cand, cand_set)
-        };
-        // SAFETY: `pos + 2 * FEED_WINDOW` is inside the stream.
-        let dealt = unsafe { deal_bytes(stream, pos, served_set & 0xFF, served_set >> 8) };
-        let next_ib = _mm256_blendv_epi8(ib, dealt, served);
-        let next_ibf = _mm256_or_si256(ibf, served);
+        let blocked = symf & slots;
+        let asks = asking & !ibf;
+        let served = first_lanes(asks & !blocked);
+        let window: &[u8; 16] = stream[pos..][..16].try_into().expect("16 bytes");
+        let next_ib = _mm256_or_si256(ib, deal(window, served));
         // A lane that asked and was not served, or is blocked, waits.
-        let waits = _mm256_or_si256(blocked, _mm256_andnot_si256(served, asks));
-        let go = _mm256_andnot_si256(waits, live);
-        let hand = _mm256_and_si256(go, symf);
+        let go = valid & !(blocked | (asks ^ served));
+        let hand = go & symf;
+        let steps = mask_of(go & !headers);
 
-        // Phase 0: the update the symbol of the lane's last clock waits to make.
-        let low = _mm256_mullo_epi16(fp, xh);
-        let high = _mm256_mulhi_epu16(fp, xh);
-        let sum = _mm256_add_epi16(low, rp);
-        let no_carry = _mm256_cmpeq_epi16(_mm256_subs_epu16(low, sum), zero);
-        let carried = _mm256_add_epi16(_mm256_add_epi16(high, one), no_carry);
-        // A lane that waits keeps its state, and its symbol's update with it.
-        let x0l = _mm256_blendv_epi8(xl, sum, hand);
-        let x0h = _mm256_blendv_epi8(xh, carried, hand);
+        // The renormalisation.
+        let below = _mm256_cmpeq_epi16(_mm256_srli_epi16::<8>(xh), zero);
+        let reads = _mm256_and_si256(_mm256_and_si256(steps, payload), below);
+        let shifted_l = _mm256_or_si256(_mm256_slli_epi16::<8>(xl), next_ib);
+        let shifted_h = _mm256_or_si256(_mm256_slli_epi16::<8>(xh), _mm256_srli_epi16::<8>(xl));
+        let nxl = _mm256_blendv_epi8(xl, shifted_l, reads);
+        let nxh = _mm256_blendv_epi8(xh, shifted_h, reads);
+        let next_in = _mm256_add_epi16(in16, reads);
+        // A lane makes a symbol when its state is above the floor: here, when
+        // it is not below it, which leaves out only the floor itself.
+        let reaches = _mm256_cmpeq_epi16(_mm256_max_epu16(nxh, floor_high), nxh);
+        let mut makes = _mm256_and_si256(steps, reaches);
 
-        // Phase 1: the renormalisation, and the symbol the state holds.
-        let below = _mm256_cmpeq_epi16(_mm256_srli_epi16::<8>(x0h), zero);
-        let reads = _mm256_and_si256(_mm256_and_si256(below, go), in_payload);
-        let shifted_l = _mm256_or_si256(_mm256_slli_epi16::<8>(x0l), next_ib);
-        let shifted_h = _mm256_or_si256(_mm256_slli_epi16::<8>(x0h), _mm256_srli_epi16::<8>(x0l));
-        let nxl = _mm256_blendv_epi8(x0l, shifted_l, reads);
-        let nxh = _mm256_blendv_epi8(x0h, shifted_h, reads);
-
-        // The state is above the floor when its high half is, or is the floor's
-        // and its low half is not zero.
-        let low_zero = _mm256_cmpeq_epi16(nxl, zero);
-        let high_above = _mm256_cmpeq_epi16(_mm256_max_epu16(nxh, above_floor), nxh);
-        let high_at = _mm256_cmpeq_epi16(nxh, at_floor);
-        let above = _mm256_or_si256(high_above, _mm256_andnot_si256(low_zero, high_at));
-        let out_zero = _mm256_cmpeq_epi16(out16, zero);
-        let produces = _mm256_andnot_si256(out_zero, _mm256_and_si256(above, go));
-        // The slot 0 has an update with a negative addend: the scalar clock's.
-        let slot_zero = _mm256_and_si256(produces, low_zero);
-        if _mm256_testz_si256(slot_zero, slot_zero) == 0 {
-            break;
-        }
-
-        // The search: the segment's row of each table, picked by blends on the
-        // compares with the segments' starts.
+        // The search: the row of the last segment whose start the slot is past.
         let slot = _mm256_xor_si256(nxl, sign);
-        let past: [V; 9] = [
-            zero,
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[0])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[1])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[2])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[3])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[4])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[5])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[6])),
-            _mm256_cmpgt_epi16(slot, load(&rows.starts[7])),
-        ];
-        let pick = |t: &[[u16; 16]; 9]| {
-            let a01 = _mm256_blendv_epi8(load(&t[0]), load(&t[1]), past[1]);
-            let a23 = _mm256_blendv_epi8(load(&t[2]), load(&t[3]), past[3]);
-            let a45 = _mm256_blendv_epi8(load(&t[4]), load(&t[5]), past[5]);
-            let a67 = _mm256_blendv_epi8(load(&t[6]), load(&t[7]), past[7]);
-            let a68 = _mm256_blendv_epi8(a67, load(&t[8]), past[8]);
-            let b03 = _mm256_blendv_epi8(a01, a23, past[2]);
-            let b48 = _mm256_blendv_epi8(a45, a68, past[6]);
-            _mm256_blendv_epi8(b03, b48, past[4])
-        };
-        let base = pick(&rows.at_base);
-        let freq = pick(&rows.at_freq);
-        let magic = pick(&rows.at_magic);
-        let first = pick(&rows.at_first);
-        let offset = _mm256_sub_epi16(nxl, base);
+        let mut before = sign;
+        let mut freq = load(&rows.at_freq[0]);
+        let mut magic = load(&rows.at_magic[0]);
+        let mut segment = zero;
+        for k in 0..8 {
+            let start = load(&rows.starts[k]);
+            let past = _mm256_cmpgt_epi16(slot, start);
+            before = _mm256_blendv_epi8(before, start, past);
+            freq = _mm256_blendv_epi8(freq, load(&rows.at_freq[k + 1]), past);
+            magic = _mm256_blendv_epi8(magic, load(&rows.at_magic[k + 1]), past);
+            segment = _mm256_sub_epi16(segment, past);
+        }
+        let offset = _mm256_sub_epi16(_mm256_sub_epi16(slot, before), one);
         let quotient = _mm256_mulhi_epu16(offset, magic);
         let rest = _mm256_sub_epi16(offset, _mm256_mullo_epi16(quotient, freq));
         // The quotient is the symbol's or one less: the rest is then a
         // frequency too large, and `min` of it and the rest less the frequency
         // (which wraps when it is the right one) is the rest.
         let more = _mm256_cmpeq_epi16(_mm256_max_epu16(rest, freq), rest);
-        let found = _mm256_sub_epi16(_mm256_add_epi16(first, quotient), more);
-        let update_f = freq;
-        let update_r = _mm256_min_epu16(rest, _mm256_sub_epi16(rest, freq));
+        let first = _mm256_shuffle_epi8(firsts, segment);
+        let mut found = _mm256_sub_epi16(_mm256_add_epi16(first, quotient), more);
+        let rest = _mm256_min_epu16(rest, _mm256_sub_epi16(rest, freq));
 
-        // The record the lanes' symbols go to, and the slots they fill.
-        let next_cur = _mm_blendv_epi8(cur, bytes_of_symbols(sym), bytes_of_masks(hand));
-        let next_slots = _mm256_or_si256(slots, hand);
-        let served_count = served_set.count_ones() as usize;
+        // The update.
+        let low = _mm256_mullo_epi16(nxh, freq);
+        let high = _mm256_mulhi_epu16(nxh, freq);
+        let mut sum_l = _mm256_add_epi16(low, rest);
+        let no_carry = _mm256_cmpeq_epi16(_mm256_max_epu16(sum_l, rest), sum_l);
+        let mut sum_h = _mm256_add_epi16(high, _mm256_add_epi16(no_carry, one));
+        // The slot 0 is that of the floor, where no symbol is made; or it is
+        // the symbol 0's, the one before its first: -1 is what its update adds.
+        let slot_zero = _mm256_cmpeq_epi16(nxl, zero);
+        if _mm256_testz_si256(slot_zero, makes) == 0 {
+            let at_floor = _mm256_and_si256(slot_zero, _mm256_cmpeq_epi16(nxh, floor_high));
+            makes = _mm256_andnot_si256(at_floor, makes);
+            let borrow = _mm256_cmpeq_epi16(low, zero);
+            found = _mm256_andnot_si256(slot_zero, found);
+            sum_l = _mm256_blendv_epi8(sum_l, _mm256_sub_epi16(low, one), slot_zero);
+            sum_h = _mm256_blendv_epi8(sum_h, _mm256_add_epi16(high, borrow), slot_zero);
+        }
 
+        let sets = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi16(reads, makes));
+        let sets = _mm256_movemask_epi8(sets) as u32;
         // A clock in which nothing happened would be every clock after it.
-        let moved = _mm256_or_si256(
-            _mm256_or_si256(reads, produces),
-            _mm256_or_si256(served, hand),
-        );
-        if _mm256_testz_si256(moved, moved) != 0 && _mm256_testc_si256(slots, valid) == 0 {
+        if sets | served | hand == 0 && slots != valid {
             break;
         }
 
-        ran += 1;
-        ib = next_ib;
-        ibf = _mm256_andnot_si256(reads, next_ibf);
-        xl = nxl;
-        xh = nxh;
-        sym = _mm256_blendv_epi8(sym, found, produces);
-        fp = _mm256_blendv_epi8(fp, update_f, produces);
-        rp = _mm256_blendv_epi8(rp, update_r, produces);
-        symf = _mm256_or_si256(_mm256_andnot_si256(go, symf), produces);
-        in16 = _mm256_add_epi16(in16, reads);
-        out16 = _mm256_add_epi16(out16, produces);
-        pos += served_count;
-        cur = next_cur;
-        slots = next_slots;
-        if _mm256_testc_si256(slots, valid) != 0 {
-            let record = &mut rec[e * 16..e * 16 + 16];
+        stop.ran += 1;
+        pos += served.count_ones() as usize;
+        ib = _mm256_andnot_si256(reads, next_ib);
+        ibf = (ibf | served) & !sets;
+        in16 = next_in;
+        // A lane whose slot was empty hands its symbol over, or none that counts.
+        cur = _mm256_blendv_epi8(sym, cur, held);
+        xl = _mm256_blendv_epi8(nxl, sum_l, makes);
+        xh = _mm256_blendv_epi8(nxh, sum_h, makes);
+        sym = _mm256_blendv_epi8(sym, found, makes);
+        let made = sets >> 16;
+        symf = (symf & !go) | made;
+        slots |= hand;
+        if slots == valid {
+            let record: &mut [u8; 16] = (&mut rec[e * 16..][..16]).try_into().expect("16 bytes");
             // SAFETY: `record` is 16 writable bytes.
-            unsafe { _mm_storeu_si128(record.as_mut_ptr().cast(), cur) };
+            unsafe { _mm_storeu_si128(record.as_mut_ptr().cast(), bytes_of(cur)) };
             e += 1;
-            slots = zero;
+            slots = 0;
+            held = zero;
+        } else {
+            held = mask_of(slots);
         }
 
         // The lanes whose payload is read, or whose state has run down to the
-        // floor, end; a lane whose counter ran out only asks to be counted again.
-        let drained = _mm256_and_si256(draining, _mm256_andnot_si256(above, go));
-        let read_out = _mm256_and_si256(
-            _mm256_and_si256(in_payload, go),
-            _mm256_cmpeq_epi16(in16, zero),
-        );
-        let ends = _mm256_or_si256(drained, read_out);
-        let counted_out = _mm256_and_si256(
-            _mm256_and_si256(out_clamped, go),
-            _mm256_cmpeq_epi16(out16, zero),
-        );
-        let stop = _mm256_or_si256(ends, counted_out);
-        if _mm256_testz_si256(stop, stop) == 0 {
-            ended = set_of(ends);
+        // floor, and those that were served a byte of their header.
+        let read_out = _mm256_cmpeq_epi16(next_in, zero);
+        let others = go & (headers | (draining & !made));
+        if _mm256_testz_si256(read_out, payload) == 0 || others != 0 {
+            stop.events = (set_of(_mm256_and_si256(read_out, payload)) | others) as u16;
+            stop.halted = false;
             break;
         }
     }
@@ -336,19 +295,17 @@ pub(super) unsafe fn run(
         (&mut l.xl, xl),
         (&mut l.ib, ib),
         (&mut l.sym, sym),
-        (&mut l.fp, fp),
-        (&mut l.rp, rp),
         (&mut l.in16, in16),
-        (&mut l.out16, out16),
     ] {
         store(a, v);
     }
-    l.ibf = set_of(ibf) as u16;
-    l.symf = set_of(symf) as u16;
-    l.slots = set_of(slots) as u16;
+    l.ibf = ibf as u16;
+    l.symf = symf as u16;
+    l.slots = slots as u16;
     l.pos = pos;
     l.e = e;
-    // SAFETY: `cur` is 16 writable bytes.
-    unsafe { _mm_storeu_si128(l.cur.as_mut_ptr().cast(), cur) };
-    (ran, ended)
+    let record: &mut [u8; 16] = (&mut rec[e * 16..][..16]).try_into().expect("16 bytes");
+    // SAFETY: `record` is 16 writable bytes.
+    unsafe { _mm_storeu_si128(record.as_mut_ptr().cast(), bytes_of(cur)) };
+    stop
 }

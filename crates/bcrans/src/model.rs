@@ -104,7 +104,7 @@ impl Model {
 /// table: the segment of a slot is the count of segment starts at or below
 /// it, what the segment holds is its row of the tables here, and the symbol
 /// inside the segment a division, done as a multiply by the reciprocal and
-/// one correction.
+/// one correction. Adapted from fast-bcpack's AVX2 decoder; see NOTICE.
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(
     not(target_arch = "x86_64"),
@@ -215,6 +215,18 @@ impl ModelSet {
             .wrapping_sub(fc & 0xFFFF)
     }
 
+    /// A state that holds `sym` and from which [`advance`](Self::advance)
+    /// gives `x`: the one before it, or its neighbour if that one held the slot 0.
+    pub(crate) fn before(&self, m: usize, x: u32, sym: u8) -> u32 {
+        let fc = self.fw[m << 8 | usize::from(sym)];
+        let (f, c) = (fc >> 16, fc & 0xFFFF);
+        if f == 0 {
+            // The symbol has no slot but the 0, whose update gives one state.
+            return 0x101 << PROB_BITS;
+        }
+        (x / f) << PROB_BITS | (c + x % f)
+    }
+
     /// The symbol of model `m` for the state `x`.
     #[inline]
     pub(crate) fn inverse(&self, m: usize, x: u32) -> u8 {
@@ -239,6 +251,15 @@ pub(crate) fn sample(eab: usize, seed: u32) -> Model {
         *f = (r * last / if k == 0 { 1 } else { 1 << (k - 1) }) as u16;
     }
     freq[segments - 1] = ((1 << 16) / last - shares) as u16;
+    // The symbol 0 without its first slot: an odd frequency as it is, an even
+    // one, or none at all.
+    let moved = match seed % 4 {
+        0 => freq[0] - 1,
+        1 | 2 => u16::MAX,
+        _ => 0,
+    };
+    freq[0] = freq[0].wrapping_sub(moved);
+    freq[1] = freq[1].wrapping_add(moved);
     Model::new(eab, freq).expect("a valid model")
 }
 
@@ -289,6 +310,32 @@ mod tests {
                         "model {m} sym {sym}"
                     );
                 }
+            }
+        }
+    }
+
+    /// The state before an update, as the kernels give it back: it holds the
+    /// symbol, is above the floor and has the same update.
+    #[test]
+    fn the_state_before_an_update_is_one_that_makes_it() {
+        let mut models: Vec<Model> = (0..MODELS / 16)
+            .flat_map(|eab| (0..16).map(move |q| sample(eab, 17 * eab as u32 + q)))
+            .collect();
+        // A symbol 0 with no slot but the 0.
+        let mut freq = [0u16; MAX_SEGMENTS];
+        (freq[0], freq[1]) = (1, 65535);
+        models[0] = Model::new(0, freq).expect("a valid model");
+        let set = ModelSet::new(&models);
+        for m in 0..models.len() {
+            for cf in 0..=0xFFFFu32 {
+                let x = [0x0101_0000, 0xABCD_0000, 0xFFFF_0000][cf as usize % 3] | cf;
+                let sym = set.inverse(m, x);
+                let updated = set.advance(m, x, sym);
+                let before = set.before(m, updated, sym);
+                assert!(before > 1 << 24, "model {m} slot {cf}");
+                assert_eq!(set.inverse(m, before), sym, "model {m} slot {cf}");
+                assert_eq!(set.advance(m, before, sym), updated, "model {m} slot {cf}");
+                assert!(cf == 0 || before == x, "model {m} slot {cf}");
             }
         }
     }

@@ -1,184 +1,166 @@
 //! The lanes of a chunk in plain registers: what the vector kernels do, a
 //! lane at a time, for the CPUs and the targets that have none of them.
 //!
-//! A clock is made in two passes so that the one in which a lane would decode
-//! the slot 0 can be left whole to the caller: the first reads the lanes and
-//! decides, the second commits.
+//! The lanes are stepped without a branch on what each one does: that is data,
+//! which no predictor learns, and few lanes wait, so stepping those for
+//! nothing costs less.
+
+use std::hint::select_unpredictable as select;
 
 use super::{
-    FEED_WINDOW, L,
-    lanes::{Lanes, first_lanes},
+    FEED_WINDOW, L, Machine,
+    lanes::{Lanes, Stop, first_lanes},
 };
-use crate::model::ModelSet;
 
-/// Runs clocks of all the lanes as the vector kernels do, with the same
-/// stops: after the clock in which a lane has read the last byte of its
-/// fragment or has run its state down, before a clock in which a lane would
-/// decode the slot 0, and where the stream has not the bytes to serve. Returns
-/// the clocks run and the set of lanes that ended.
+/// A set of 16 lanes as sixteen bytes, each 0 or all ones.
+#[inline]
+fn bytes_of(set: u32) -> u128 {
+    let half = |set: u32| {
+        // A bit of the byte of its lane, carried to the byte's top bit.
+        let bits =
+            u64::from(set & 0xFF).wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+        let tops = (bits + 0x7F7F_7F7F_7F7F_7F7F) & 0x8080_8080_8080_8080;
+        (tops >> 7).wrapping_mul(0xFF)
+    };
+    u128::from(half(set)) | u128::from(half(set >> 8)) << 64
+}
+
+/// Runs clocks of all the lanes as the vector kernels do, with the same stops.
+pub(super) fn run(l: &mut Lanes, m: &Machine<'_>, rec: &mut [u8]) -> Stop {
+    if m.n <= 12 {
+        clocks::<12>(l, m, rec)
+    } else {
+        clocks::<16>(l, m, rec)
+    }
+}
+
 #[inline(never)]
-pub(super) fn run(l: &mut Lanes, models: &ModelSet, stream: &[u8], rec: &mut [u8]) -> (usize, u32) {
+fn clocks<const N: usize>(l: &mut Lanes, m: &Machine<'_>, rec: &mut [u8]) -> Stop {
+    let stream = m.stream;
     let valid = u32::from(l.valid);
-    let in_payload = u32::from(l.in_payload);
+    let payload = u32::from(l.in_payload);
     let draining = u32::from(l.draining);
-    let live = in_payload | draining;
-    let out_clamped = u32::from(l.out_clamped);
+    let headers = u32::from(l.headers);
 
     // A lane's model, as the two tables it reads; the index types are as wide
     // as the tables, so that no read is checked.
-    let lut: [&[u8; 1 << 16]; 16] = std::array::from_fn(|i| {
-        let m = l.model[i] as usize;
-        (&models.lut[m << 16..(m + 1) << 16])
+    let lut: [&[u8; 1 << 16]; N] = std::array::from_fn(|i| {
+        (&m.models.lut[(m.model.0[i] as usize) << 16..][..1 << 16])
             .try_into()
             .expect("a model's table is 2^16 symbols")
     });
-    let fw: [&[u32; 256]; 16] = std::array::from_fn(|i| {
-        let m = l.model[i] as usize;
-        (&models.fw[m << 8..(m + 1) << 8])
+    let fw: [&[u32; 256]; N] = std::array::from_fn(|i| {
+        (&m.models.fw[(m.model.0[i] as usize) << 8..][..1 << 8])
             .try_into()
             .expect("a model's weights are 256 symbols")
     });
-
-    let mut x: [u32; 16] = std::array::from_fn(|i| u32::from(l.xh[i]) << 16 | u32::from(l.xl[i]));
-    let mut ib: [u8; 16] = std::array::from_fn(|i| l.ib[i] as u8);
+    let mut x: [u32; N] = std::array::from_fn(|i| l.state(i));
+    let mut ib: [u32; N] = std::array::from_fn(|i| u32::from(l.ib[i]));
+    // A lane that is not in a payload never runs out of it.
+    let mut left: [u32; N] = std::array::from_fn(|i| match payload >> i & 1 {
+        0 => 1,
+        _ => u32::from(l.in16[i]),
+    });
     let mut sym: [u8; 16] = std::array::from_fn(|i| l.sym[i] as u8);
-    let (mut fp, mut rp) = (l.fp, l.rp);
-    let (mut in16, mut out16) = (l.in16, l.out16);
     let mut ibf = u32::from(l.ibf);
     let mut symf = u32::from(l.symf);
     let mut slots = u32::from(l.slots);
     let mut pos = l.pos;
     let mut e = l.e;
-    let mut cur = l.cur;
+    let mut cur = u128::from_le_bytes(rec[e * 16..][..16].try_into().expect("16 bytes"));
 
-    let mut ran = 0;
-    let mut ended = 0;
-    while pos + 2 * FEED_WINDOW <= stream.len() {
+    let mut stop = Stop {
+        ran: 0,
+        events: 0,
+        halted: true,
+    };
+    while pos + 2 * FEED_WINDOW <= stream.len() && e < l.e_end {
+        let window: &[u8; 16] = stream[pos..][..16].try_into().expect("16 bytes");
         // The feeder: who asks for a byte, who is blocked by a full slot, who
-        // is served, and the bytes they are served.
+        // is served. A lane that asked and was not, or is blocked, waits.
         let blocked = symf & slots;
-        let asks = in_payload & !ibf;
-        let cand = asks & !blocked;
-        let served = if cand.count_ones() as usize > FEED_WINDOW {
-            first_lanes(cand)
-        } else {
-            cand
-        };
-        let go = live & !(blocked | (asks & !served));
+        let asks = (payload | headers) & !ibf;
+        let served = first_lanes(asks & !blocked);
+        let go = valid & !(blocked | (asks ^ served));
         let hand = go & symf;
-        let mut bytes = ib;
-        let mut rest = served;
-        let mut at = pos;
-        while rest != 0 {
-            bytes[rest.trailing_zeros() as usize] = stream[at];
-            rest &= rest - 1;
-            at += 1;
-        }
+        let may_read = go & payload;
+        let may_make = go & (payload | draining);
+        let handed = bytes_of(hand);
+        cur = cur & !handed | u128::from_le_bytes(sym) & handed;
 
-        // The first pass: the state of every lane that goes, and what it does.
-        let mut next = x;
-        let (mut reads, mut produces, mut above, mut zero) = (0u32, 0u32, 0u32, 0u32);
-        let mut lanes = go;
-        while lanes != 0 {
-            let i = lanes.trailing_zeros() as usize;
-            lanes &= lanes - 1;
-            let bit = 1u32 << i;
-            // The update the symbol of the last clock waits to make.
-            let updated = u32::from(fp[i])
-                .wrapping_mul(x[i] >> 16)
-                .wrapping_add(u32::from(rp[i]));
-            let s = if hand & bit != 0 { updated } else { x[i] };
+        // The lanes that read, those above the floor and those whose payload
+        // is read, 16 bits each.
+        let mut sets = 0u64;
+        let mut fed = 0;
+        for i in 0..N {
+            let serves = served >> i & 1;
+            let byte = select(serves != 0, u32::from(window[fed & 15]), ib[i]);
+            ib[i] = byte;
+            fed += serves as usize;
+
             // The renormalisation.
-            let read = s < L && in_payload & bit != 0;
-            let pick = u32::from(read).wrapping_neg();
-            let s = (s & !pick) | ((s << 8 | u32::from(bytes[i])) & pick);
-            let up = s > L;
-            let make = up && out16[i] != 0;
-            next[i] = s;
-            reads |= u32::from(read) << i;
-            above |= u32::from(up) << i;
-            produces |= u32::from(make) << i;
-            zero |= u32::from(make && s & 0xFFFF == 0) << i;
-        }
-        // The slot 0 has an update with a negative addend: the caller's.
-        if zero != 0 {
-            break;
-        }
-        // A clock in which nothing happened would be every clock after it.
-        if (reads | produces | served | hand) == 0 && slots & valid != valid {
-            break;
-        }
+            let state = x[i];
+            let reads = may_read >> i & u32::from(state < L);
+            let state = select(reads != 0, state << 8 | byte, state);
+            left[i] -= reads;
 
-        // The second pass: the symbol of each lane that makes one, and the
-        // record the symbols that were made go to.
-        ran += 1;
-        x = next;
-        ib = bytes;
-        ibf = (ibf | served) & !reads;
-        pos = at;
-        let mut lanes = go;
-        while lanes != 0 {
-            let i = lanes.trailing_zeros() as usize;
-            lanes &= lanes - 1;
-            let bit = 1u32 << i;
-            if hand & bit != 0 {
-                cur[i] = sym[i];
-            }
-            let make = produces & bit != 0;
-            let slot = (x[i] & 0xFFFF) as u16;
-            let s = lut[i][usize::from(slot)];
-            let weight = fw[i][usize::from(s)];
-            sym[i] = if make { s } else { sym[i] };
-            fp[i] = if make { (weight >> 16) as u16 } else { fp[i] };
-            rp[i] = if make {
-                slot.wrapping_sub(weight as u16)
-            } else {
-                rp[i]
-            };
-            out16[i] = out16[i].wrapping_sub(u16::from(make));
-            in16[i] = in16[i].wrapping_sub(u16::from(reads & bit != 0));
+            // The symbol the state holds, and its update.
+            let above = u32::from(state > L);
+            let makes = may_make >> i & above;
+            let symbol = lut[i][(state & 0xFFFF) as usize];
+            let weight = fw[i][usize::from(symbol)];
+            let updated = (weight >> 16)
+                .wrapping_mul(state >> 16)
+                .wrapping_add(state & 0xFFFF)
+                .wrapping_sub(weight & 0xFFFF);
+            x[i] = select(makes != 0, updated, state);
+            sym[i] = select(makes != 0, symbol, sym[i]);
+
+            let out = u32::from(left[i] == 0);
+            sets |= (u64::from(reads | above << 16) | u64::from(out) << 32) << i;
         }
-        symf = (symf & !go) | produces;
+        let reads = sets as u32 & 0xFFFF;
+        let above = (sets >> 16) as u32 & 0xFFFF;
+        let read_out = (sets >> 32) as u32;
+        let makes = above & may_make;
+
+        // A clock in which nothing happened would be every clock after it.
+        if reads | makes | served | hand == 0 && slots != valid {
+            break;
+        }
+        stop.ran += 1;
+        pos += fed;
+        ibf = (ibf | served) & !reads;
+        symf = (symf & !go) | makes;
         slots |= hand;
         if slots == valid {
-            rec[e * 16..e * 16 + 16].copy_from_slice(&cur);
+            rec[e * 16..][..16].copy_from_slice(&cur.to_le_bytes());
             e += 1;
             slots = 0;
         }
-
         // The lanes whose payload is read, or whose state has run down to the
-        // floor, end; a lane whose counter ran out only asks to be counted again.
-        let mut counted = 0u32;
-        let mut done = 0u32;
-        let mut lanes = reads | produces;
-        while lanes != 0 {
-            let i = lanes.trailing_zeros() as usize;
-            lanes &= lanes - 1;
-            done |= u32::from(reads >> i & 1 != 0 && in16[i] == 0) << i;
-            counted |= u32::from(produces >> i & 1 != 0 && out16[i] == 0) << i;
-        }
-        let ends = (draining & !above & go) | (in_payload & done);
-        if ends != 0 || out_clamped & counted != 0 {
-            ended = ends;
+        // floor, and those that were served a byte of their header.
+        let events = go & (read_out | (draining & !above) | headers);
+        if events != 0 {
+            stop.events = events as u16;
+            stop.halted = false;
             break;
         }
     }
 
-    for i in 0..16 {
-        l.xh[i] = (x[i] >> 16) as u16;
-        l.xl[i] = x[i] as u16;
-        l.ib[i] = u16::from(ib[i]);
+    for i in 0..N {
+        l.set_state(i, x[i]);
+        l.ib[i] = if ibf >> i & 1 != 0 { ib[i] as u16 } else { 0 };
         l.sym[i] = u16::from(sym[i]);
+        if payload >> i & 1 != 0 {
+            l.in16[i] = left[i] as u16;
+        }
     }
-    l.fp = fp;
-    l.rp = rp;
-    l.in16 = in16;
-    l.out16 = out16;
     l.ibf = ibf as u16;
     l.symf = symf as u16;
     l.slots = slots as u16;
     l.pos = pos;
     l.e = e;
-    l.cur = cur;
-    (ran, ended)
+    rec[e * 16..][..16].copy_from_slice(&cur.to_le_bytes());
+    stop
 }
