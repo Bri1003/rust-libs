@@ -10,7 +10,7 @@ mod common;
 use std::time::{Duration, Instant, SystemTime};
 
 use bcrans::{Path, Request};
-use common::{MODES, Pair, format, pair_of, table_bytes, verdict};
+use common::{MODES, Pair, format, pair_of, table_bytes};
 use fast_bcpack::encode;
 
 /// xorshift64*.
@@ -142,7 +142,7 @@ fn round(seed: u64) -> [usize; 2] {
                 let end = bcrans::decode_on(path, format(*bc), stream, &mut out, &ours);
                 if !shaken {
                     assert_eq!(
-                        verdict(&end, stream),
+                        end.is_ok(),
                         said.is_ok(),
                         "{what}, {path:?}: {end:?} against {said:?}"
                     );

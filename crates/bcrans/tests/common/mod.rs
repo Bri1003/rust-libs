@@ -2,7 +2,7 @@
 
 #![allow(dead_code, reason = "each of them uses a part")]
 
-use bcrans::{Error, Format};
+use bcrans::Format;
 use fast_bcpack::{encode, format::Mode};
 
 /// The same tables for the two decoders.
@@ -53,11 +53,4 @@ pub const MODES: [(Mode, u8, usize); 7] = [
 
 pub fn format(bc: u8) -> Format {
     Format::try_from(bc).expect("a BC number")
-}
-
-/// What fast-bcpack says of the stream that bcrans judged: it also refuses one
-/// with anything but zeros after it, of which bcrans tells where it ends.
-pub fn verdict(ours: &Result<usize, Error>, stream: &[u8]) -> bool {
-    ours.as_ref()
-        .is_ok_and(|&end| stream[end..].iter().all(|&b| b == 0))
 }

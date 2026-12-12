@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "bcrans"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fast-bcpack",
 ]
@@ -21,9 +21,9 @@ dependencies = [
 
 [[package]]
 name = "fast-bcpack"
-version = "0.1.2"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06ede0197d98b37e39631b5b4545f5feb6b185181510eb0d0cffb8a17b202c70"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
 
 [[package]]
 name = "find-msvc-tools"

@@ -1,11 +1,11 @@
-//! The decoder against fast-bcpack 0.1.2, on the synthetic streams of its
+//! The decoder against fast-bcpack 0.2.0, on the synthetic streams of its
 //! encoder: every mode, headers of two and three bytes, fragments of every
 //! size, padding, truncation, damage. Same bytes out, same streams refused.
 
 mod common;
 
 use bcrans::{Error, Format, Path, Request};
-use common::{MODES, Pair, format, pair, table_bytes, verdict};
+use common::{MODES, Pair, format, pair, table_bytes};
 use fast_bcpack::{
     encode::{self, Fragment},
     format::Mode,
@@ -21,7 +21,7 @@ fn same(p: &Pair, bc: u8, stream: &[u8], size: usize, what: &str) -> bool {
     let o = bcrans::decode(format(bc), stream, &mut ours, &p.ours);
     assert_eq!(
         t.is_ok(),
-        verdict(&o, stream),
+        o.is_ok(),
         "{what}: fast-bcpack {t:?}, bcrans {o:?}"
     );
     for path in Path::all() {
@@ -95,8 +95,13 @@ fn the_end_of_the_stream_is_told_whatever_follows() {
             for byte in [0u8, 1, 0xFF] {
                 let mut padded = stream.clone();
                 padded.extend(std::iter::repeat_n(byte, pad));
-                let ok = same(&p, bc, &padded, size, &format!("BC{bc}, {pad} of {byte}"));
-                assert_eq!(ok, pad == 0 || byte == 0);
+                assert!(same(
+                    &p,
+                    bc,
+                    &padded,
+                    size,
+                    &format!("BC{bc}, {pad} of {byte}")
+                ));
                 for path in Path::all() {
                     let mut out = vec![0; size];
                     let end = bcrans::decode_on(path, format(bc), &padded, &mut out, &p.ours);
@@ -341,7 +346,7 @@ fn chunks_decoded_together_decode_like_chunks_decoded_alone() {
                 let what = format!("{path:?} of {take}: chunk {k} (BC{bc})");
                 assert_eq!(
                     t.is_ok(),
-                    verdict(&results[k], stream),
+                    results[k].is_ok(),
                     "{what}: {t:?} against {:?}",
                     results[k]
                 );
