@@ -15,6 +15,7 @@ tag.
 ```toml
 [dependencies]
 hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.3.1" }
+bcrans = { git = "https://github.com/Bri1003/rust-libs", tag = "bcrans-v0.1.0" }
 ```
 
 Each crate is versioned on its own; its tags are named
@@ -23,4 +24,5 @@ Each crate is versioned on its own; its tags are named
 ## License
 
 MIT ([LICENSE-MIT](LICENSE-MIT)) or Apache-2.0
-([LICENSE-APACHE](LICENSE-APACHE)), at your option.
+([LICENSE-APACHE](LICENSE-APACHE)), at your option. `bcrans` also owes the
+notices in its [NOTICE](crates/bcrans/NOTICE).
