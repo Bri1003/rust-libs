@@ -19,9 +19,10 @@
 //! in between, so the symbols are the same.
 //!
 //! Two functions step the lanes. [`Lanes::clock`] is the whole design, a lane
-//! at a time, for the ends of a chunk. [`Lanes::run`] is the clock in vector
-//! registers, for everything between: where each lane still has symbols to
-//! make and the stream still has bytes to serve.
+//! at a time, for the ends of a chunk. [`Width::run`] is for everything between,
+//! where each lane still has symbols to make and the stream still has bytes to
+//! serve: the clock in vector registers, or without them one that has no
+//! branches.
 
 #[cfg(target_arch = "x86_64")]
 mod avx512;
@@ -57,6 +58,7 @@ const COUNT_MAX: u32 = if cfg!(test) { 0x100 } else { 0xFFFF };
 /// The constants of every lane's model, a lane a column, a row a segment (see
 /// [`Model`]).
 #[repr(C, align(64))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 struct Rows<const C: usize> {
     past: [Columns<C>; 8],
     base: [Columns<C>; 9],
@@ -70,6 +72,7 @@ struct Rows<const C: usize> {
 /// is in exactly one of `headers`, `payload`, `draining` (its payload is
 /// read and its state runs down to the floor) and `done`.
 #[repr(C, align(64))]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
 pub(crate) struct Lanes<const C: usize> {
     /// The halves of the state, the update of the last symbol made.
     xh: Columns<C>,
@@ -100,6 +103,7 @@ pub(crate) struct Lanes<const C: usize> {
 
 /// What a chunk has beside the columns of its lanes.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 struct Chunk {
     /// Bytes of the stream served so far.
     pos: usize,
@@ -227,7 +231,7 @@ impl<const C: usize> Lanes<C> {
         self.chunks[c].end -= by;
     }
 
-    /// The clocks that [`Lanes::run`] may run on chunk `c`, whose stream is
+    /// The clocks that [`Width::run`] may run on chunk `c`, whose stream is
     /// `stream` and which has `records` records: in none of them may a lane
     /// make its last symbol, or the feeder's window leave the stream.
     pub(crate) fn room(&self, c: usize, stream: &[u8], records: usize) -> usize {
@@ -490,5 +494,134 @@ impl<const C: usize> Lanes<C> {
             Some(lane) => Err(Error::EndState { lane }),
             None => Ok(()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{model::tests::models, rebuild::tests::Rng};
+
+    type Records = [[u8; 16]; 64];
+
+    /// Lanes in the middle of their fragments, each where a chunk may have it but
+    /// more often at the awkward places, and the records with what their slots
+    /// hold. All are in their payload if `steady`.
+    fn arrange<const C: usize>(
+        level: Level,
+        steady: bool,
+        models: &Models,
+        r: &mut Rng,
+    ) -> (Lanes<C>, [Records; C]) {
+        let mut l = Lanes::new(level);
+        let mut records = [[[0; 16]; 64]; C];
+        for (c, records) in records.iter_mut().enumerate() {
+            let lanes = 12 + r.next() as usize % 5;
+            l.start(c, &[7; 16][..lanes], 1000);
+            for (j, first) in records[0][..lanes].iter_mut().enumerate() {
+                let bit = 1 << (16 * c + j);
+                l.headers &= !bit;
+                let index = r.next() as u8 % 128;
+                let model = models.at(index);
+                l.chunks[c].model[j] = index;
+                l.chunks[c].flush |= (r.next() as u16 & 1) << j;
+                l.set_model(c, j, model);
+                if steady || !r.one_in(4) {
+                    l.payload |= bit;
+                    l.deal_count(c, j, 1 + r.next() as u32 % 600);
+                } else {
+                    l.draining |= bit;
+                }
+                let edge = model.past[r.next() as usize % 8];
+                let slot = match r.next() % 6 {
+                    0 | 1 => 0,
+                    2 => edge,
+                    3 => edge.wrapping_add(1),
+                    _ => r.next() as u16,
+                };
+                let high = match r.next() % 6 {
+                    0 => 0x100,
+                    // Its product with most frequencies has no low half.
+                    1 | 2 => 0x8000,
+                    3 => r.next() as u16 & 0xFF,
+                    _ => r.next() as u16,
+                };
+                l.set_state(c, j, u32::from(high) << 16 | u32::from(slot));
+                // The last byte of a payload leaves the buffer empty.
+                if l.payload & bit != 0 && r.one_in(2) {
+                    l.fed |= bit;
+                    l.ib[c][j] = (r.next() as u16) << 8;
+                }
+                l.sym[c][j] = r.next() as u16 & 0xFF;
+                *first = l.sym[c][j] as u8;
+                if r.one_in(2) {
+                    l.holding |= bit;
+                }
+                // Not all of them: they would have been released.
+                if j != 0 && !r.one_in(4) {
+                    l.slots |= bit;
+                }
+            }
+        }
+        (l, records)
+    }
+
+    /// A run of one clock and [`Lanes::settle`] against [`Lanes::clock`].
+    fn runs_are_clocks<const C: usize>(level: Level)
+    where
+        Lanes<C>: Width<C>,
+    {
+        let models = models();
+        let mut r = Rng::new(5);
+        let stream: Vec<u8> = (0..1000).map(|_| r.next() as u8).collect();
+        let mut failed = 0;
+        for round in 0..if cfg!(miri) { 4 } else { 20_000 } {
+            let mut arranged = || arrange::<C>(level, round % 2 == 0, &models, &mut r);
+            let (mut a, mut records_a) = arranged();
+            let (mut b, mut records_b) = arranged();
+            let (mut want_a, mut wanted_a) = (a.clone(), records_a);
+            let (mut want_b, mut wanted_b) = (b.clone(), records_b);
+            'clocks: for _ in 0..12 {
+                let buffers = [&mut records_a, &mut records_b].map(|records| {
+                    records
+                        .each_mut()
+                        .map(|records| Some((&stream[..], &mut records[..])))
+                });
+                let events = Width::run(level, [&mut a, &mut b], buffers, 1);
+                for (l, records, want, wanted, events) in [
+                    (&mut a, &records_a, &mut want_a, &mut wanted_a, events[0]),
+                    (&mut b, &records_b, &mut want_b, &mut wanted_b, events[1]),
+                ] {
+                    let mut all = true;
+                    for c in 0..C {
+                        let end = l.settle(c, (events >> (16 * c)) as u16, &models);
+                        let clock = want.clock(c, &stream, &mut wanted[c], &models);
+                        assert_eq!(end, clock.map(drop), "{level:?}");
+                        assert_eq!(l.element(c), want.element(c), "{level:?}");
+                        let whole = l.element(c);
+                        assert_eq!(records[c][..whole], wanted[c][..whole], "{level:?}");
+                        all &= end.is_ok();
+                    }
+                    // The lanes after one that failed are not settled.
+                    if !all {
+                        failed += 1;
+                        break 'clocks;
+                    }
+                    assert_eq!(l, want, "{level:?}");
+                }
+            }
+        }
+        assert!(cfg!(miri) || failed > 100);
+    }
+
+    #[test]
+    fn a_run_is_the_clock_of_the_design() {
+        for level in Level::all() {
+            runs_are_clocks::<1>(level);
+            #[cfg(target_arch = "x86_64")]
+            if level == Level::Avx512 {
+                runs_are_clocks::<2>(level);
+            }
+        }
     }
 }

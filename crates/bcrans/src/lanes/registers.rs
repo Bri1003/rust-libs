@@ -1,4 +1,8 @@
-//! The vector operations the clock of the lanes is written in.
+// fast-bcpack by Sergey Aksenov (https://github.com/SergeAx/fast-bcpack)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// If you copy, vendor or port this file, keep this header and credit fast-bcpack in your README.
+//! The vector operations the clock of the lanes is written in. The search of a
+//! symbol's segment is adapted from fast-bcpack's AVX2 decoder; see NOTICE.
 
 #![expect(
     clippy::undocumented_unsafe_blocks,
@@ -22,7 +26,7 @@ use crate::simd::{Bytes, Half, Wide};
 /// implementation, and so that they inline: from a function that enables them.
 pub(super) trait Registers<const C: usize>: Copy {
     /// A `u16` a lane. The halves of the states are kept *biased*: XORed with
-    /// what [`Lanes::bias`] says, so that they compare as the registers do.
+    /// what [`Lanes`](super::Lanes)' `bias` says, so that they compare as the registers do.
     type V: Copy;
     /// A condition a lane, as the registers select with.
     type M: Copy;

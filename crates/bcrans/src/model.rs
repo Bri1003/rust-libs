@@ -116,7 +116,7 @@ impl Models {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Frequencies that fall with the symbol: steep or flat by `q`.
@@ -131,6 +131,12 @@ mod tests {
         }
         freq[0] = left as u16;
         freq
+    }
+
+    /// The models of a table file.
+    pub(crate) fn models() -> Models {
+        let model = |k| Model::new(k / 16, frequencies(k / 16, k as u32 % 16));
+        Models::new((0..MODELS).map(|k| model(k).expect("a model")).collect())
     }
 
     #[test]

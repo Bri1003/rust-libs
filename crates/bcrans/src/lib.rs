@@ -7,7 +7,7 @@
 //! tables, rebuild BC1 to BC7 blocks.
 //!
 //! The crate holds none of those tables: the caller supplies them as one file,
-//! [`Tables::parse`] reads it, and [`decode`] unpacks a chunk. [`decode_many`]
+//! [`Tables::parse`] reads it, and [`decode()`] unpacks a chunk. [`decode_many`]
 //! unpacks several at a time, which is faster. BC2 has a rank table and a
 //! dictionary that the file lacks: [`Tables::with_bc2`] adds them.
 //!
@@ -58,7 +58,7 @@ pub fn decode(
     decode_on(Path::Best, format, chunk, out, tables)
 }
 
-/// A chunk of [`decode_many`]: what [`decode`] takes.
+/// A chunk of [`decode_many`]: what [`decode()`] takes.
 #[derive(Debug)]
 pub struct Request<'a> {
     /// The format of its blocks.
@@ -69,7 +69,7 @@ pub struct Request<'a> {
     pub out: &'a mut [u8],
 }
 
-/// [`decode`] on several chunks, two or four of them at a time: the lanes of a
+/// [`decode()`] on several chunks, two or four of them at a time: the lanes of a
 /// chunk are one chain of clocks, and the clocks of other chunks fill what it
 /// waits for. Each chunk is decoded as it would be alone, and gets its own
 /// result, in the order of `requests`. A request needs no relation to the
@@ -115,7 +115,7 @@ impl Path {
     }
 }
 
-/// [`decode`] on a path of the caller's choosing, which the CPU must have.
+/// [`decode()`] on a path of the caller's choosing, which the CPU must have.
 #[doc(hidden)]
 pub fn decode_on(
     path: Path,

@@ -6,7 +6,7 @@ repository). It owes the following to the work of others.
 1. silicon-rans, by Microsoft (MIT)
    https://github.com/microsoft/silicon-rans
 
-   The lane decoder in src/engine.rs and its kernels follow the `decoder` module of
+   The lane decoder in src/lanes.rs and its kernels follow the `decoder` module of
    mdu_minirans.v: the fragment headers, the two-phase state machine, the
    renormalisation, the reserved slot of the cumulative range, the inverse and
    forward distributions. No file of silicon-rans is copied and none of its
@@ -70,27 +70,27 @@ repository). It owes the following to the work of others.
    https://learn.microsoft.com/en-us/windows/win32/direct3d11/bc7-format
 
    The BC7 block layouts and the anchor indices of its partitions in
-   src/bc7.rs are the public format's.
+   src/rebuild/bc7.rs are the public format's.
 
 4. fast-bcpack, by Sergey Aksenov (MIT OR Apache-2.0)
    https://github.com/SergeAx/fast-bcpack
 
-   The BC2 and BC6H reconstruction in src/bc2.rs, src/bc6h.rs and
-   src/bc6h_layout.rs is ported from fast-bcpack 0.1.2, adapted to the records
-   of bcrans' lane decoder. From its AVX2 decoder (src/rans/avx2.rs) come the
-   symbol search by segments, with its tables (`Segments` in src/model.rs),
-   and the update of a lane's state in the clock that makes its symbol, which
-   the kernels in src/engine share. The files ported, and src/engine/avx2.rs,
-   keep fast-bcpack's header. fast-bcpack is also a development dependency: the
-   tests and the benchmark use its synthetic-stream encoder, and check that
-   bcrans decodes what it decodes, byte for byte.
+   The BC2 and BC6H reconstruction in src/rebuild/bc2.rs, src/rebuild/bc6h.rs
+   and src/rebuild/bc6h/modes.rs is ported from fast-bcpack 0.1.2, and rewritten
+   in vectors beside them. From its AVX2 decoder (src/rans/avx2.rs) come the
+   symbol search by segments, with its tables (src/model.rs), and the update of
+   a lane's state in the clock that makes its symbol, which the kernels in
+   src/lanes share. The files ported, src/lanes/kernel.rs and
+   src/lanes/registers.rs keep fast-bcpack's header. fast-bcpack is also a
+   development dependency: the tests and the benchmark use its synthetic-stream
+   encoder, and check that bcrans decodes what it decodes, byte for byte.
 
    fast-bcpack takes the following from others, and so does bcrans through it:
 
 5. Xbox2Windows, by the Xbox2Windows contributors (MIT)
    https://github.com/R0Y00/Xbox2Windows
 
-   The BC2 reconstruction (src/bc2.rs), as fast-bcpack adapted it.
+   The BC2 reconstruction (src/rebuild/bc2.rs), as fast-bcpack adapted it.
 
    MIT License
 
@@ -116,7 +116,7 @@ repository). It owes the following to the work of others.
 
 6. The BC6H reconstruction by HolyRoses (MIT)
 
-   The BC6H reconstruction (src/bc6h.rs), as fast-bcpack adapted it from
+   The BC6H reconstruction (src/rebuild/bc6h.rs), as fast-bcpack adapted it from
    HolyRoses' independently validated one.
 
    MIT License
@@ -144,7 +144,7 @@ repository). It owes the following to the work of others.
 7. bcdec, by Sergii Kudlai (MIT or Unlicense)
    https://github.com/iOrange/bcdec
 
-   The public BC6H field layouts in src/bc6h_layout.rs, as they reached
+   The public BC6H field layouts in src/rebuild/bc6h/modes.rs, as they reached
    fast-bcpack. They are the public format's, not BCPack predictor tables.
 
    MIT License (the Unlicense is the alternative)

@@ -343,7 +343,7 @@ fn control_code([e, o]: &[[u8; 16]; 2]) -> usize {
     usize::from(o[15] & 31) << 5 | usize::from(e[15] & 31)
 }
 
-/// Rebuilds the blocks of `records` (see [`super::bcn::rebuild`]), or tells
+/// Rebuilds the blocks of `records` (see [`super::bcn::blocks`]), or tells
 /// the first whose control the format does not define.
 pub(crate) fn blocks(
     level: Level,

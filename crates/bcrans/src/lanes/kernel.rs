@@ -1,3 +1,6 @@
+// fast-bcpack by Sergey Aksenov (https://github.com/SergeAx/fast-bcpack)
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// If you copy, vendor or port this file, keep this header and credit fast-bcpack in your README.
 //! The clock of the lanes in vector registers, written once for every
 //! instruction set (see [`super::registers`]).
 //!

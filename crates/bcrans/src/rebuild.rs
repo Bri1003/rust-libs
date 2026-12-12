@@ -178,5 +178,9 @@ pub(crate) mod tests {
             // The low bits are the weak ones.
             self.0.rotate_left(32)
         }
+
+        pub(crate) fn one_in(&mut self, n: u64) -> bool {
+            self.next().is_multiple_of(n)
+        }
     }
 }

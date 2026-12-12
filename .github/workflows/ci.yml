@@ -12,11 +12,53 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        include:
+          - os: windows-latest
+            paths: Avx2,Sse41,Portable
+          - os: ubuntu-latest
+            paths: Avx2,Sse41,Portable
+          - os: macos-latest
+            paths: Neon,Portable
     runs-on: ${{ matrix.os }}
+    env:
+      # The tests of bcrans fail where one of these is missing, instead of
+      # leaving it untested. Not every runner has AVX-512.
+      BCRANS_PATHS: ${{ matrix.paths }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Fuzz bcrans
+        run: cargo test -p bcrans --test fuzz -- --nocapture
+        env:
+          BCRANS_FUZZ_SECONDS: 60
+
+  # The oldest Rust each crate says it builds with.
+  msrv:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: hold
+            rust: "1.88"
+          - crate: bcrans
+            rust: "1.89"
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - run: cargo +${{ matrix.rust }} check -p ${{ matrix.crate }}
+
+  # The unsafe code of bcrans: the SSE4.1 and the AVX2 paths. Miri lacks some
+  # instructions of the other two.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: cargo +nightly miri test -p bcrans --lib
+        env:
+          RUSTFLAGS: -C target-feature=+avx2,+popcnt

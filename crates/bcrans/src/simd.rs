@@ -2,7 +2,7 @@
 //! whatever instructions the CPU has.
 //!
 //! A backend is a register of 16 bytes ([`Half`]) and its one-instruction
-//! operations ([`Ops`]); [`Pair`] makes 32 bytes of two. AVX2 has them in one
+//! operations ([`Ops`]); [`Pair`](pair::Pair) makes 32 bytes of two. AVX2 has them in one
 //! register. AVX-512 uses AVX2's and a few better instructions, and has code of
 //! its own where its masks and permutations change the algorithm.
 
