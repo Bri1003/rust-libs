@@ -112,7 +112,6 @@ pub(crate) fn legal_end_state(x: u32) -> bool {
 
 /// One 32-bit field per lane.
 #[derive(Clone, Copy, Debug)]
-#[repr(C, align(32))]
 struct Row([u32; MAX_LANES]);
 
 /// All the lanes of a chunk, and the stream they share.
@@ -123,15 +122,15 @@ struct Machine<'a> {
     stream: &'a [u8],
     /// Control state of each lane.
     ctrl: Row,
-    /// The state before and after the symbol decode, as the two phases hold it.
-    x0: Row,
+    /// The state a symbol is decoded from: the update of one that waits is
+    /// still to make.
     x1: Row,
-    /// The one-byte input buffer: the byte, and whether it is full (0 or all ones).
+    /// The one-byte input buffer: the byte, and whether it is full.
     ib: Row,
-    ibf: Row,
-    /// The one-symbol output buffer: the symbol, and whether it is full (0 or all ones).
+    ibf: [bool; MAX_LANES],
+    /// The one-symbol output buffer: the symbol, and whether it is full.
     sym: Row,
-    symf: Row,
+    symf: [bool; MAX_LANES],
     /// Payload bytes the fragment has left to read, symbols the lane has left to produce.
     in_rem: Row,
     out_rem: Row,
@@ -141,8 +140,6 @@ struct Machine<'a> {
     written: Row,
     hdr3: [bool; MAX_LANES],
     flush: [bool; MAX_LANES],
-    q: [u8; MAX_LANES],
-    eab: [u8; MAX_LANES],
     done: [bool; MAX_LANES],
     final_state: [u32; MAX_LANES],
     /// The lanes whose slot of the symbol vector is full.
@@ -172,20 +169,17 @@ impl<'a> Machine<'a> {
             models,
             stream,
             ctrl: row(HDR0),
-            x0: row(0),
             x1: row(0),
             ib: row(0),
-            ibf: row(0),
+            ibf: [false; MAX_LANES],
             sym: row(0),
-            symf: row(0),
+            symf: [false; MAX_LANES],
             in_rem: row(0),
             out_rem: row(target as u32),
             model: row(0),
             written: row(0),
             hdr3: [false; MAX_LANES],
             flush: [false; MAX_LANES],
-            q: [0; MAX_LANES],
-            eab: [0; MAX_LANES],
             done: [false; MAX_LANES],
             final_state: [0; MAX_LANES],
             slots: 0,
@@ -197,7 +191,7 @@ impl<'a> Machine<'a> {
     }
 
     fn needs_byte(&self, j: usize) -> bool {
-        self.ibf.0[j] == 0
+        !self.ibf[j]
             && match self.ctrl.0[j] {
                 HDR0 | HDR1 | HDR2 => true,
                 PROC => self.in_rem.0[j] > 0,
@@ -210,14 +204,27 @@ impl<'a> Machine<'a> {
         self.models.advance(self.model.0[j] as usize, x, sym as u8)
     }
 
+    /// The state lane `j` goes on from: with the update of a symbol that waits.
+    #[inline]
+    fn settled(&self, j: usize) -> u32 {
+        let x = self.x1.0[j];
+        if self.symf[j] {
+            self.advance(j, x, self.sym.0[j])
+        } else {
+            x
+        }
+    }
+
     /// One clock of every lane. Tells whether anything happened.
     fn clock(&mut self, rec: &mut [u8]) -> Result<bool, Error> {
         let mut served = 0;
         let mut changed = false;
         let mut stalled = 0u32;
+        // The states the lanes that decode start from.
+        let mut x0 = [0; MAX_LANES];
         for j in 0..self.n {
             let bit = 1u32 << j;
-            let blocked = self.symf.0[j] != 0 && self.slots & bit != 0;
+            let blocked = self.symf[j] && self.slots & bit != 0;
             let needs = self.needs_byte(j);
             let byte = if needs && !blocked && served < FEED_WINDOW {
                 self.stream.get(self.pos).copied()
@@ -229,31 +236,27 @@ impl<'a> Machine<'a> {
                 continue;
             }
             if matches!(self.ctrl.0[j], PROC | DRAIN) {
-                self.x0.0[j] = if self.symf.0[j] != 0 {
-                    self.advance(j, self.x1.0[j], self.sym.0[j])
-                } else {
-                    self.x1.0[j]
-                };
+                x0[j] = self.settled(j);
             }
             if let Some(b) = byte {
                 self.ib.0[j] = u32::from(b);
-                self.ibf.0[j] = u32::MAX;
+                self.ibf[j] = true;
                 self.pos += 1;
                 served += 1;
                 changed = true;
             }
-            if self.symf.0[j] != 0 {
+            if self.symf[j] {
                 self.slots |= bit;
                 let w = self.written.0[j] as usize;
                 rec[w * 16 + j] = self.sym.0[j] as u8;
                 self.written.0[j] += 1;
-                self.symf.0[j] = 0;
+                self.symf[j] = false;
                 changed = true;
             }
         }
-        for j in 0..self.n {
+        for (j, x0) in x0.into_iter().enumerate().take(self.n) {
             if stalled >> j & 1 == 0 {
-                changed |= self.phase1(j)?;
+                changed |= self.phase1(j, x0)?;
             }
         }
         changed |= self.release();
@@ -264,7 +267,7 @@ impl<'a> Machine<'a> {
     /// symbol, the slots are released together. Tells whether they were.
     fn release(&mut self) -> bool {
         let active = (0..self.n)
-            .filter(|&j| !(self.done[j] && self.symf.0[j] == 0 && self.slots >> j & 1 == 0))
+            .filter(|&j| !(self.done[j] && !self.symf[j] && self.slots >> j & 1 == 0))
             .fold(0u32, |set, j| set | 1 << j);
         let released = self.slots != 0 && self.slots & active == active;
         if released {
@@ -368,15 +371,15 @@ impl<'a> Machine<'a> {
     }
 
     fn finished(&self) -> bool {
-        (0..self.n).all(|j| self.done[j] && self.symf.0[j] == 0)
+        (0..self.n).all(|j| self.done[j] && !self.symf[j])
     }
 
-    /// Phase 1 of a lane: the header machine, the renormalisation, the symbol.
-    /// Tells whether anything happened.
-    fn phase1(&mut self, j: usize) -> Result<bool, Error> {
+    /// Phase 1 of a lane: the header machine, or the renormalisation of the
+    /// state `x0` and the symbol. Tells whether anything happened.
+    fn phase1(&mut self, j: usize, x0: u32) -> Result<bool, Error> {
         match self.ctrl.0[j] {
             HDR0 | HDR1 | HDR2 => {
-                if self.ibf.0[j] == 0 {
+                if !self.ibf[j] {
                     return Ok(false);
                 }
                 self.header(j);
@@ -384,8 +387,7 @@ impl<'a> Machine<'a> {
             }
             PROC | DRAIN => {
                 let proc = self.ctrl.0[j] == PROC;
-                let x0 = self.x0.0[j];
-                let reads = proc && x0 < L && self.in_rem.0[j] > 0 && self.ibf.0[j] != 0;
+                let reads = proc && x0 < L && self.in_rem.0[j] > 0 && self.ibf[j];
                 let x = if reads {
                     (x0 & 0xFF_FFFF) << 8 | self.ib.0[j]
                 } else {
@@ -397,10 +399,10 @@ impl<'a> Machine<'a> {
                     self.sym.0[j] = u32::from(self.models.inverse(self.model.0[j] as usize, x));
                 }
                 self.x1.0[j] = x;
-                self.symf.0[j] = if produces { u32::MAX } else { 0 };
+                self.symf[j] = produces;
                 if reads {
                     self.in_rem.0[j] -= 1;
-                    self.ibf.0[j] = 0;
+                    self.ibf[j] = false;
                 }
                 Ok(self.transition(j)? || reads || produces)
             }
@@ -411,19 +413,18 @@ impl<'a> Machine<'a> {
     /// Lane `j`, in its header, reads the byte it holds.
     fn header(&mut self, j: usize) {
         let b = self.ib.0[j];
-        self.ibf.0[j] = 0;
+        self.ibf[j] = false;
         match self.ctrl.0[j] {
             HDR0 => {
                 self.in_rem.0[j] = 0;
                 self.ctrl.0[j] = HDR1;
-                self.q[j] = b as u8 & 15;
                 self.hdr3[j] = b & 0x20 != 0;
                 self.flush[j] = b & 0x10 != 0;
                 // A lane's alphabet has at least 4 bits, the narrowing takes at most 3.
-                self.eab[j] = self.alphabet_bits[j] - (b as u8 >> 6);
+                let eab = self.alphabet_bits[j] - (b as u8 >> 6);
+                self.model.0[j] = u32::from(eab) * 16 + (b & 15);
             }
             HDR1 => {
-                self.model.0[j] = u32::from(self.eab[j]) * 16 + u32::from(self.q[j]);
                 if self.hdr3[j] {
                     self.in_rem.0[j] = b;
                     self.ctrl.0[j] = HDR2;
@@ -444,13 +445,6 @@ impl<'a> Machine<'a> {
     /// has run down. Tells whether the lane changed state.
     fn transition(&mut self, j: usize) -> Result<bool, Error> {
         let x = self.x1.0[j];
-        let last = |m: &Self| {
-            if m.symf.0[j] != 0 {
-                m.advance(j, x, m.sym.0[j])
-            } else {
-                x
-            }
-        };
         if self.ctrl.0[j] == PROC {
             if self.in_rem.0[j] != 0 {
                 return Ok(false);
@@ -467,7 +461,7 @@ impl<'a> Machine<'a> {
             } else {
                 self.done[j] = true;
                 self.ctrl.0[j] = IDLE;
-                self.final_state[j] = last(self);
+                self.final_state[j] = self.settled(j);
             }
             Ok(true)
         } else if x <= L {
@@ -478,13 +472,12 @@ impl<'a> Machine<'a> {
             if self.out_rem.0[j] > 0 {
                 self.ctrl.0[j] = HDR0;
                 if self.flush[j] {
-                    self.x0.0[j] = 0;
                     self.x1.0[j] = 0;
                 }
             } else {
                 self.ctrl.0[j] = IDLE;
                 self.done[j] = true;
-                self.final_state[j] = last(self);
+                self.final_state[j] = self.settled(j);
             }
             Ok(true)
         } else {
@@ -659,8 +652,8 @@ mod tests {
             self.next() % n
         }
 
-        fn mask(&mut self, odds: u32) -> u32 {
-            if self.below(odds) == 0 { u32::MAX } else { 0 }
+        fn one_in(&mut self, odds: u32) -> bool {
+            self.below(odds) == 0
         }
     }
 
@@ -679,20 +672,6 @@ mod tests {
         }
     }
 
-    /// What lane `j` goes on from: its state with the update of a symbol that
-    /// waits, and its input buffer.
-    fn settled(m: &Machine<'_>, j: usize) -> (u32, u32) {
-        let x = m.x1.0[j];
-        (
-            if m.symf.0[j] != 0 {
-                m.advance(j, x, m.sym.0[j])
-            } else {
-                x
-            },
-            m.ibf.0[j] & m.ib.0[j],
-        )
-    }
-
     /// The same lanes, and the same symbols handed over: what a record has
     /// past those is the kernels' to write on.
     fn assert_same(what: &str, a: (&Machine<'_>, &[u8]), b: (&Machine<'_>, &[u8])) {
@@ -700,8 +679,6 @@ mod tests {
         let n = m.n;
         for (name, a, b) in [
             ("ctrl", &m.ctrl, &v.ctrl),
-            ("ibf", &m.ibf, &v.ibf),
-            ("symf", &m.symf, &v.symf),
             ("in_rem", &m.in_rem, &v.in_rem),
             ("out_rem", &m.out_rem, &v.out_rem),
             ("model", &m.model, &v.model),
@@ -710,12 +687,14 @@ mod tests {
             assert_eq!(a.0[..n], b.0[..n], "{what}: {name}");
         }
         for j in 0..n {
-            assert_eq!(settled(m, j), settled(v, j), "{what}: lane {j}");
-            let waits = m.symf.0[j] != 0;
-            assert!(!waits || m.sym.0[j] == v.sym.0[j], "{what}: symbol {j}");
+            assert_eq!(m.settled(j), v.settled(j), "{what}: lane {j}");
+            assert!(!m.ibf[j] || m.ib.0[j] == v.ib.0[j], "{what}: byte {j}");
+            assert!(!m.symf[j] || m.sym.0[j] == v.sym.0[j], "{what}: symbol {j}");
         }
-        let flags = |m: &Machine<'_>| (m.hdr3, m.flush, m.q, m.eab, m.done, m.final_state);
+        let flags = |m: &Machine<'_>| (m.hdr3, m.flush, m.done, m.final_state);
         assert_eq!(flags(m), flags(v), "{what}: header and end");
+        let full = |m: &Machine<'_>| (m.ibf, m.symf);
+        assert_eq!(full(m), full(v), "{what}: buffers");
         assert_eq!((m.slots, m.pos), (v.slots, v.pos), "{what}: slots");
         let e = m.element();
         assert_eq!(rec[..e * 16], vector_rec[..e * 16], "{what}: records");
@@ -765,19 +744,13 @@ mod tests {
                     _ => PROC,
                 };
                 let payload = m.ctrl.0[j] == PROC;
-                m.eab[j] = bits[j] - r.below(4) as u8;
-                m.q[j] = r.below(16) as u8;
                 m.hdr3[j] = r.below(2) == 0;
                 m.flush[j] = r.below(5) == 0;
                 m.x1.0[j] = edge_state(&mut r);
                 if drain && m.x1.0[j] <= L && r.below(4) != 0 {
                     m.x1.0[j] = L + 1 + r.below(1 << 20);
                 }
-                m.ibf.0[j] = if payload {
-                    r.mask(if crowded == 0 { 8 } else { 2 })
-                } else {
-                    0
-                };
+                m.ibf[j] = payload && r.one_in(if crowded == 0 { 8 } else { 2 });
                 m.ib.0[j] = r.next() & 0xFF;
                 let spread = if r.below(3) == 0 { 3 } else { 1000 };
                 m.in_rem.0[j] = match m.ctrl.0[j] {
@@ -802,13 +775,13 @@ mod tests {
                 // The symbol that waits is the one of the state, which is above
                 // the floor; a lane begins a header with none.
                 let holds = m.x1.0[j] > L && (payload || m.ctrl.0[j] == DRAIN);
-                m.symf.0[j] = if holds { r.mask(2) } else { 0 };
+                m.symf[j] = holds && r.one_in(2);
                 m.sym.0[j] = u32::from(models.inverse(m.model.0[j] as usize, m.x1.0[j]));
-                slot_zero += usize::from(m.symf.0[j] != 0 && m.x1.0[j] & 0xFFFF == 0);
+                slot_zero += usize::from(m.symf[j] && m.x1.0[j] & 0xFFFF == 0);
                 let slot = r.below(3) == 0;
                 m.slots |= u32::from(slot) << j;
                 m.written.0[j] = (elem + usize::from(slot)) as u32;
-                let made = u32::from(slot) + u32::from(m.symf.0[j] != 0);
+                let made = u32::from(slot) + u32::from(m.symf[j]);
                 m.out_rem.0[j] = symbols + r.below(2) * r.below(20) - made;
                 if slot {
                     rec[elem * 16 + j] = 1 + r.below(255) as u8;
@@ -897,7 +870,6 @@ mod tests {
     fn clone_machine<'a>(m: &Machine<'a>, path: Path) -> Machine<'a> {
         let mut c = Machine::new(m.models, m.alphabet_bits, 0, m.stream, path);
         c.ctrl = m.ctrl;
-        c.x0 = m.x0;
         c.x1 = m.x1;
         c.ib = m.ib;
         c.ibf = m.ibf;
@@ -909,8 +881,6 @@ mod tests {
         c.written = m.written;
         c.hdr3 = m.hdr3;
         c.flush = m.flush;
-        c.q = m.q;
-        c.eab = m.eab;
         c.done = m.done;
         c.final_state = m.final_state;
         c.slots = m.slots;

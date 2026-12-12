@@ -475,7 +475,7 @@ fn every_dictionary_slot_is_reached_alike() {
 fn bc2_follows_the_endpoint_reference_for_alpha_and_the_index_one_for_positions() {
     let mut rank = [[0u8; 4]; 256];
     rank[5] = [1, 2, 3, 0];
-    let mut dictionary: bcrans::bc2::Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
+    let mut dictionary: bcrans::Bc2Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
     dictionary[0] = ([15; 16], [1, 2, 3, 4, 5, 6], [1; 16]);
     let ours = bcrans::Tables::parse(&table_bytes(1))
         .and_then(|t| t.with_bc2(&rank, &dictionary))
@@ -530,7 +530,7 @@ fn bc2_needs_its_tables_and_checks_them() {
     );
     assert!(bcrans::decode(2, &stream, &mut out, &p.ours).is_ok());
 
-    let with = |rank: &[[u8; 4]; 256], dictionary: &bcrans::bc2::Dictionary| {
+    let with = |rank: &[[u8; 4]; 256], dictionary: &bcrans::Bc2Dictionary| {
         let theirs = fast_bcpack::Tables::parse(&bytes)
             .unwrap()
             .with_bc2(rank, dictionary)
@@ -543,7 +543,7 @@ fn bc2_needs_its_tables_and_checks_them() {
         ours
     };
     let rank = [[0u8; 4]; 256];
-    let dictionary: bcrans::bc2::Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
+    let dictionary: bcrans::Bc2Dictionary = [([0; 16], [0; 6], [0; 16]); 255];
     assert!(with(&rank, &dictionary));
     let mut bad = rank;
     bad[255][3] = 4;

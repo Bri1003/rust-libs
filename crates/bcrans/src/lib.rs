@@ -23,7 +23,7 @@
 //! ```
 
 mod bc1;
-pub mod bc2;
+mod bc2;
 mod bc6h;
 mod bc6h_layout;
 mod bc7;
@@ -34,6 +34,7 @@ mod format;
 mod model;
 mod table_file;
 
+pub use bc2::{Bc2Dictionary, Bc2Rank};
 pub use error::Error;
 pub use table_file::{TABLES_SIZE, Tables};
 
@@ -195,7 +196,7 @@ fn drive(
 ) {
     let mut pool = std::mem::take(&mut scratch.records);
     pool.resize_with(2, Vec::new);
-    let mut slots: [Option<(usize, Mode, engine::Job<'_>)>; 2] = [None, None];
+    let mut slots: [Option<(usize, Mode, usize, engine::Job<'_>)>; 2] = [None, None];
     let mut next = 0;
     loop {
         for slot in &mut slots {
@@ -216,7 +217,7 @@ fn drive(
                             rec,
                             path,
                         );
-                        *slot = Some((i, mode, job));
+                        *slot = Some((i, mode, target, job));
                     }
                     Err(e) => done(i, Err(e)),
                 }
@@ -224,15 +225,14 @@ fn drive(
         }
         match &mut slots {
             [None, None] => break,
-            [Some((_, _, a)), Some((_, _, b))] => engine::step(a, Some(b)),
-            [Some((_, _, a)), None] | [None, Some((_, _, a))] => engine::step(a, None),
+            [Some((.., a)), Some((.., b))] => engine::step(a, Some(b)),
+            [Some((.., a)), None] | [None, Some((.., a))] => engine::step(a, None),
         }
         for slot in &mut slots {
-            if slot.as_ref().is_some_and(|(_, _, job)| job.is_finished()) {
-                let (i, mode, job) = slot.take().expect("a finished job");
+            if slot.as_ref().is_some_and(|(.., job)| job.is_finished()) {
+                let (i, mode, target, job) = slot.take().expect("a finished job");
                 let (entropy, rec) = job.into_parts();
                 let r = &mut requests[i];
-                let target = r.out.len() / mode.block_bytes() * mode.symbols_per_block();
                 done(
                     i,
                     entropy.and_then(|consumed| {

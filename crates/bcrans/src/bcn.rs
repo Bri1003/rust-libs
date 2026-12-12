@@ -201,22 +201,29 @@ fn words(layout: &Layout, st: &State) -> [u64; 2] {
     match layout.mode {
         Mode::Bc4 => [alpha(&st.ep, &st.ix), 0],
         Mode::Bc5 => [alpha(&st.ep, &st.ix), alpha(&st.ep[2..], &st.ix[16..])],
-        _ => {
-            let e = st.ep.map(u64::from);
-            let endpoints = e[2] << 11 | e[3] << 5 | e[4] | (e[5] << 11 | e[6] << 5 | e[7]) << 16;
-            let colour = st.ix[16..]
-                .iter()
-                .enumerate()
-                .fold(endpoints, |acc, (p, &x)| acc | u64::from(x) << (32 + 2 * p));
-            [alpha(&st.ep, &st.ix), colour]
-        }
+        _ => [
+            alpha(&st.ep, &st.ix),
+            colour_state(&st.ep[2..], &st.ix[16..]),
+        ],
     }
+}
+
+/// The widths of a colour half's endpoint fields: R0 G0 B0 R1 G1 B1.
+pub(crate) const COLOUR_BITS: [u8; 6] = [5, 6, 5, 5, 6, 5];
+
+/// A colour half as a word, from its endpoint fields and its positions.
+pub(crate) fn colour_state(ep: &[u8], ix: &[u8]) -> u64 {
+    let e = |k: usize| u64::from(ep[k]);
+    let endpoints = e(0) << 11 | e(1) << 5 | e(2) | (e(3) << 11 | e(4) << 5 | e(5)) << 16;
+    ix.iter()
+        .enumerate()
+        .fold(endpoints, |acc, (p, &x)| acc | u64::from(x) << (32 + 2 * p))
 }
 
 /// A zigzag symbol as a residual modulo 256.
 #[inline]
 fn zigzag(v: u8) -> u64 {
-    u64::from(v >> 1 ^ 0u8.wrapping_sub(v & 1))
+    u64::from(format::unzigzag(v) as u8)
 }
 
 /// Two alpha endpoint residuals as the endpoint fields of a word.

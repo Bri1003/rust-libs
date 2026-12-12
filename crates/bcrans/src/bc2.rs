@@ -24,20 +24,18 @@
 //! as they are.
 
 use crate::{
-    bcn::{self, COLOUR, Half},
+    bcn::{self, COLOUR, COLOUR_BITS, Half},
     error::Error,
     format::{self, Records},
 };
 
 /// Quadrant rank to the position residuals of TL, TR, BL, BR.
-pub type Rank = [[u8; 4]; 256];
+pub type Bc2Rank = [[u8; 4]; 256];
 
 /// The 255 dictionary entries, entry k standing for the block -1 - k: 16 alpha
 /// values held 8 below the stored ones, R0 G0 B0 R1 G1 B1, and 16 positions on
 /// the colour line (0 to 3, as for BC3).
-pub type Dictionary = [([u8; 16], [u8; 6], [u8; 16]); 255];
-
-const ENDPOINT_BITS: [u32; 6] = [5, 6, 5, 5, 6, 5];
+pub type Bc2Dictionary = [([u8; 16], [u8; 6], [u8; 16]); 255];
 
 /// The rank table and the dictionary, as words for the rebuild.
 pub(crate) struct Tables {
@@ -46,7 +44,7 @@ pub(crate) struct Tables {
 }
 
 impl Tables {
-    pub(crate) fn new(rank: &Rank, dictionary: &Dictionary) -> Result<Tables, Error> {
+    pub(crate) fn new(rank: &Bc2Rank, dictionary: &Bc2Dictionary) -> Result<Tables, Error> {
         if rank.iter().flatten().any(|&v| v > 3) {
             return Err(Error::Tables("a BC2 rank is out of range"));
         }
@@ -54,8 +52,8 @@ impl Tables {
         for (alpha, endpoints, indices) in dictionary {
             let fit = endpoints
                 .iter()
-                .zip(ENDPOINT_BITS)
-                .all(|(&v, bits)| u32::from(v) >> bits == 0);
+                .zip(COLOUR_BITS)
+                .all(|(&v, bits)| v >> bits == 0);
             if alpha.iter().any(|&v| v > 15) || !fit || indices.iter().any(|&v| v > 3) {
                 return Err(Error::Tables("a BC2 dictionary entry is out of range"));
             }
@@ -63,13 +61,7 @@ impl Tables {
                 .iter()
                 .enumerate()
                 .fold(0, |acc, (p, &a)| acc | u64::from(a) << (4 * p));
-            let e = endpoints.map(u64::from);
-            let ends = e[0] << 11 | e[1] << 5 | e[2] | (e[3] << 11 | e[4] << 5 | e[5]) << 16;
-            let colour = indices
-                .iter()
-                .enumerate()
-                .fold(ends, |acc, (p, &x)| acc | u64::from(x) << (32 + 2 * p));
-            words.push([alpha, colour]);
+            words.push([alpha, bcn::colour_state(endpoints, indices)]);
         }
         Ok(Tables {
             quads: std::array::from_fn(|s| {

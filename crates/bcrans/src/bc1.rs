@@ -36,19 +36,12 @@ impl Tables {
     /// each) and dictionary entries: the endpoint fields and the 16 pixel
     /// positions.
     pub(crate) fn new(ranks: &[u8; 256], dictionary: &[([u8; 6], [u8; 16])]) -> Tables {
-        let word = |(e, p): &([u8; 6], [u8; 16])| {
-            let e = e.map(u64::from);
-            let endpoints = e[0] << 11 | e[1] << 5 | e[2] | (e[3] << 11 | e[4] << 5 | e[5]) << 16;
-            [
-                p.iter().enumerate().fold(endpoints, |acc, (k, &pos)| {
-                    acc | u64::from(pos) << (32 + 2 * k)
-                }),
-                0,
-            ]
-        };
         Tables {
             quads: std::array::from_fn(|s| bcn::quad_word(ranks[s])),
-            dictionary: dictionary.iter().map(word).collect(),
+            dictionary: dictionary
+                .iter()
+                .map(|(e, p)| [bcn::colour_state(e, p), 0])
+                .collect(),
         }
     }
 }

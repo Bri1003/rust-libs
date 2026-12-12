@@ -360,8 +360,7 @@ const EP_LUT: [[u8; 256]; 8] = {
     while shift < 8 {
         let mut v = 0;
         while v < 256 {
-            let z = (v >> 1) as i32 ^ -((v & 1) as i32);
-            t[shift][v] = (z << shift) as u8;
+            t[shift][v] = (format::unzigzag(v as u8) << shift) as u8;
             v += 1;
         }
         shift += 1;
@@ -370,8 +369,7 @@ const EP_LUT: [[u8; 256]; 8] = {
 };
 
 const fn ix_residual(code: usize, bi: usize) -> u16 {
-    let z = (code >> 1) as i32 ^ -((code & 1) as i32);
-    ((z << (2 - bi)) & 0xF) as u16
+    ((format::unzigzag(code as u8) << (2 - bi)) & 0xF) as u16
 }
 
 /// The two residuals of an index symbol, left pixel in the low byte, for

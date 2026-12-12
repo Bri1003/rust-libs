@@ -1,7 +1,7 @@
 //! The lanes of a chunk as the kernels step them: sixteen lanes of 16 bits,
 //! with the flags as sets of lanes.
 
-use super::{DRAIN, FEED_WINDOW, HDR0, HDR1, HDR2, MAX_LANES, Machine, PROC};
+use super::{DRAIN, FEED_WINDOW, HDR0, HDR1, HDR2, Machine, PROC};
 #[cfg(target_arch = "x86_64")]
 use crate::model::Segments;
 
@@ -116,9 +116,8 @@ impl Lanes {
     /// end of the stream, or of a lane's symbols.
     pub(super) fn enter(m: &mut Machine<'_>) -> Option<Lanes> {
         let n = m.n;
-        let has = |row: &[u32; MAX_LANES], j: usize| row[j] != 0;
         let total = std::array::from_fn(|j| {
-            (m.written.0[j] + m.out_rem.0[j]) as usize + usize::from(has(&m.symf.0, j))
+            (m.written.0[j] + m.out_rem.0[j]) as usize + usize::from(m.symf[j])
         });
         let e = m.element();
         let e_end = total[..n].iter().min()?.saturating_sub(2);
@@ -152,15 +151,14 @@ impl Lanes {
                 HDR0 | HDR1 | HDR2 => l.headers |= bit,
                 _ => return None,
             }
-            l.set_state(j, m.x1.0[j]);
+            l.set_state(j, m.settled(j));
             l.sym[j] = m.sym.0[j] as u8 as u16;
-            if has(&m.ibf.0, j) {
+            if m.ibf[j] {
                 l.ibf |= bit;
                 l.ib[j] = m.ib.0[j] as u8 as u16;
             }
-            if has(&m.symf.0, j) {
+            if m.symf[j] {
                 l.symf |= bit;
-                l.set_state(j, m.advance(j, m.x1.0[j], m.sym.0[j]));
             }
             #[cfg(target_arch = "x86_64")]
             m.set_row(j);
@@ -172,12 +170,11 @@ impl Lanes {
     pub(super) fn leave(&self, m: &mut Machine<'_>) {
         for j in 0..m.n {
             let bit = 1u16 << j;
-            let full = |set: u16| if set & bit != 0 { u32::MAX } else { 0 };
             m.ib.0[j] = u32::from(self.ib[j]);
-            m.ibf.0[j] = full(self.ibf);
+            m.ibf[j] = self.ibf & bit != 0;
             m.sym.0[j] = u32::from(self.sym[j]);
-            m.symf.0[j] = full(self.symf);
-            m.x1.0[j] = if self.symf & bit != 0 {
+            m.symf[j] = self.symf & bit != 0;
+            m.x1.0[j] = if m.symf[j] {
                 m.models
                     .before(m.model.0[j] as usize, self.state(j), self.sym[j] as u8)
             } else {
@@ -188,7 +185,7 @@ impl Lanes {
             }
             let written = self.e + usize::from(self.slots & bit != 0);
             m.written.0[j] = written as u32;
-            m.out_rem.0[j] = (self.total[j] - written - usize::from(self.symf & bit != 0)) as u32;
+            m.out_rem.0[j] = (self.total[j] - written - usize::from(m.symf[j])) as u32;
         }
         m.slots = u32::from(self.slots);
         m.pos = self.pos;

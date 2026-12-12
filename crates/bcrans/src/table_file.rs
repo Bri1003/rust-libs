@@ -3,7 +3,9 @@
 use std::fmt;
 
 use crate::{
-    bc1, bc2, bc6h, bc7,
+    bc1,
+    bc2::{self, Bc2Dictionary, Bc2Rank},
+    bc6h, bc7,
     bcn::{self, Layout, State as BcnState},
     error::Error,
     model::{MAX_SEGMENTS, MODELS, Model, ModelSet},
@@ -112,7 +114,7 @@ impl Tables {
         let mut bc1_dictionary = Vec::with_capacity(DICTIONARY);
         for _ in 0..DICTIONARY {
             let (e, p) = (r.take::<6>(), r.take::<16>());
-            let wide = e.iter().zip([5, 6, 5, 5, 6, 5]).any(|(&v, w)| v >> w != 0);
+            let wide = e.iter().zip(bcn::COLOUR_BITS).any(|(&v, w)| v >> w != 0);
             if wide || p.iter().any(|&p| p > 3) {
                 return Err(Error::Tables("a BC1 dictionary entry is out of range"));
             }
@@ -211,11 +213,7 @@ impl Tables {
     /// position residuals of its pixels TL, TR, BL, BR, and an entry is 16
     /// alpha values held 8 below the stored ones, R0 G0 B0 R1 G1 B1, and 16
     /// positions on the colour line. Without them BC2 chunks are refused.
-    pub fn with_bc2(
-        mut self,
-        rank: &bc2::Rank,
-        dictionary: &bc2::Dictionary,
-    ) -> Result<Tables, Error> {
+    pub fn with_bc2(mut self, rank: &Bc2Rank, dictionary: &Bc2Dictionary) -> Result<Tables, Error> {
         self.bc2 = Some(bc2::Tables::new(rank, dictionary)?);
         Ok(self)
     }

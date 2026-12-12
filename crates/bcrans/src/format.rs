@@ -95,8 +95,8 @@ impl<'a> Records<'a> {
 
 /// Zigzag code to signed value: 0, 1, 2, 3, 4 to 0, -1, +1, -2, +2.
 #[inline]
-pub(crate) fn unzigzag(v: u8) -> i32 {
-    i32::from(v >> 1) ^ -i32::from(v & 1)
+pub(crate) const fn unzigzag(v: u8) -> i32 {
+    (v >> 1) as i32 ^ -((v & 1) as i32)
 }
 
 /// Two 4-bit symbols as one byte: `even` on bits 0, 2, 4, 6, `odd` on 1, 3, 5, 7.
