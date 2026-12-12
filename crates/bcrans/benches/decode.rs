@@ -70,8 +70,10 @@ fn main() {
     ] {
         let blocks = 32_768;
         let size = blocks * block_bytes;
+        // Even seeds: the encoder makes the same stream of an even seed and the
+        // next, and two equal chunks together would stop at the same clocks.
         let chunks: Vec<Vec<u8>> = (0..8)
-            .map(|k| encode::synthetic(mode, 100 + k, blocks, 4_000, &theirs).0)
+            .map(|k| encode::synthetic(mode, 100 + 2 * k, blocks, 4_000, &theirs).0)
             .collect();
         let mut outs = vec![vec![0u8; size]; chunks.len()];
         let total = size * chunks.len();
