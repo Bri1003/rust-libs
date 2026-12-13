@@ -14,7 +14,7 @@ tag.
 
 ```toml
 [dependencies]
-hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.4.0" }
+hold = { git = "https://github.com/Bri1003/rust-libs", tag = "hold-v0.4.1" }
 bcrans = { git = "https://github.com/Bri1003/rust-libs", tag = "bcrans-v0.2.0" }
 ```
 

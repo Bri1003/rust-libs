@@ -18,7 +18,8 @@ what is freed:
   of any size. Before the system makes memory for one of 1 MiB or more, the full
   caches of all the threads are emptied into the regions; if it still has to, it
   adds what is missing where most of the memory is, and up to 4 MiB of small
-  pages that a phase now over has left go back to it. A block grows and shrinks where it is when what follows is free.
+  pages that a phase now over has left go back to it. A block grows and shrinks
+  where it is when what follows is free.
 - **Past that**, the system, each time.
 
 What it holds is bounded (the large blocks by a 32nd of the memory the process
@@ -103,8 +104,9 @@ and which addresses the blocks have decides the time. With the writes 4160
 bytes apart (`large-staggered`) Hold is ahead.
 
 `mt-large-grow` (jobs of different sizes side by side, with buffers that double up
-to 16 MiB) was measured later, with other programs running. What counts there is
-the peak: 675 MiB, against 727 of hold 0.4.0 and 842 of mimalloc.
+to 16 MiB) was measured on 0.4.1, with other programs running. What counts there
+is the peak: 675 MiB, against 727 of hold 0.4.0 and 842 of mimalloc. The other
+rows are of 0.4.0: 0.4.1, run against it, showed no difference beyond the noise.
 
 `small-churn` moves between 10 and 13 ns with where the compiler puts the code,
 the source being the same.
@@ -173,7 +175,7 @@ other programs running: the time says nothing there, the memory does.
 | --- | --- | --- | --- |
 | hold 0.3.1 | 1567 | 1632 | 1.9 million |
 | hold 0.4.0 | 1702 | 1746 | 3.1 million |
-| hold after 0.4.0 | 1541 | 1580 | 1.5 million |
+| hold 0.4.1 | 1541 | 1580 | 1.5 million |
 
 0.4.0 was worse than the version before it: the free memory was there, but in the
 other threads' caches or in pieces next to memory not made yet, and the system
