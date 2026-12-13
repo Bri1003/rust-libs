@@ -12,7 +12,7 @@ use std::cell::UnsafeCell;
 use crate::barrier;
 use crate::lock::{Mutex, Wait, lock, try_lock};
 use crate::sync::{
-    AtomicBool, AtomicU32,
+    AtomicBool,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -25,13 +25,17 @@ pub(crate) struct Biased<T> {
     shared: AtomicBool,
     /// The owner is in without the mutex.
     busy: AtomicBool,
+    mutex: Mutex<Seen>,
+    value: UnsafeCell<T>,
+}
+
+/// What those who take the mutex have seen of each other.
+struct Seen {
     /// The owner's turns under the mutex since another thread was in.
-    turns: AtomicU32,
-    mutex: Mutex<()>,
+    turns: u32,
     /// The owner stayed in past a whole wait: from then on it is waited for
     /// only a few spins, until it is seen out.
-    stuck: AtomicBool,
-    value: UnsafeCell<T>,
+    stuck: bool,
 }
 
 // SAFETY: the value is reached by one thread at a time (see `own` and
@@ -43,9 +47,10 @@ impl<T> Biased<T> {
         Self {
             shared: AtomicBool::new(false),
             busy: AtomicBool::new(false),
-            turns: AtomicU32::new(0),
-            mutex: Mutex::new(()),
-            stuck: AtomicBool::new(false),
+            mutex: Mutex::new(Seen {
+                turns: 0,
+                stuck: false,
+            }),
             value: UnsafeCell::new(value),
         }
     }
@@ -67,14 +72,13 @@ impl<T> Biased<T> {
             return Some(out);
         }
         self.busy.store(false, Release);
-        let _held = lock(&self.mutex)?;
+        let mut seen = lock(&self.mutex)?;
         // SAFETY: the mutex is held, and the owner is here.
         let out = f(unsafe { &mut *self.value.get() });
         // Nobody else for a while: the owner is alone again. Whoever comes
         // next takes the mutex first, and so sees it.
-        let turns = self.turns.load(Relaxed) + 1;
-        self.turns.store(turns, Relaxed);
-        if turns >= REBIAS_AFTER && barrier::available() {
+        seen.turns += 1;
+        if seen.turns >= REBIAS_AFTER && barrier::available() {
             self.shared.store(false, Relaxed);
         }
         Some(out)
@@ -84,17 +88,17 @@ impl<T> Biased<T> {
     /// into the one before it, unless there is no barrier. False if the
     /// mutex is not given back: this thread cannot be the owner.
     pub(crate) fn adopt(&self) -> bool {
-        let Some(_held) = lock(&self.mutex) else {
+        let Some(mut seen) = lock(&self.mutex) else {
             return false;
         };
-        self.stuck.store(false, Relaxed);
+        seen.stuck = false;
         self.shared.store(!barrier::available(), Relaxed);
         true
     }
 
-    /// The mutex held: from now on the owner takes it too.
-    fn share(&self) {
-        self.turns.store(0, Relaxed);
+    /// From now on the owner takes the mutex too.
+    fn share(&self, seen: &mut Seen) {
+        seen.turns = 0;
         if !self.shared.load(Relaxed) {
             self.shared.store(true, Relaxed);
             barrier::heavy();
@@ -104,24 +108,24 @@ impl<T> Biased<T> {
     /// `f` on the value, by any thread, waiting for it; `None` if whoever
     /// is in does not come out.
     pub(crate) fn remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let _held = lock(&self.mutex)?;
-        self.share();
+        let mut seen = lock(&self.mutex)?;
+        self.share(&mut seen);
         let mut wait = Wait::new();
         while self.busy.load(Acquire) {
-            if (wait.spun() && self.stuck.load(Relaxed)) || !wait.pause() {
-                self.stuck.store(true, Relaxed);
+            if (wait.spun() && seen.stuck) || !wait.pause() {
+                seen.stuck = true;
                 return None;
             }
         }
-        self.stuck.store(false, Relaxed);
+        seen.stuck = false;
         // SAFETY: the mutex is held and the owner is not in without it.
         Some(f(unsafe { &mut *self.value.get() }))
     }
 
     /// [`Biased::remote`] if nobody is in now.
     pub(crate) fn try_remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let _held = try_lock(&self.mutex)?;
-        self.share();
+        let mut seen = try_lock(&self.mutex)?;
+        self.share(&mut seen);
         // SAFETY: as in `remote`.
         (!self.busy.load(Acquire)).then(|| f(unsafe { &mut *self.value.get() }))
     }

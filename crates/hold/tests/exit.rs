@@ -6,27 +6,28 @@
 
 #![cfg(windows)]
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout};
 use std::hint::black_box;
-use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hold::Hold;
-use windows_sys::Win32::System::Threading::{INFINITE, TerminateThread, WaitForSingleObject};
 
 #[global_allocator]
 static ALLOC: Hold = Hold;
 
 static DONE: AtomicBool = AtomicBool::new(false);
 
-/// Threads that spend their time where hold takes its locks and marks.
+/// Threads that spend their time where hold takes its locks and passes pages
+/// and blocks from one thread to another.
 fn busy_threads() -> Vec<JoinHandle<()>> {
     let (tx, rx) = sync_channel::<Vec<Box<[u8; 64]>>>(2);
     vec![
-        // The lock of every segment.
+        // A walk of every segment.
         std::thread::spawn(|| {
             loop {
                 black_box(hold::held());
@@ -45,7 +46,7 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
                 black_box(vec![1u8; 2 << 20]);
             }
         }),
-        // Small blocks freed by another thread: marks and lists of orphans.
+        // Small blocks freed by another thread: full pages taken on.
         std::thread::spawn(move || {
             loop {
                 let batch = (0..400).map(|_| Box::new([1u8; 64])).collect();
@@ -73,24 +74,14 @@ fn use_everything() {
         (100, 128 << 10),
     ] {
         let layout = Layout::from_size_align(size, align).unwrap();
-        let grown = Layout::from_size_align(size * 3, align).unwrap();
-        // SAFETY: non-zero sizes; each block resized and given back with
-        // the layout it has then.
+        // SAFETY: a non-zero size; given back as taken.
         unsafe {
             let plain = ALLOC.alloc(layout);
             assert!(!plain.is_null() && (plain as usize).is_multiple_of(align));
             plain.write_bytes(1, size);
             ALLOC.dealloc(plain, layout);
-
-            let at = ALLOC.alloc_zeroed(layout);
-            assert!(!at.is_null() && (at as usize).is_multiple_of(align));
-            assert_eq!(at.add(size - 1).read(), 0);
-            at.write_bytes(7, size);
-            let at = ALLOC.realloc(at, layout, grown.size());
-            assert!(!at.is_null() && (at as usize).is_multiple_of(align));
-            assert_eq!(at.add(size - 1).read(), 7);
-            ALLOC.dealloc(at, grown);
         }
+        common::keeps_its_bytes(size, align);
     }
     black_box(hold::held());
     hold::release();
@@ -100,7 +91,7 @@ fn use_everything() {
 
 #[test]
 fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
-    // Enough segments that a walk of them all holds its lock for long.
+    // Enough segments that a walk of them all takes long.
     let kept: Vec<Box<[u8; 1024]>> = (0..64 << 10).map(|_| Box::new([1u8; 1024])).collect();
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(20));
@@ -128,15 +119,7 @@ fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
     black_box(vec![1u8; 5 << 20]);
 
     hold::process_exiting();
-    for t in &threads {
-        let handle = t.as_raw_handle().cast();
-        // SAFETY: a thread of this test, which runs only the code above;
-        // ending it where it is is what is being tried.
-        unsafe {
-            TerminateThread(handle, 0);
-            WaitForSingleObject(handle, INFINITE);
-        }
-    }
+    common::end(&threads);
     let held = hold::held_large();
     let (rounding, misses) = (hold::rounding(), hold::misses());
     assert!(held >= 5 << 20, "nothing held to look at: {held}");

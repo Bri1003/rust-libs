@@ -9,14 +9,13 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64, AtomicUsize,
+    AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
 
 use crate::large::{self, LISTS, PIECE, Step};
 use crate::lock::{STALL, Wait};
-use crate::segment::POOLS;
 use crate::slab;
 
 /// How often the held blocks decay when nobody reports ticks, or the one
@@ -36,28 +35,15 @@ pub fn set_decay(every: Duration) {
 /// that recurs uses is kept the same everywhere.
 pub const DECAY_TICKS: u64 = 1200;
 
+/// The ticks reported so far; 0: the caller has none.
 static TICKS: AtomicU64 = AtomicU64::new(0);
-
-/// The caller reports its ticks: the clock is not looked at while it does.
-static TICKED: AtomicBool = AtomicBool::new(false);
-
-/// A step is owed by the ticks: the next slow path begins it.
-static DUE: AtomicBool = AtomicBool::new(false);
 
 /// The caller's clock advanced `n` ticks (a step of a loop, a request: any
 /// unit of work that recurs). From the first call the decay follows these
 /// ticks instead of the machine's clock, a step every [`DECAY_TICKS`]; the
 /// allocator's slow paths do the work, not this call.
 pub fn advance_ticks(n: u64) {
-    if n == 0 {
-        return;
-    }
-    TICKED.store(true, Relaxed);
-    let before = TICKS.fetch_add(n, Relaxed);
-    // Written so that no count of ticks overflows.
-    if n >= DECAY_TICKS - before % DECAY_TICKS {
-        DUE.store(true, Relaxed);
-    }
+    TICKS.fetch_add(n, Relaxed);
 }
 
 /// Periods of the clock ([`set_decay`]) with no tick reported, past which
@@ -76,10 +62,11 @@ fn clock_ns() -> u64 {
 fn ticking() -> bool {
     static SEEN_TICKS: AtomicU64 = AtomicU64::new(0);
     static SEEN_NS: AtomicU64 = AtomicU64::new(0);
-    if !TICKED.load(Relaxed) {
+    let ticks = TICKS.load(Relaxed);
+    if ticks == 0 {
         return false;
     }
-    let (ticks, now) = (TICKS.load(Relaxed), clock_ns());
+    let now = clock_ns();
     if SEEN_TICKS.swap(ticks, Relaxed) != ticks {
         SEEN_NS.store(now, Relaxed);
         return true;
@@ -99,32 +86,49 @@ fn passed(last: &AtomicU64, every: u64, clock: impl FnOnce() -> u64) -> bool {
     now.wrapping_sub(at) >= every && last.compare_exchange(at, now, Release, Relaxed).is_ok()
 }
 
+/// When something that comes every so much of a period last did.
+struct Last {
+    ns: AtomicU64,
+    ticks: AtomicU64,
+}
+
+impl Last {
+    const fn new() -> Self {
+        Self {
+            ns: AtomicU64::new(0),
+            ticks: AtomicU64::new(0),
+        }
+    }
+
+    /// Whether a `share`th of a period has passed since it last had. The time
+    /// is the caller's while it ticks: a paused caller keeps what it holds.
+    fn passed(&self, share: u64) -> bool {
+        if ticking() {
+            passed(&self.ticks, DECAY_TICKS / share, || TICKS.load(Relaxed))
+        } else {
+            passed(&self.ns, DECAY_NS.load(Relaxed) / share, clock_ns)
+        }
+    }
+}
+
 /// The share of a period for which a block has to be unused to make room for
 /// another, with the limit full (10 s: 100 ms; [`DECAY_TICKS`]: 12 ticks).
 const ROOM_SHARE: u64 = 100;
 
+/// Whether that time has passed since it last had.
+pub(crate) fn room_is_due() -> bool {
+    static LAST: Last = Last::new();
+    LAST.passed(ROOM_SHARE)
+}
+
 /// How often, at most, the caches are asked for the credit they do not use.
-/// By the clock, whatever the decay goes by: that credit is nobody's blocks.
+/// By the clock, whatever the decay goes by: no block goes with it.
 const CREDIT_NS: u64 = 10_000_000;
 
 /// Whether that time has passed since it last had.
 pub(crate) fn credit_is_due() -> bool {
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
     passed(&LAST_NS, CREDIT_NS, clock_ns)
-}
-
-/// Whether the time of [`ROOM_SHARE`] has passed since it last had. The time is the caller's
-/// while it ticks, as for the decay: a paused caller keeps what it holds.
-pub(crate) fn room_is_due() -> bool {
-    static LAST_NS: AtomicU64 = AtomicU64::new(0);
-    static LAST_TICKS: AtomicU64 = AtomicU64::new(0);
-    if ticking() {
-        passed(&LAST_TICKS, DECAY_TICKS / ROOM_SHARE, || {
-            TICKS.load(Relaxed)
-        })
-    } else {
-        passed(&LAST_NS, DECAY_NS.load(Relaxed) / ROOM_SHARE, clock_ns)
-    }
 }
 
 /// Where the step that goes on has come, written by who has the [`Turn`]: the
@@ -195,12 +199,8 @@ impl Turn {
             return;
         };
         if going() {
-            let from = (segment % POOLS.len(), segment / POOLS.len());
-            let next = slab::purge(from, most, false);
-            AT.store(
-                next.map_or(OVER, |(pool, n)| LISTS + n * POOLS.len() + pool),
-                Relaxed,
-            );
+            let next = slab::purge(segment, most, false);
+            AT.store(next.map_or(OVER, |n| LISTS + n), Relaxed);
         }
     }
 }
@@ -234,10 +234,10 @@ fn piece() {
 const LOOK_EVERY: u32 = 64;
 
 /// What each slow path of the allocator does for the decay: goes on with the
-/// step begun, and now and then (true) looks whether one is due. The first of
-/// a thread looks: there may be no thread that lasts.
+/// step begun, and now and then looks whether one is due. The first of a
+/// thread looks: there may be no thread that lasts.
 #[inline]
-pub(crate) fn turn() -> bool {
+pub(crate) fn turn() {
     thread_local! {
         static TURNS: Cell<u32> = const { Cell::new(LOOK_EVERY - 1) };
     }
@@ -245,13 +245,11 @@ pub(crate) fn turn() -> bool {
         t.set(t.get().wrapping_add(1));
         t.get()
     });
-    let look = turns.is_multiple_of(LOOK_EVERY);
-    if look {
+    if turns.is_multiple_of(LOOK_EVERY) {
         tick();
     } else if going() {
         piece();
     }
-    look
 }
 
 /// Begins the step that is due, by the caller's ticks or else by the clock,
@@ -259,12 +257,11 @@ pub(crate) fn turn() -> bool {
 /// slow paths (takes and gives of large blocks, takes of small ones that find
 /// no free block at hand).
 pub fn tick() {
-    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    static LAST: Last = Last::new();
     if crate::exit::exiting() {
         return;
     }
-    let due = DUE.load(Relaxed) && DUE.swap(false, Relaxed)
-        || !ticking() && passed(&LAST_NS, DECAY_NS.load(Relaxed), clock_ns);
+    let due = LAST.passed(1);
     // One still going on is the step of this period too.
     if due
         && !going()
@@ -303,11 +300,14 @@ pub fn decay() {
     turn.go_on(&mut { usize::MAX });
 }
 
-/// The system has no memory: gives it all that is held and no block uses.
-#[cold]
-pub(crate) fn relieve() {
-    large::release();
-    slab::purge((0, 0), &mut { usize::MAX }, true);
+/// What `make` makes. If the system has no memory for it, what hold keeps free
+/// may be what is missing: all of that goes back, and it is tried once more.
+pub(crate) fn or_relieve<T>(make: impl Fn() -> Option<T>) -> Option<T> {
+    make().or_else(|| {
+        large::release();
+        slab::purge(0, &mut { usize::MAX }, true);
+        make()
+    })
 }
 
 #[cfg(test)]
@@ -327,8 +327,11 @@ mod tests {
         let taken = left.0;
         std::mem::forget(left);
         assert!(Turn::take().is_none(), "two at once");
-        decay();
-        assert_ne!(TAKEN.load(Relaxed), taken);
+        let start = Instant::now();
+        while Turn::take().is_none() && TAKEN.load(Relaxed) == taken {
+            assert!(start.elapsed() < 20 * STALL, "waited for for ever");
+            std::thread::yield_now();
+        }
     }
 
     /// Requirement: with several threads, one step a period: a thread whose

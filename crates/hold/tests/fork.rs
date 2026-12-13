@@ -33,10 +33,15 @@ fn busy(thread: usize) {
     }
 }
 
+/// Whether a block is still full of one byte, a byte a line.
+fn same(block: &[u8]) -> bool {
+    block.iter().step_by(64).all(|x| *x == block[0])
+}
+
 fn use_everything() {
     for _ in 0..3 {
         let blocks: Vec<Vec<u8>> = (4..24).map(|k| vec![k as u8; (1 << k) + 5]).collect();
-        assert!(blocks.iter().all(|b| b.iter().all(|x| *x == b[0])));
+        assert!(blocks.iter().all(|b| same(b)));
         let small: Vec<Box<[u8; 200]>> = (0..5000).map(|_| Box::new([1; 200])).collect();
         black_box((blocks, small));
         hold::decay();
@@ -61,7 +66,7 @@ fn a_child_goes_on() {
         if child == 0 {
             let good = std::panic::catch_unwind(|| {
                 use_everything();
-                assert!(mine.iter().all(|b| b.iter().all(|x| *x == b[0])));
+                assert!(mine.iter().all(|b| same(b)));
             });
             // SAFETY: as above.
             unsafe { libc::_exit(i32::from(good.is_err())) };

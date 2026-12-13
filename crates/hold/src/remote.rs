@@ -150,6 +150,11 @@ impl Remote {
         None
     }
 
+    /// The blocks in the list of an owned page.
+    pub(crate) fn given(&self) -> u32 {
+        Word(self.0.load(Relaxed)).count()
+    }
+
     /// Whether the page is listed now.
     pub(crate) fn is_listed(&self) -> bool {
         Word(self.0.load(Relaxed)).state() == LISTED

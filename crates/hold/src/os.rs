@@ -14,6 +14,20 @@ pub(crate) const GRAIN: usize = 64 << 10;
 pub(crate) use imp::remap;
 pub(crate) use imp::{commit, decommit, release, reserve};
 
+/// A reservation ([`reserve`]) whose first `made` bytes have memory; null if
+/// the system has not so much.
+pub(crate) fn reserve_made(bytes: usize, made: usize, align: usize) -> *mut u8 {
+    let at = reserve(bytes, align);
+    // SAFETY: the reservation just made.
+    unsafe {
+        if !at.is_null() && !commit(at, made) {
+            release(at, bytes, align);
+            return std::ptr::null_mut();
+        }
+    }
+    at
+}
+
 #[cfg(all(windows, not(miri)))]
 mod imp {
     use super::GRAIN;

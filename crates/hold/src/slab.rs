@@ -25,7 +25,7 @@ use std::sync::atomic::{
 
 use crate::class::{self, slab_size};
 use crate::remote::Given;
-use crate::segment::{MADE, PAGE, POOLS, Page, Place, Segment, pool_of};
+use crate::segment::{MADE, PAGE, POOLS, Page, Place, SEGMENTS, Segment, pool_of};
 
 /// A list of a heap's pages, threaded through the descriptors: doubly linked,
 /// so a page leaves in O(1), with its two ends.
@@ -127,7 +127,8 @@ thread_local! {
             swept: Cell::new(0),
         }
     };
-    /// Its destructor runs when the thread ends: the heap gives up then.
+    /// Its destructor runs when the thread ends, which then leaves what it has
+    /// to the others, its cache of large blocks too.
     static END: End = const { End };
 }
 
@@ -135,13 +136,8 @@ struct End;
 
 impl Drop for End {
     fn drop(&mut self) {
-        if crate::exit::exiting() {
-            return;
-        }
-        let _ = HEAP.try_with(|h| {
-            h.ended.set(true);
-            give_up(h);
-        });
+        let _ = HEAP.try_with(|h| h.ended.set(true));
+        crate::flush_thread();
     }
 }
 
@@ -173,9 +169,9 @@ impl Heap {
     }
 
     /// Sends the rounding, past [`UNSENT`]: on the slow paths, so it may lag
-    /// by what the blocks of a page add.
+    /// by what the blocks of a page add. At once if nobody will later.
     fn send(&self) {
-        if self.unsent.get().unsigned_abs() >= UNSENT {
+        if self.unsent.get().unsigned_abs() >= UNSENT || self.ended.get() {
             ROUNDING.fetch_add(self.unsent.replace(0), Relaxed);
         }
     }
@@ -192,9 +188,30 @@ impl Heap {
     }
 }
 
-/// A live block's rounding changed by `bytes` (resized in place).
+/// The rounding of the live blocks changed by `bytes`, by a block that is
+/// large or was resized in place.
 pub(crate) fn note_rounding(bytes: i64) {
-    let _ = HEAP.try_with(|h| h.note(bytes));
+    let _ = HEAP.try_with(|h| {
+        h.start();
+        h.note(bytes);
+        h.send();
+    });
+}
+
+/// What the calling thread has is given up when it ends, from now on; false
+/// if it has ended.
+pub(crate) fn watch_end() -> bool {
+    HEAP.try_with(|h| {
+        h.start();
+        !h.ended.get()
+    })
+    .unwrap_or(false)
+}
+
+/// What a block of `class` has past `size`.
+#[inline(always)]
+const fn waste(class: usize, size: usize) -> i64 {
+    (slab_size(class) - size) as i64
 }
 
 /// The first block of the free list of `p`, the caller's page, if any.
@@ -211,35 +228,29 @@ fn pop(p: &Page) -> Option<usize> {
     Some(block)
 }
 
-/// A block of `class`, null if the system has no memory. `waste` is what it
-/// has past the bytes asked for.
+/// A block of `class` for `size` bytes, null if the system has no memory.
 #[inline(always)]
-pub(crate) fn alloc(class: usize, waste: i64) -> *mut u8 {
+pub(crate) fn alloc(class: usize, size: usize) -> *mut u8 {
     HEAP.with(|h| {
         // The common take, from the first page with room.
         if let Some(p) = h.avail[class].first()
             && let Some(block) = pop(p)
         {
-            h.note(waste);
+            h.note(waste(class, size));
             return block as *mut u8;
         }
-        alloc_slow(h, class, waste)
+        alloc_slow(h, class, size)
     })
 }
 
 #[inline(never)]
-fn alloc_slow(h: &Heap, class: usize, waste: i64) -> *mut u8 {
+fn alloc_slow(h: &Heap, class: usize, size: usize) -> *mut u8 {
     h.start();
     // A process that only takes small blocks decays too.
     crate::decay::turn();
-    let mut block = take(h, class);
-    if block.is_none() {
-        // Out of memory: what hold keeps free may be what is missing.
-        crate::decay::relieve();
-        block = take(h, class);
-    }
+    let block = crate::decay::or_relieve(|| take(h, class));
     if block.is_some() {
-        h.note(waste);
+        h.note(waste(class, size));
         h.send();
     }
     // A thread past its end (a destructor that allocates after ours) keeps
@@ -380,7 +391,7 @@ fn next_page(h: &Heap, class: usize) -> Option<&'static Page> {
         p
     } else {
         let mut home = h.home[n].get();
-        let place = pool.take_free(h.id.get(), &mut home);
+        let place = pool.take_free(&mut home);
         h.home[n].set(home);
         let place = place?;
         place.set_class(class);
@@ -395,9 +406,9 @@ fn next_page(h: &Heap, class: usize) -> Option<&'static Page> {
 const SWEEP_CLASSES: usize = 8;
 const SWEEP_PAGES: usize = 4;
 
-/// Before a new page: some pages with room take back what other threads
-/// freed in them, and those with no block out are freed (but see [`spare`]).
-/// Without it a page whose blocks other threads free, in a class its owner no
+/// Before a new page: of some pages with room, those whose blocks are all
+/// back, given by other threads too, are freed (but see [`spare`]). Without it a
+/// page whose blocks other threads free, in a class its owner no
 /// longer takes, would wait for them forever. A few classes in turn: a cost
 /// per new page, not per take.
 fn sweep(h: &Heap) {
@@ -412,8 +423,12 @@ fn sweep(h: &Heap) {
             }
             let p = page(at);
             at = p.next.load(Relaxed);
+            // The list is not taken for less: it would be followed to its end.
+            if p.remote.given() != p.used.load(Relaxed).into() {
+                continue;
+            }
             collect(p);
-            if p.used.load(Relaxed) == 0 && spare(p) {
+            if spare(p) {
                 avail.unlink(p);
                 free_page(p);
             }
@@ -438,14 +453,15 @@ fn free_page(p: &Page) {
 /// Gives `block` back.
 ///
 /// # Safety
-/// `block` came from [`alloc`] for `class`, and nothing uses it any more.
+/// `block` came from [`alloc`] with these numbers (or got its size in place),
+/// and nothing uses it any more.
 #[inline(always)]
-pub(crate) unsafe fn free(block: *mut u8, class: usize, waste: i64) {
+pub(crate) unsafe fn free(block: *mut u8, class: usize, size: usize) {
     let at = block.addr();
     // SAFETY: by the caller.
     let p = unsafe { Place::of(at, class) }.page();
     let done = HEAP.try_with(|h| {
-        h.note(-waste);
+        h.note(-waste(class, size));
         if p.owner.load(Relaxed) != h.id.get() {
             return false;
         }
@@ -495,7 +511,7 @@ unsafe fn far_free(block: *mut u8, class: usize) {
         number_of(start, block.addr()),
         || p.home.load(Relaxed) == id,
         || {
-            let all = place.bytes() / slab_size(p.class.load(Relaxed).into());
+            let all = place.bytes() / slab_size(class);
             (all - (all / 8).max(1)) as u32
         },
         |next| {
@@ -536,7 +552,6 @@ fn leave(p: &Page) {
         collect(p);
         let live = p.used.load(Relaxed);
         if live == 0 {
-            place.unlist();
             free_page(p);
             return;
         }
@@ -562,7 +577,7 @@ fn give_up(h: &Heap) {
     for home in &h.home {
         let at = home.replace(0);
         if at != 0 {
-            Segment::of(at).home.store(0, Relaxed);
+            Segment::of(at).taken.store(false, Relaxed);
         }
     }
 }
@@ -573,17 +588,17 @@ pub(crate) fn next_step() {
 }
 
 /// Gives back the memory of the old free pages (`all`: of every free page),
-/// from where `from` says, until `most` bytes are used up; where to go on
-/// from, `None` at the end.
-pub(crate) fn purge(from: (usize, usize), most: &mut usize, all: bool) -> Option<(usize, usize)> {
+/// from the segment `from` on, counted over all the pools, until `most` bytes
+/// are used up; where to go on from, `None` at the end.
+pub(crate) fn purge(mut from: usize, most: &mut usize, all: bool) -> Option<usize> {
     let now = STEP.load(Relaxed);
-    let (mut pool, mut segment) = from;
-    while pool < POOLS.len() {
-        let old = |freed: u32| all || now.wrapping_sub(freed) >= 2;
-        if let Some(next) = POOLS[pool].purge(segment, most, old) {
-            return Some((pool, next));
+    let old = |freed: u32| all || now.wrapping_sub(freed) >= 2;
+    while let Some(pool) = POOLS.get(from / SEGMENTS) {
+        let first = from - from % SEGMENTS;
+        if let Some(next) = pool.purge(from % SEGMENTS, most, old) {
+            return Some(first + next);
         }
-        (pool, segment) = (pool + 1, 0);
+        from = first + SEGMENTS;
     }
     None
 }
@@ -594,7 +609,7 @@ pub(crate) fn purge(from: (usize, usize), most: &mut usize, all: bool) -> Option
 pub(crate) fn held() -> u64 {
     let mut used = 0;
     for pool in &POOLS {
-        for (_, segment) in pool.segments(0) {
+        for (_, segment) in pool.segments() {
             for p in pool.taken_pages(segment) {
                 let blocks = p.remote.live().unwrap_or(p.used.load(Relaxed).into());
                 used += blocks as usize * slab_size(p.class.load(Relaxed).into());
@@ -615,14 +630,14 @@ mod tests {
     // no other does, and looks only at its own blocks.
 
     fn take(size: usize) -> usize {
-        let at = alloc(class(size), 0);
+        let at = alloc(class(size), size);
         assert!(!at.is_null());
         at as usize
     }
 
     fn give(at: usize, size: usize) {
         // SAFETY: taken by a test with this size, and not used any more.
-        unsafe { free(at as *mut u8, class(size), 0) };
+        unsafe { free(at as *mut u8, class(size), size) };
     }
 
     fn class(size: usize) -> usize {
@@ -782,7 +797,8 @@ mod tests {
     }
 
     /// Requirement: pages another thread emptied do not wait for a take of
-    /// their class: their owner, taking other classes only, gives them up.
+    /// their class: their owner, taking other classes only, gives them up but
+    /// for one, whose blocks it has back.
     #[test]
     fn emptied_pages_are_not_stuck() {
         const SIZE: usize = 1500;
@@ -793,21 +809,21 @@ mod tests {
             let (to_freer, blocks) = mpsc::channel::<Vec<usize>>();
             let (done, wait) = mpsc::channel::<()>();
             let owner = std::thread::spawn(move || {
-                // Three pages: two full, and one with room that stays its own
-                // (with one more it is not the only one).
-                let mut out: Vec<usize> = (0..3 * n - 1).map(|_| take(SIZE)).collect();
-                let p = page_at(out[2 * n], SIZE);
+                // Two pages with room: the second never full, the first its own
+                // again with a block back.
+                let mut out: Vec<usize> = (0..2 * n - 1).map(|_| take(SIZE)).collect();
+                let pages = [out[0], out[n]].map(|at| page_at(at, SIZE));
                 let id = HEAP.with(|h| h.id.get());
-                assert_eq!(p.owner.load(Relaxed), id);
-                let first = out.remove(0);
+                give(out.remove(0), SIZE);
+                assert!(pages.iter().all(|p| p.owner.load(Relaxed) == id));
                 to_freer.send(out).unwrap();
                 wait.recv().unwrap();
-                // Back in the list, and so not alone there.
-                give(first, SIZE);
                 let others: Vec<usize> = (0..OTHERS * per_page(3500)).map(|_| take(3500)).collect();
-                let stuck = p.owner.load(Relaxed) == id
-                    && usize::from(p.class.load(Relaxed)) == class(SIZE)
-                    && p.used.load(Relaxed) > 0;
+                let mut left = pages.into_iter().filter(|p| {
+                    p.owner.load(Relaxed) == id && usize::from(p.class.load(Relaxed)) == class(SIZE)
+                });
+                let stuck =
+                    left.next().is_some_and(|p| p.used.load(Relaxed) > 0) || left.next().is_some();
                 others.into_iter().for_each(|at| give(at, 3500));
                 stuck
             });
@@ -840,25 +856,39 @@ mod tests {
         });
     }
 
-    /// Requirement: a thread that takes a block after its end (as a
-    /// destructor after ours would) keeps no page, which no destructor would
-    /// give up; the block stays good and another thread frees it.
+    /// Requirement: a thread that takes a block after its end, in a
+    /// destructor that comes after ours, keeps nothing that no destructor
+    /// would give up: neither the page, nor the rounding not sent yet. The
+    /// block stays good and another thread frees it.
     #[test]
-    fn a_take_after_the_end_keeps_no_page() {
+    fn a_take_after_the_end_keeps_nothing() {
         const SIZE: usize = 1100;
-        let at = on_a_thread(|| {
-            let first = take(SIZE);
-            // The end, as `End` does it.
-            HEAP.with(|h| h.ended.set(true));
-            abandon();
-            let after = take(SIZE);
-            // SAFETY: a block of `SIZE` bytes just taken.
-            unsafe { (after as *mut u8).write_bytes(9, SIZE) };
-            assert_eq!(page_at(after, SIZE).owner.load(Relaxed), 0);
-            give(first, SIZE);
-            assert_eq!(page_at(after, SIZE).owner.load(Relaxed), 0);
-            after
+        struct Late(usize, mpsc::Sender<(usize, [u64; 2], i64)>);
+        impl Drop for Late {
+            fn drop(&mut self) {
+                let after = take(SIZE);
+                // SAFETY: a block of `SIZE` bytes just taken.
+                unsafe { (after as *mut u8).write_bytes(9, SIZE) };
+                let owner = || page_at(after, SIZE).owner.load(Relaxed);
+                let taken = owner();
+                give(self.0, SIZE);
+                let unsent = HEAP.with(|h| h.unsent.get());
+                // Looked at by the test: a panic here would abort it.
+                self.1.send((after, [taken, owner()], unsent)).unwrap();
+            }
+        }
+        thread_local! {
+            static LATE: Cell<Option<Late>> = const { Cell::new(None) };
+        }
+        let (tell, told) = mpsc::channel();
+        on_a_thread(move || {
+            // Before the first block: the last destructor set up goes first.
+            LATE.set(None);
+            LATE.set(Some(Late(take(SIZE), tell)));
         });
+        let (at, owners, unsent) = told.recv().unwrap();
+        assert_eq!(owners, [0; 2], "the page is a thread's that is gone");
+        assert_eq!(unsent, 0, "not counted for good");
         // SAFETY: the block is still out and good.
         assert_eq!(unsafe { (at as *const u8).add(SIZE - 1).read() }, 9);
         give(at, SIZE);
@@ -923,12 +953,12 @@ mod tests {
             let made = || places.iter().filter(|p| p.made.load(Relaxed) != 0).count();
             blocks.iter().for_each(|at| give(*at, SIZE));
             next_step();
-            purge((0, 0), &mut { usize::MAX }, false);
+            purge(0, &mut { usize::MAX }, false);
             let before = made();
             assert!(before >= places.len() / 2, "given back before a whole step");
             next_step();
             // A page at a time.
-            let mut from = Some((0, 0));
+            let mut from = Some(0);
             let mut turns = 0;
             while let Some(at) = from {
                 from = purge(at, &mut 1, false);

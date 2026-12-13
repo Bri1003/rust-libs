@@ -6,9 +6,9 @@
 
 #![cfg(windows)]
 
-use std::alloc::{GlobalAlloc, Layout};
+mod common;
+
 use std::hint::black_box;
-use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::SeqCst};
@@ -16,7 +16,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use hold::Hold;
-use windows_sys::Win32::System::Threading::{INFINITE, TerminateThread, WaitForSingleObject};
 
 #[global_allocator]
 static ALLOC: Hold = Hold;
@@ -53,17 +52,18 @@ fn free_batch(batch: *mut Batch) {
     }
 }
 
-/// Threads that spend their time where hold takes its locks and marks.
+/// Threads that spend their time where hold takes its locks and passes pages
+/// and blocks from one thread to another.
 fn busy_threads() -> Vec<JoinHandle<()>> {
     vec![
-        // The lock of every segment.
+        // A walk of every segment.
         std::thread::spawn(|| {
             started();
             loop {
                 black_box(hold::held());
             }
         }),
-        // The lists of free and orphaned pages, and every part.
+        // The turn at the decay, the parts, the condemned and the free pages.
         std::thread::spawn(|| {
             started();
             loop {
@@ -86,7 +86,7 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
                 black_box(vec![1u8; 2 << 20]);
             }
         }),
-        // Segments given up and adopted.
+        // Pages left with blocks out, and taken on again.
         std::thread::spawn(|| {
             started();
             loop {
@@ -95,7 +95,7 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
                 drop(black_box(kept));
             }
         }),
-        // Small blocks freed by another thread: marks and lists of orphans.
+        // Small blocks freed by another thread: full pages taken on.
         std::thread::spawn(|| {
             started();
             loop {
@@ -116,19 +116,7 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
 /// Takes, resizes and frees blocks of hold's kinds, and calls what locks.
 fn use_everything() {
     for (size, align) in [(24, 8), (900, 64), (2000, 8), (1 << 20, 8), (2 << 20, 8)] {
-        let layout = Layout::from_size_align(size, align).unwrap();
-        let grown = Layout::from_size_align(size * 3, align).unwrap();
-        // SAFETY: non-zero sizes; each block resized and given back with
-        // the layout it has then.
-        unsafe {
-            let at = ALLOC.alloc_zeroed(layout);
-            assert!(!at.is_null());
-            at.write_bytes(7, size);
-            let at = ALLOC.realloc(at, layout, grown.size());
-            assert!(!at.is_null());
-            assert_eq!(at.add(size - 1).read(), 7);
-            ALLOC.dealloc(at, grown);
-        }
+        common::keeps_its_bytes(size, align);
     }
     // Enough small blocks to need new pages and segments.
     let many: Vec<Box<[u8; 1024]>> = (0..8 << 10).map(|_| Box::new([1u8; 1024])).collect();
@@ -140,7 +128,7 @@ fn use_everything() {
 }
 
 fn child(run: u64) {
-    // Enough segments that a walk of them all holds its lock for long.
+    // Enough segments that a walk of them all takes long.
     let kept: Vec<Box<[u8; 1024]>> = (0..32 << 10).map(|_| Box::new([1u8; 1024])).collect();
     let threads = busy_threads();
     // Ended only past their start, where a thread has locks of the system's
@@ -156,15 +144,7 @@ fn child(run: u64) {
         use_everything();
         std::process::exit(0);
     }
-    for t in &threads {
-        let handle = t.as_raw_handle().cast();
-        // SAFETY: a thread of this test, which runs only the code above;
-        // ending it where it is is what is being tried.
-        unsafe {
-            TerminateThread(handle, 0);
-            WaitForSingleObject(handle, INFINITE);
-        }
-    }
+    common::end(&threads);
     drop(kept);
     for _ in 0..3 {
         use_everything();

@@ -129,24 +129,26 @@ fn a_step_asked_for_ends_the_one_that_goes_on() {
     set_decay(Duration::MAX);
     release();
     decay();
-    let used = || drop(Vec::<u8>::with_capacity(100_000));
+    // Without a cache: both blocks are where a step looks first, the one in use
+    // before the other.
     std::thread::spawn(|| {
         flush_thread();
+        let used = || drop(Vec::<u8>::with_capacity(100_000));
         drop(Vec::<u8>::with_capacity(8 << 20));
+        used();
+        decay();
+        used();
+        // Begun, and not further than the 8 MiB nobody uses.
+        set_decay(Duration::ZERO);
+        tick();
+        set_decay(Duration::MAX);
+        assert!(held_large() > 4 << 20, "the step is over already");
+        decay();
+        let held = held_large();
+        assert!((100_000..1 << 20).contains(&held), "{held} bytes left");
     })
     .join()
     .unwrap();
-    used();
-    decay();
-    used();
-    // Begun, and not further than the 8 MiB nobody uses.
-    set_decay(Duration::ZERO);
-    tick();
-    set_decay(Duration::MAX);
-    assert!(held_large() > 4 << 20, "the step is over already");
-    decay();
-    let held = held_large();
-    assert!((100_000..1 << 20).contains(&held), "{held} bytes left");
     release();
 }
 
@@ -646,9 +648,8 @@ fn an_ended_thread_leaves_its_segment() {
     std::thread::spawn(|| drop(vec![0u8; 500])).join().unwrap();
     assert_eq!(misses().1, made, "the next thread made a page");
 
-    // Left with a block out: its page is an orphan, the block is freed by
-    // another thread, and a new thread adopts the page or its segment
-    // instead of making one.
+    // Left with a block out, which another thread frees: a new thread takes
+    // the page on instead of making one.
     let (send, out) = mpsc::channel();
     std::thread::spawn(move || {
         let v = vec![3u8; 500];
@@ -661,7 +662,7 @@ fn an_ended_thread_leaves_its_segment() {
     drop(v);
     let made = misses().1;
     std::thread::spawn(|| drop(vec![0u8; 500])).join().unwrap();
-    assert_eq!(misses().1, made, "the orphan was not taken up");
+    assert_eq!(misses().1, made, "the page was not taken on");
     // `flush_thread` on demand: harmless twice.
     flush_thread();
     flush_thread();

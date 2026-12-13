@@ -136,6 +136,19 @@ fn timed<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Another block in the place of this one, its bytes left alone: the system's
+/// time to give them is not the allocator's.
+fn timed_turn<A: GlobalAlloc>(a: &A, b: &mut Block, size: usize) {
+    timed(|| give(a, *b));
+    // SAFETY: a non-zero size.
+    let at = timed(|| unsafe { a.alloc(layout(size)) });
+    assert!(!at.is_null());
+    *b = Block {
+        at: at as usize,
+        size,
+    };
+}
+
 /// Runs the case and says how many operations it did.
 fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
@@ -218,15 +231,11 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             ops
         }
         "mt-churn" => {
-            std::thread::scope(|s| {
-                for t in 0..threads {
-                    s.spawn(move || {
-                        let mut rng = Rng(t as u64 * 7919 + 1);
-                        let mut set = vec![NONE; 2000];
-                        churn(a, &mut set, 2_000_000, 16, 2048, &mut rng);
-                        set.into_iter().for_each(|b| give(a, b));
-                    });
-                }
+            on_all(threads, |t| {
+                let mut rng = Rng(t as u64 * 7919 + 1);
+                let mut set = vec![NONE; 2000];
+                churn(a, &mut set, 2_000_000, 16, 2048, &mut rng);
+                set.into_iter().for_each(|b| give(a, b));
             });
             2_000_000 * threads
         }
@@ -253,24 +262,20 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
         }
         "larson" => {
             // A working set handed from a thread that ends to the next one.
-            std::thread::scope(|s| {
-                for t in 0..threads {
-                    s.spawn(move || {
-                        let mut set = vec![NONE; 1000];
-                        for generation in 0..20 {
-                            set = std::thread::scope(|g| {
-                                g.spawn(move || {
-                                    let mut rng = Rng((t * 31 + generation) as u64 + 1);
-                                    churn(a, &mut set, 50_000, 16, 2048, &mut rng);
-                                    set
-                                })
-                                .join()
-                                .unwrap()
-                            });
-                        }
-                        set.into_iter().for_each(|b| give(a, b));
+            on_all(threads, |t| {
+                let mut set = vec![NONE; 1000];
+                for generation in 0..20 {
+                    set = std::thread::scope(|g| {
+                        g.spawn(move || {
+                            let mut rng = Rng((t * 31 + generation) as u64 + 1);
+                            churn(a, &mut set, 50_000, 16, 2048, &mut rng);
+                            set
+                        })
+                        .join()
+                        .unwrap()
                     });
                 }
+                set.into_iter().for_each(|b| give(a, b));
             });
             1_000_000 * threads
         }
@@ -410,15 +415,9 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
                 }
                 for _ in 0..20_000 {
                     let i = rng.next() % set.len();
-                    let size = rng.size(lo, lo * 16);
-                    timed(|| give(a, set[i]));
-                    // SAFETY: a non-zero size.
-                    let at = timed(|| unsafe { a.alloc(layout(size)) });
-                    assert!(!at.is_null());
+                    timed_turn(a, &mut set[i], rng.size(lo, lo * 16));
                     // SAFETY: the block has `size` bytes.
-                    unsafe { touch(at, 0, size) };
-                    let at = at as usize;
-                    set[i] = Block { at, size };
+                    unsafe { touch(set[i].at as *mut u8, 0, set[i].size) };
                     ops += 1;
                 }
                 set.into_iter().for_each(|b| timed(|| give(a, b)));
@@ -436,13 +435,7 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             let mut ops = 0;
             while start.elapsed() < Duration::from_secs(4) {
                 let i = rng.next() % set.len();
-                let size = rng.size(16, 64 << 10);
-                timed(|| give(a, set[i]));
-                // SAFETY: a non-zero size.
-                let at = timed(|| unsafe { a.alloc(layout(size)) });
-                assert!(!at.is_null());
-                let at = at as usize;
-                set[i] = Block { at, size };
+                timed_turn(a, &mut set[i], rng.size(16, 64 << 10));
                 ops += 1;
             }
             set.into_iter().for_each(|b| give(a, b));

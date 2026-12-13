@@ -3,8 +3,10 @@
 use std::alloc::Layout;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-/// Set by [`process_exiting`]; never cleared.
-static EXITING: AtomicBool = AtomicBool::new(false);
+use crate::sync::Padded;
+
+/// Set by [`process_exiting`]; never cleared. Every take and free reads it.
+static EXITING: Padded<AtomicBool> = Padded(AtomicBool::new(false));
 
 /// Says that the process is ending and that other threads of it are about to
 /// be ended where they are (`TerminateThread`). The call is not owed: no wait
@@ -14,13 +16,13 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// share them), and nothing is given back or decayed. There is no way back.
 /// Call it before the first thread is ended, from the thread that goes on.
 pub fn process_exiting() {
-    EXITING.store(true, Relaxed);
+    EXITING.0.store(true, Relaxed);
 }
 
 /// Whether [`process_exiting`] was called.
 #[inline(always)]
 pub(crate) fn exiting() -> bool {
-    EXITING.load(Relaxed)
+    EXITING.0.load(Relaxed)
 }
 
 /// A block for a process that is ending, zeroed and never given back.
@@ -34,14 +36,7 @@ pub(crate) fn block(layout: Layout) -> *mut u8 {
     // `GRAIN` there are none left (as at the start).
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    let pages = |bytes: usize, align| {
-        let at = os::reserve(bytes, align);
-        // SAFETY: the reservation just made.
-        if at.is_null() || !unsafe { os::commit(at, bytes) } {
-            return std::ptr::null_mut();
-        }
-        at
-    };
+    let pages = |bytes, align| os::reserve_made(bytes, bytes, align);
     let (size, align) = (layout.size(), layout.align());
     if size.saturating_add(align) > GRAIN / 4 {
         return pages(size, align);

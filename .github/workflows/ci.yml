@@ -46,21 +46,27 @@ jobs:
         env:
           HOLD_MEMORY: 4294967296
 
-  # The oldest Rust each crate says it builds with.
+  # The oldest Rust each crate says it builds with. Of hold the tests run too:
+  # the standard library of the ones before aborts if the allocator has
+  # something to do at the end of a thread.
   msrv:
-    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - crate: hold
-            rust: "1.88"
+            rust: "1.93"
+            os: windows-latest
+            does: test
           - crate: bcrans
             rust: "1.89"
+            os: ubuntu-latest
+            does: check
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
-      - run: cargo +${{ matrix.rust }} check -p ${{ matrix.crate }}
+      - run: cargo +${{ matrix.rust }} ${{ matrix.does }} -p ${{ matrix.crate }}
 
   # The unsafe code. Of bcrans the SSE4.1 and the AVX2 paths: Miri lacks some
   # instructions of the other two. The plain path on a big-endian CPU too, which

@@ -2,18 +2,12 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
-use crate::class::{Class, plain, slab_size};
+use crate::class::{Class, plain};
 use crate::{exit, huge, large, slab};
 
 /// The allocator: `#[global_allocator] static ALLOC: Hold = Hold;`.
 #[derive(Debug)]
 pub struct Hold;
-
-/// What a block of a class of the slab has past `size`.
-#[inline(always)]
-const fn waste(class: usize, size: usize) -> i64 {
-    (slab_size(class) - size) as i64
-}
 
 // SAFETY: the class depends only on the layout, the same at alloc and at
 // dealloc, and says which of the three modules a block came from. Each hands a
@@ -31,10 +25,10 @@ unsafe impl GlobalAlloc for Hold {
         }
         let size = layout.size();
         if let Some(class) = plain(size, layout.align()) {
-            return slab::alloc(class, waste(class, size));
+            return slab::alloc(class, size);
         }
         match Class::of(size, layout.align()) {
-            Class::Slab(class) => slab::alloc(class, waste(class, size)),
+            Class::Slab(class) => slab::alloc(class, size),
             Class::Large(class) => large::alloc(class, size, layout.align(), false),
             Class::Huge => huge::alloc(size, layout.align()),
         }
@@ -48,7 +42,7 @@ unsafe impl GlobalAlloc for Hold {
         let size = layout.size();
         match Class::of(size, layout.align()) {
             Class::Slab(class) => {
-                let block = slab::alloc(class, waste(class, size));
+                let block = slab::alloc(class, size);
                 if !block.is_null() {
                     // SAFETY: a block just taken, of `size` bytes at least.
                     unsafe { block.write_bytes(0, size) };
@@ -69,10 +63,10 @@ unsafe impl GlobalAlloc for Hold {
         // `layout`, and so from the module of its class; nothing uses it.
         unsafe {
             if let Some(class) = plain(size, layout.align()) {
-                return slab::free(ptr, class, waste(class, size));
+                return slab::free(ptr, class, size);
             }
             match Class::of(size, layout.align()) {
-                Class::Slab(class) => slab::free(ptr, class, waste(class, size)),
+                Class::Slab(class) => slab::free(ptr, class, size),
                 Class::Large(class) => large::free(ptr, class, size),
                 Class::Huge => huge::free(ptr, size, layout.align()),
             }
@@ -146,7 +140,7 @@ pub fn held() -> u64 {
 /// on their own and add to it now and then, so it is about right.
 #[must_use]
 pub fn rounding() -> u64 {
-    u64::try_from(large::rounding() + slab::rounding()).unwrap_or(0)
+    u64::try_from(slab::rounding()).unwrap_or(0)
 }
 
 /// The calling thread gives up its pages of small blocks and its cache of

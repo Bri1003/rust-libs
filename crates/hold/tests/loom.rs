@@ -16,32 +16,26 @@ mod sync {
     pub(crate) use loom::sync::atomic::{AtomicU64, Ordering, fence};
     use std::sync::OnceLock;
 
-    macro_rules! made_at_first_use {
-        ($name:ident, $value:ty) => {
-            pub(crate) struct $name($value, OnceLock<loom::sync::atomic::$name>);
+    pub(crate) struct AtomicBool(bool, OnceLock<loom::sync::atomic::AtomicBool>);
 
-            impl $name {
-                pub(crate) const fn new(value: $value) -> Self {
-                    Self(value, OnceLock::new())
-                }
+    impl AtomicBool {
+        pub(crate) const fn new(value: bool) -> Self {
+            Self(value, OnceLock::new())
+        }
 
-                fn get(&self) -> &loom::sync::atomic::$name {
-                    self.1
-                        .get_or_init(|| loom::sync::atomic::$name::new(self.0))
-                }
+        fn get(&self) -> &loom::sync::atomic::AtomicBool {
+            self.1
+                .get_or_init(|| loom::sync::atomic::AtomicBool::new(self.0))
+        }
 
-                pub(crate) fn load(&self, order: Ordering) -> $value {
-                    self.get().load(order)
-                }
+        pub(crate) fn load(&self, order: Ordering) -> bool {
+            self.get().load(order)
+        }
 
-                pub(crate) fn store(&self, value: $value, order: Ordering) {
-                    self.get().store(value, order);
-                }
-            }
-        };
+        pub(crate) fn store(&self, value: bool, order: Ordering) {
+            self.get().store(value, order);
+        }
     }
-    made_at_first_use!(AtomicBool, bool);
-    made_at_first_use!(AtomicU32, u32);
 }
 
 /// As under Miri: a full fence on each side.

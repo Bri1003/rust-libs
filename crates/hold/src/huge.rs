@@ -1,6 +1,8 @@
 //! Blocks past [`MAX`](crate::MAX), or aligned past what the others are: made
 //! for each take and given back at each free.
 
+use std::ptr::NonNull;
+
 use crate::os;
 
 /// Addresses cost nothing: a block takes them up to the next power of two, so
@@ -25,24 +27,8 @@ const fn reserved(size: usize) -> usize {
 /// no memory.
 #[cold]
 pub(crate) fn alloc(size: usize, align: usize) -> *mut u8 {
-    let new = || {
-        let at = os::reserve(reserved(size), align);
-        // SAFETY: the reservation just made.
-        unsafe {
-            if !at.is_null() && !os::commit(at, size) {
-                os::release(at, reserved(size), align);
-                return std::ptr::null_mut();
-            }
-        }
-        at
-    };
-    let at = new();
-    if !at.is_null() {
-        return at;
-    }
-    // Out of memory: what hold keeps free may be what is missing.
-    crate::decay::relieve();
-    new()
+    crate::decay::or_relieve(|| NonNull::new(os::reserve_made(reserved(size), size, align)))
+        .map_or(std::ptr::null_mut(), NonNull::as_ptr)
 }
 
 /// Gives back the block at `at`.

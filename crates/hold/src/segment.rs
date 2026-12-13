@@ -10,7 +10,7 @@
 //! operation on its bit.
 
 use std::sync::atomic::{
-    AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -68,8 +68,8 @@ pub(crate) struct Segment {
     warm: AtomicU64,
     /// Pages that may be listed: set before one is, cleared by who takes it.
     listed: AtomicU64,
-    /// The heap that takes its new pages here, 0 for none.
-    pub(crate) home: AtomicU64,
+    /// A heap takes its new pages here.
+    pub(crate) taken: AtomicBool,
     /// Its number in its pool.
     number: AtomicUsize,
     _pad: [u64; 3],
@@ -115,6 +115,11 @@ impl Segment {
         }
     }
 
+    /// Whether a page `among` those is free.
+    fn has_free(&self, among: &AtomicU64) -> bool {
+        self.free.load(Relaxed) & among.load(Relaxed) != 0
+    }
+
     fn claim_page(&self, i: usize) -> bool {
         self.free.fetch_and(!(1 << i), AcqRel) & 1 << i != 0
     }
@@ -133,6 +138,14 @@ struct Group {
     listed: [AtomicU64; class::MEDIUM],
 }
 
+impl Group {
+    /// `None`: numbered, and its maker not there yet (or no more).
+    fn segment(&self, s: usize) -> Option<&'static Segment> {
+        // SAFETY: segments are never given back.
+        unsafe { self.segments[s].load(Acquire).as_ref() }
+    }
+}
+
 /// The segments a pool has room for: a terabyte (four gigabytes where
 /// addresses have 32 bits).
 const GROUPS: usize = if cfg!(miri) {
@@ -142,6 +155,7 @@ const GROUPS: usize = if cfg!(miri) {
 } else {
     16
 };
+pub(crate) const SEGMENTS: usize = GROUPS * 64;
 
 /// The segments with pages of one size.
 pub(crate) struct Pool {
@@ -275,10 +289,11 @@ impl Place {
     }
 
     /// Lists the page, the caller's and with `live` blocks out, for who needs
-    /// its class; false if blocks came back meanwhile.
+    /// its class; false, and it is not listed, if blocks came back meanwhile.
     pub(crate) fn list(&self, class: usize, live: u32) -> bool {
         self.segment.listed.fetch_or(1 << self.i, Relaxed);
         if !self.page().remote.let_go(live, true) {
+            self.unlist();
             return false;
         }
         let (group, bit) = self.pool.sum(self.segment);
@@ -293,7 +308,7 @@ impl Place {
 }
 
 /// The set bits of `word`.
-fn bits(mut word: u64) -> impl Iterator<Item = usize> {
+pub(crate) fn bits(mut word: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         (word != 0).then(|| {
             let i = word.trailing_zeros() as usize;
@@ -324,26 +339,40 @@ impl Pool {
         unsafe { std::slice::from_raw_parts(self.groups.load(Relaxed), ready) }
     }
 
+    fn place(&'static self, segment: &'static Segment, i: usize) -> Place {
+        Place {
+            pool: self,
+            segment,
+            i,
+        }
+    }
+
+    /// The pages of a segment that have blocks: all but the first.
+    fn pages(&self) -> u64 {
+        (!0 >> (64 - SEGMENT / self.page)) & !1
+    }
+
     /// The group of `segment` and its bit there.
     fn sum(&self, segment: &Segment) -> (&'static Group, u64) {
         let number = segment.number.load(Relaxed);
         (&self.groups()[number / 64], 1 << (number % 64))
     }
 
-    /// The first thing `find` finds in the segments a word of each group says
-    /// to look in; those where there is nothing `left` are struck off.
+    /// The first thing `find` finds in the segments, from the one numbered
+    /// `from` on, that a word of each group says to look in; those where there
+    /// is nothing `left` are struck off.
     fn search<T>(
         &'static self,
+        from: usize,
         word: impl Fn(&Group) -> &AtomicU64,
-        find: impl Fn(&'static Segment) -> Option<T>,
+        mut find: impl FnMut(&'static Segment) -> Option<T>,
         left: impl Fn(&Segment) -> bool,
     ) -> Option<T> {
-        for group in self.groups() {
+        for (g, group) in self.groups().iter().enumerate().skip(from / 64) {
+            let first = if g == from / 64 { from % 64 } else { 0 };
             let sum = word(group);
-            for s in bits(sum.load(Relaxed)) {
-                // Numbered, and its maker not there yet (or no more).
-                // SAFETY: segments are never given back.
-                let Some(segment) = (unsafe { group.segments[s].load(Acquire).as_ref() }) else {
+            for s in bits(sum.load(Relaxed) & !0 << first) {
+                let Some(segment) = group.segment(s) else {
                     continue;
                 };
                 if let Some(found) = find(segment) {
@@ -361,19 +390,15 @@ impl Pool {
         let of_class =
             |segment: &Segment, i: usize| usize::from(segment.classes[i].load(Relaxed)) == class;
         self.search(
+            0,
             |group| &group.listed[class - self.first],
             |segment| {
                 bits(segment.listed.load(Relaxed)).find_map(|i| {
                     if !of_class(segment, i) {
                         return None;
                     }
-                    let place = Place {
-                        pool: self,
-                        segment,
-                        i,
-                    };
-                    let p = place.page();
-                    let (first, live) = p.remote.take(|| of_class(segment, i))?;
+                    let place = self.place(segment, i);
+                    let (first, live) = place.page().remote.take(|| of_class(segment, i))?;
                     place.unlist();
                     Some((place, first, live))
                 })
@@ -385,25 +410,22 @@ impl Pool {
         )
     }
 
-    /// A free page for heap `heap`, whose segment in this pool is `home`: one
+    /// A free page for the heap whose segment in this pool is `home`: one
     /// with memory, wherever it is, before one without; one without in its
     /// own segment, in one no heap has, or in a new one.
-    pub(crate) fn take_free(&'static self, heap: u64, home: &mut usize) -> Option<Place> {
+    pub(crate) fn take_free(&'static self, home: &mut usize) -> Option<Place> {
         let own = (*home != 0).then(|| Segment::of(*home));
-        let here = |segment, i| Place {
-            pool: self,
-            segment,
-            i,
-        };
+        let here = |segment, i| self.place(segment, i);
         if let Some(segment) = own
             && let Some(i) = segment.claim(&segment.warm)
         {
             return Some(here(segment, i));
         }
         if let Some(place) = self.search(
+            0,
             |group| &group.warm,
             |segment| Some(here(segment, segment.claim(&segment.warm)?)),
-            |segment| segment.free.load(Relaxed) & segment.warm.load(Relaxed) != 0,
+            |segment| segment.has_free(&segment.warm),
         ) {
             return Some(place);
         }
@@ -411,20 +433,22 @@ impl Pool {
             if let Some(i) = segment.claim(&segment.free) {
                 return Some(here(segment, i));
             }
-            segment.home.store(0, Relaxed);
+            segment.taken.store(false, Relaxed);
             *home = 0;
         }
-        let left = |segment: &Segment| segment.free.load(Relaxed) != 0;
+        let left = |segment: &Segment| segment.has_free(&segment.free);
         let mine = |segment: &'static Segment| {
-            let free = segment.home.compare_exchange(0, heap, AcqRel, Relaxed);
-            let found = free.is_ok().then(|| segment.claim(&segment.free))?;
+            if segment.taken.swap(true, AcqRel) {
+                return None;
+            }
+            let found = segment.claim(&segment.free);
             if found.is_none() {
-                segment.home.store(0, Relaxed);
+                segment.taken.store(false, Relaxed);
             }
             Some(here(segment, found?))
         };
-        let place = self.search(|group| &group.free, mine, left).or_else(|| {
-            let segment = self.segment(heap)?;
+        let place = self.search(0, |group| &group.free, mine, left).or_else(|| {
+            let segment = self.segment()?;
             Some(here(segment, segment.claim(&segment.free)?))
         });
         if let Some(place) = place {
@@ -433,14 +457,15 @@ impl Pool {
         }
         // No address space: the pages of the others' segments too.
         self.search(
+            0,
             |group| &group.free,
             |segment| Some(here(segment, segment.claim(&segment.free)?)),
             left,
         )
     }
 
-    /// A new segment, `heap`'s.
-    fn segment(&'static self, heap: u64) -> Option<&'static Segment> {
+    /// A new segment, the calling heap's.
+    fn segment(&'static self) -> Option<&'static Segment> {
         let at = space()?;
         // SAFETY: the start of a segment nobody has.
         if !unsafe { os::commit(at as *mut u8, HEADER) } {
@@ -448,7 +473,7 @@ impl Pool {
             return None;
         }
         let number = self.count.fetch_add(1, Relaxed);
-        if number >= GROUPS * 64 || !self.make_group(number / 64) {
+        if number >= SEGMENTS || !self.make_group(number / 64) {
             // The number is lost, as with a maker ended where it is.
             give_space(at);
             return None;
@@ -458,10 +483,8 @@ impl Pool {
         // written since): a `Segment` of zeros is one.
         let segment = unsafe { &*(at as *const Segment) };
         segment.number.store(number, Relaxed);
-        segment.home.store(heap, Relaxed);
-        let pages = SEGMENT / self.page;
-        // All the pages but the first.
-        segment.free.store((!0 >> (64 - pages)) & !1, Release);
+        segment.taken.store(true, Relaxed);
+        segment.free.store(self.pages(), Release);
         let group = &self.groups()[number / 64];
         group.segments[number % 64].store(std::ptr::from_ref(segment).cast_mut(), Release);
         mark(&group.free, 1 << (number % 64));
@@ -508,15 +531,10 @@ impl Pool {
         true
     }
 
-    /// Every segment, from the one numbered `from` on, with its number.
-    pub(crate) fn segments(
-        &'static self,
-        from: usize,
-    ) -> impl Iterator<Item = (usize, &'static Segment)> {
-        (from..self.groups().len() * 64).filter_map(move |n| {
-            let at = self.groups()[n / 64].segments[n % 64].load(Acquire);
-            // SAFETY: segments are never given back.
-            Some((n, unsafe { at.as_ref() }?))
+    /// Every segment, with its number.
+    pub(crate) fn segments(&'static self) -> impl Iterator<Item = (usize, &'static Segment)> {
+        self.groups().iter().enumerate().flat_map(|(g, group)| {
+            (0..64).filter_map(move |s| Some((g * 64 + s, group.segment(s)?)))
         })
     }
 
@@ -525,8 +543,7 @@ impl Pool {
         &self,
         segment: &'static Segment,
     ) -> impl Iterator<Item = &'static Page> {
-        let all = (!0 >> (64 - SEGMENT / self.page)) & !1;
-        bits(!segment.free.load(Acquire) & all).map(|i| segment.page(i))
+        bits(!segment.free.load(Acquire) & self.pages()).map(|i| segment.page(i))
     }
 
     /// Gives back to the system the memory of the pages free for long
@@ -539,38 +556,24 @@ impl Pool {
         most: &mut usize,
         old: impl Fn(u32) -> bool,
     ) -> Option<usize> {
-        let groups = self.groups();
-        for (g, group) in groups.iter().enumerate().skip(from / 64) {
-            let after = if g == from / 64 {
-                !0 << (from % 64)
-            } else {
-                !0
-            };
-            for s in bits(group.warm.load(Relaxed) & after) {
-                // SAFETY: segments are never given back.
-                let Some(segment) = (unsafe { group.segments[s].load(Acquire).as_ref() }) else {
-                    continue;
-                };
+        self.search(
+            from,
+            |group| &group.warm,
+            |segment| {
                 for i in bits(segment.free.load(Acquire) & segment.warm.load(Relaxed)) {
                     if *most == 0 {
-                        return Some(g * 64 + s);
+                        return Some(segment.number.load(Relaxed));
                     }
-                    let place = Place {
-                        pool: self,
-                        segment,
-                        i,
-                    };
+                    let place = self.place(segment, i);
                     if old(place.page().freed_at.load(Relaxed)) && segment.claim_page(i) {
                         *most = most.saturating_sub(place.unmake());
                         place.put_back();
                     }
                 }
-                prune(&group.warm, 1 << s, || {
-                    segment.free.load(Relaxed) & segment.warm.load(Relaxed) != 0
-                });
-            }
-        }
-        None
+                None
+            },
+            |segment| segment.has_free(&segment.warm),
+        )
     }
 }
 
@@ -648,7 +651,7 @@ fn give_space(at: usize) {
 impl Pool {
     /// Whether the words say where everything there is to find is.
     pub(crate) fn agrees(&'static self) -> bool {
-        self.segments(0).all(|(n, segment)| {
+        self.segments().all(|(n, segment)| {
             let group = &self.groups()[n / 64];
             let says = |sum: &AtomicU64| sum.load(Relaxed) & 1 << (n % 64) != 0;
             let free = segment.free.load(Relaxed);
@@ -669,6 +672,33 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Requirement: each heap takes new pages in a segment of its own, and one
+    /// whose segment is full leaves it: pages free there again are the next
+    /// heap's, before a new segment.
+    #[test]
+    fn a_full_segment_is_left_to_others() {
+        static OWN: Pool = Pool::new(PAGE, 0);
+        let (mut home, mut other) = (0, 0);
+        let first = OWN.take_free(&mut home).unwrap();
+        let apart = OWN.take_free(&mut other).unwrap();
+        assert_ne!(home, other, "two heaps in one segment");
+        for _ in 2..PAGES {
+            let place = OWN.take_free(&mut home).unwrap();
+            assert!(std::ptr::eq(place.segment, first.segment));
+        }
+        // None is left there, nor in the other's: a third segment.
+        OWN.take_free(&mut home).unwrap();
+        assert_eq!(OWN.segments().count(), 3);
+
+        // No memory was made, so nothing is found by that.
+        first.put_back();
+        apart.put_back();
+        let mut next = 0;
+        let place = OWN.take_free(&mut next).unwrap();
+        assert!(std::ptr::eq(place.segment, first.segment));
+        assert_eq!(OWN.segments().count(), 3);
+    }
 
     /// Requirement: segments are aligned to their size and none is given
     /// twice, also with threads asking at the same moment.
