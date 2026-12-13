@@ -37,7 +37,7 @@ struct List {
 /// The page at a descriptor's address.
 #[inline(always)]
 fn page(at: usize) -> &'static Page {
-    // SAFETY: descriptors are in their segment's first page, never given back.
+    // SAFETY: descriptors are at their segment's start, never given back.
     unsafe { &*(at as *const Page) }
 }
 
@@ -396,10 +396,10 @@ const SWEEP_CLASSES: usize = 8;
 const SWEEP_PAGES: usize = 4;
 
 /// Before a new page: some pages with room take back what other threads
-/// freed in them, and those with no block out are freed (the only page of a
-/// class stays). Without it a page whose blocks other threads free, in a
-/// class its owner no longer takes, would wait for them forever. A few
-/// classes in turn: a cost per new page, not per take.
+/// freed in them, and those with no block out are freed (but see [`spare`]).
+/// Without it a page whose blocks other threads free, in a class its owner no
+/// longer takes, would wait for them forever. A few classes in turn: a cost
+/// per new page, not per take.
 fn sweep(h: &Heap) {
     let from = h.swept.get();
     h.swept.set((from + SWEEP_CLASSES) % class::SLAB);
@@ -413,7 +413,7 @@ fn sweep(h: &Heap) {
             let p = page(at);
             at = p.next.load(Relaxed);
             collect(p);
-            if p.used.load(Relaxed) == 0 && linked(p) {
+            if p.used.load(Relaxed) == 0 && spare(p) {
                 avail.unlink(p);
                 free_page(p);
             }
@@ -421,10 +421,13 @@ fn sweep(h: &Heap) {
     }
 }
 
-/// Whether `p`, in its heap's list, is not the only one there.
+/// Whether `p`, in its heap's list with no block out, is one too many there.
+/// The only page of a class stays: a take and a free in turn would free it
+/// and start it over and over. Not if it was used past its first [`PAGE`]
+/// bytes (a medium one): a thread that then does nothing would keep them.
 #[inline(always)]
-fn linked(p: &Page) -> bool {
-    p.prev.load(Relaxed) | p.next.load(Relaxed) != 0
+fn spare(p: &Page) -> bool {
+    p.prev.load(Relaxed) | p.next.load(Relaxed) != 0 || p.bump.load(Relaxed) as usize > PAGE
 }
 
 /// Frees a page of the caller's, in no list and with no block out.
@@ -451,9 +454,7 @@ pub(crate) unsafe fn free(block: *mut u8, class: usize, waste: i64) {
         p.local.store(at, Relaxed);
         let used = p.used.load(Relaxed) - 1;
         p.used.store(used, Relaxed);
-        // The only page of its list stays when it empties: a take and a free
-        // in turn would free it and start it over and over.
-        if used == 0 && linked(p) {
+        if used == 0 && spare(p) {
             emptied(h, p, class);
         }
         true
@@ -816,6 +817,27 @@ mod tests {
             done.send(()).unwrap();
             assert!(!owner.join().unwrap(), "an emptied page stayed stuck");
         }
+    }
+
+    /// Requirement: a thread that used a class much and then does nothing does
+    /// not keep the memory: the only page of the class is not its own when
+    /// empty, if it was used past the first steps; used little, it is.
+    #[test]
+    fn an_idle_thread_keeps_little() {
+        const SIZE: usize = 19_000;
+        on_a_thread(|| {
+            let id = HEAP.with(|h| {
+                h.start();
+                h.id.get()
+            });
+            for (blocks, kept) in [(2, true), (per_page(SIZE), false)] {
+                let out: Vec<usize> = (0..blocks).map(|_| take(SIZE)).collect();
+                let p = page_at(out[0], SIZE);
+                assert!(out.iter().all(|at| std::ptr::eq(page_at(*at, SIZE), p)));
+                out.iter().for_each(|at| give(*at, SIZE));
+                assert_eq!(p.owner.load(Relaxed) == id, kept, "{blocks} blocks");
+            }
+        });
     }
 
     /// Requirement: a thread that takes a block after its end (as a

@@ -349,9 +349,7 @@ impl Pool {
                 if let Some(found) = find(segment) {
                     return Some(found);
                 }
-                if !left(segment) {
-                    prune(sum, 1 << s, || left(segment));
-                }
+                prune(sum, 1 << s, || left(segment));
             }
         }
         None

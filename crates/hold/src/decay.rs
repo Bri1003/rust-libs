@@ -144,15 +144,21 @@ impl Work {
     /// Goes on until `most` bytes have gone back to the system; whether the
     /// step is over.
     fn go_on(&mut self, most: &mut usize) -> bool {
-        while self.list < LISTS {
-            let mut look = LOOK;
-            large::condemn(self.list, Step::Period, &mut look);
-            if look > 0 {
-                self.list += 1;
-            }
+        loop {
             large::release_condemned(most);
             if *most == 0 {
                 return false;
+            }
+            // Nothing is condemned: on to the next lists, until one has some.
+            let mut look = LOOK;
+            while self.list < LISTS && look == LOOK {
+                large::condemn(self.list, Step::Period, &mut look);
+                if look > 0 {
+                    self.list += 1;
+                }
+            }
+            if look == LOOK {
+                break;
             }
         }
         if let Some(from) = self.slab {

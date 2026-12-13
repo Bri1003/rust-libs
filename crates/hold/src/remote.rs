@@ -179,6 +179,10 @@ pub(crate) fn mark(sum: &AtomicU64, bit: u64) {
 /// Clears `bit` of `sum` after a look that found nothing in its place, unless
 /// something is `still` to be found there.
 pub(crate) fn prune(sum: &AtomicU64, bit: u64, still: impl Fn() -> bool) {
+    // What another took before this one could is no reason to hide the rest.
+    if still() {
+        return;
+    }
     sum.fetch_and(!bit, Relaxed);
     fence(SeqCst);
     if still() {
