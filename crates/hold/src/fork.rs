@@ -17,6 +17,10 @@ use crate::{decay, large, segment};
 /// of which the program's first comes, as a rule, before anything else it gives
 /// to `pthread_atfork`. Of that the first given is the last to run before a
 /// fork and the first after it: the others find hold open, and may allocate.
+///
+/// What is left out is a fork while the first block is being taken and another
+/// thread is taking its own. The runtime of a Rust program takes one before
+/// there are threads.
 pub(crate) fn watch() {
     static WATCHED: AtomicBool = AtomicBool::new(false);
     if !WATCHED.swap(true, Relaxed) {
