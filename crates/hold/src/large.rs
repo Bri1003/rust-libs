@@ -868,7 +868,7 @@ pub fn held_large() -> u64 {
     u64::try_from(HELD.0.load(Relaxed) + cached).unwrap_or(0)
 }
 
-/// Gives every held block back to the system.
+/// Gives every large block held free back to the system.
 pub fn release() {
     if crate::exit::exiting() {
         return;
