@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 20] = [
+const CASES: [&str; 21] = [
     "small-pair",
     "small-churn",
     "medium-churn",
@@ -29,6 +29,7 @@ const CASES: [&str; 20] = [
     "mt-burst",
     "mt-large-pair",
     "mt-large-churn",
+    "mt-large-grow",
     "cross-large",
     "arrays",
     "tail-phases",
@@ -362,6 +363,43 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
                 set.into_iter().for_each(|b| give(a, b));
             });
             50_000 * threads
+        }
+        "mt-large-grow" => {
+            // Jobs of different sizes side by side, each with buffers that
+            // double up to 1-16 MiB among blocks that last less: what one job
+            // leaves free is in pieces of the wrong size, or with another thread.
+            const JOBS: usize = 300;
+            let ops = AtomicU64::new(0);
+            on_all(8, |t| {
+                let mut rng = Rng(t as u64 * 7919 + 1);
+                let mut set = vec![NONE; 8];
+                let mut buffers = Vec::new();
+                for _ in 0..JOBS {
+                    for _ in 0..1 + rng.next() % 10 {
+                        let most = (1 << 20) << (rng.next() % 5);
+                        let mut b = take(a, 128 << 10);
+                        while b.size < most {
+                            let size = b.size * 2;
+                            // SAFETY: the block has this layout; the new size
+                            // is not 0.
+                            let at = unsafe { a.realloc(b.at as *mut u8, layout(b.size), size) };
+                            assert!(!at.is_null());
+                            // SAFETY: the block has grown from `b.size` to `size`.
+                            unsafe { touch(at, b.size, size) };
+                            b = Block {
+                                at: at as usize,
+                                size,
+                            };
+                            churn(a, &mut set, 4, 64 << 10, 2 << 20, &mut rng);
+                            ops.fetch_add(5, Relaxed);
+                        }
+                        buffers.push(b);
+                    }
+                    buffers.drain(..).for_each(|b| give(a, b));
+                }
+                set.into_iter().for_each(|b| give(a, b));
+            });
+            ops.into_inner() as usize
         }
         "cross-large" => {
             // A thread fills blocks, another gives them back.

@@ -151,6 +151,9 @@ fn going() -> bool {
     AT.load(Relaxed) != OVER
 }
 
+/// The steps after which a page of the slab was free for the whole of one.
+const WHOLE: u32 = 2;
+
 /// The bytes of large blocks condemned at a time, at most.
 const LOOK: usize = 16 << 20;
 
@@ -213,7 +216,7 @@ impl Turn {
             return;
         };
         if going() {
-            let next = slab::purge(segment, most, false);
+            let next = slab::purge(segment, most, WHOLE);
             AT.store(next.map_or(OVER, |n| LISTS + n), Relaxed);
         }
     }
@@ -319,7 +322,7 @@ pub fn decay() {
 pub(crate) fn or_relieve<T>(make: impl Fn() -> Option<T>) -> Option<T> {
     make().or_else(|| {
         large::release();
-        slab::purge(0, &mut { usize::MAX }, true);
+        slab::purge(0, &mut { usize::MAX }, 0);
         make()
     })
 }

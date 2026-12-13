@@ -243,6 +243,34 @@ impl Region {
         None
     }
 
+    /// Of the free runs of `grains` the first with the most pages with memory,
+    /// and how many; `None` if none has any.
+    fn find_most(&self, grains: usize) -> Option<(usize, usize)> {
+        if self.longest.get() < grains || self.warm.get() == 0 {
+            return None;
+        }
+        let mut best = (0, 0);
+        let mut at = self.next_free(self.low.get());
+        while at < self.top.get() {
+            let end = self.next_used(at);
+            if end - at >= grains {
+                let mut pages = self.pages(at, grains);
+                // From `top` on there is none to gain.
+                for first in at..=(end - grains).min(self.top.get()) {
+                    if first > at {
+                        pages += self.pages(first + grains - 1, 1);
+                        pages -= self.pages(first - 1, 1);
+                    }
+                    if pages > best.1 {
+                        best = (first, pages);
+                    }
+                }
+            }
+            at = self.next_free(end);
+        }
+        (best.1 > 0).then_some(best)
+    }
+
     fn find_warm(&self, grains: usize, pages: usize) -> Option<usize> {
         let made = self.made();
         // Every grain that needs memory needs all of it, but for the last.
@@ -689,6 +717,35 @@ pub(crate) fn take(k: usize, grains: usize, pages: usize, wait: bool) -> Option<
     Some(regions.take(region, first, grains))
 }
 
+/// Of the free runs of `grains` of every part, from `k` on, the one with the most
+/// memory: what the system has to add is the least. `None` if none has any.
+pub(crate) fn take_most(k: usize, grains: usize) -> Option<Run> {
+    let find = |regions: &Regions| {
+        let found = regions
+            .each()
+            .filter_map(|r| r.find_most(grains).map(|(first, pages)| (r, first, pages)));
+        found.reduce(|best, r| if r.2 > best.2 { r } else { best })
+    };
+    let mut best = (k, 0);
+    for k in (0..PARTS).map(|n| (k + n) % PARTS) {
+        let part = &PART[k];
+        if part.warm.load(Relaxed) > best.1
+            && let Some(regions) = part.lock()
+            && let Some((.., pages)) = find(&regions)
+            && pages > best.1
+        {
+            best = (k, pages);
+        }
+    }
+    if best.1 == 0 {
+        return None;
+    }
+    // Looked for again: the lock was not kept.
+    let mut regions = PART[best.0].lock()?;
+    let (region, first, _) = find(&regions)?;
+    Some(regions.take(region, first, grains))
+}
+
 /// A run of `grains` in a new region of part `k`.
 pub(crate) fn take_new(k: usize, grains: usize) -> Option<Run> {
     take_new_of(k, grains, addresses_are_few)
@@ -922,6 +979,43 @@ pub(crate) mod tests {
         );
     }
 
+    /// Requirement: with no run that has all the memory, the one with the most is
+    /// taken, the lowest of equals, in whichever part it is.
+    #[test]
+    fn the_run_with_the_most_memory_is_taken() {
+        alone("span::tests::the_run_with_the_most_memory_is_taken", || {
+            assert!(take_most(0, 1).is_none(), "nothing has memory");
+            let little = with_memory(4, 1);
+            let _between = with_memory(1, 1);
+            let cold = take_warm(2, 0).unwrap();
+            let much = with_memory(3, 3 * PAGES);
+            let _after = with_memory(1, 1);
+            assert_eq!(little.give() + cold.give() + much.give(), 0);
+            // Not from the first free grain, which has none.
+            let run = take_most(3, 4).unwrap();
+            assert_eq!(run.start(), cold.start() + GRAIN);
+            assert_eq!(run.warm(), 3 * GRAIN);
+            check(0);
+            let other = take_most(3, 4).unwrap();
+            assert_eq!(other.start(), little.start());
+            assert!(take_most(3, 4).is_none(), "the rest has no memory");
+            // The most is in the second of three regions.
+            let runs = [1, 3, 2].map(|n| {
+                let run = take_new(1, 4).unwrap();
+                // Nothing is written here: only the bits matter.
+                run.set_made(n * GRAIN);
+                run
+            });
+            runs.iter().for_each(|run| assert_eq!(run.give(), 0));
+            // And more than in the part after.
+            let after = [(); 2].map(|()| take_new(2, 4).unwrap());
+            after.iter().for_each(|run| run.set_made(2 * GRAIN));
+            after.iter().for_each(|run| assert_eq!(run.give(), 0));
+            assert_eq!(take_most(1, 4).unwrap().region(), runs[1].region());
+            check(0);
+        });
+    }
+
     /// Requirement: what a region finds is what a look at every grain finds,
     /// after any takes, gives, growths and returns of memory to the system.
     #[test]
@@ -949,6 +1043,16 @@ pub(crate) mod tests {
                 let grains = 1 + random(most);
                 let pages = 1 + random(grains * PAGES);
                 let pages = [0, pages, pages][random(3)];
+                let mut most = None;
+                for at in 1..=region.grains.saturating_sub(grains) {
+                    let pages = region.pages(at, grains);
+                    if pages > most.map_or(0, |(_, most)| most)
+                        && (at..at + grains).all(|i| !region.is_used(i))
+                    {
+                        most = Some((at, pages));
+                    }
+                }
+                assert_eq!(region.find_most(grains), most);
                 match random(8) {
                     0..4 => {
                         let expected = first_fit(grains, pages);

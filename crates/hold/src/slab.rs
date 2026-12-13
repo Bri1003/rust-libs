@@ -590,12 +590,12 @@ pub(crate) fn next_step() {
     STEP.fetch_add(1, Relaxed);
 }
 
-/// Gives back the memory of the old free pages (`all`: of every free page),
-/// from the segment `from` on, counted over all the pools, until `most` bytes
-/// are used up; where to go on from, `None` at the end.
-pub(crate) fn purge(mut from: usize, most: &mut usize, all: bool) -> Option<usize> {
+/// Gives back the memory of the pages free since `steps` steps of decay ago or
+/// before, from the segment `from` on, counted over all the pools, until `most`
+/// bytes are used up; where to go on from, `None` at the end.
+pub(crate) fn purge(mut from: usize, most: &mut usize, steps: u32) -> Option<usize> {
     let now = STEP.load(Relaxed);
-    let old = |freed: u32| all || now.wrapping_sub(freed) >= 2;
+    let old = |freed: u32| now.wrapping_sub(freed) >= steps;
     while let Some(pool) = POOLS.get(from / SEGMENTS) {
         let first = from - from % SEGMENTS;
         if let Some(next) = pool.purge(from % SEGMENTS, most, old) {
@@ -956,7 +956,7 @@ mod tests {
             let made = || places.iter().filter(|p| p.made.load(Relaxed) != 0).count();
             blocks.iter().for_each(|at| give(*at, SIZE));
             next_step();
-            purge(0, &mut { usize::MAX }, false);
+            purge(0, &mut { usize::MAX }, 2);
             let before = made();
             assert!(before >= places.len() / 2, "given back before a whole step");
             next_step();
@@ -964,7 +964,7 @@ mod tests {
             let mut from = Some(0);
             let mut turns = 0;
             while let Some(at) = from {
-                from = purge(at, &mut 1, false);
+                from = purge(at, &mut 1, 2);
                 turns += 1;
             }
             assert!(turns >= pages / 2, "{turns} turns");

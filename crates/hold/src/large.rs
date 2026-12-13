@@ -7,7 +7,9 @@
 //!   with the free memory next to it and serves blocks of any size. A take
 //!   looks in its cache and in the regions; a cache that holds more than
 //!   [`CACHE_KEPT`] with nothing of the class goes there too; then come the
-//!   other threads' caches, and only then the system.
+//!   other threads' caches, for a block from [`GATHER`] up all that the full ones
+//!   hold, and only then the system, which adds what is missing to the free run
+//!   that has the most memory.
 //! - The memory held is at most [`hold_limit`] bytes. A cache has a credit:
 //!   bytes of the limit that are its own, full or not, so that a thread that
 //!   takes and gives in turn writes nothing that others read.
@@ -79,6 +81,11 @@ fn limit_bytes() -> i64 {
 /// Bytes a thread's cache keeps when it has no block of the class asked for:
 /// past them what it holds goes to the regions, to serve the other sizes.
 const CACHE_KEPT: i64 = 6 << 20;
+
+/// From this many grains on (1 MiB), a block for which no free run has the memory
+/// has the full caches of all threads emptied before the system makes any: that
+/// costs microseconds, and the pages of such a block hundreds.
+const GATHER: usize = 16;
 
 /// The start of a run, before its block.
 #[repr(C)]
@@ -581,6 +588,21 @@ fn empty_cache(cache: &Cache) {
     }
 }
 
+/// The blocks of every cache that holds more than [`CACHE_KEPT`] go to the
+/// regions; whether there were any.
+fn empty_full_caches() -> bool {
+    let mut any = false;
+    for cache in &CACHE {
+        if cache.bytes.load(Relaxed) > CACHE_KEPT
+            && let Some(all) = cache.lists.remote(|lists| cache.pop_all(lists))
+        {
+            give_counted(&all, false);
+            any = true;
+        }
+    }
+    any
+}
+
 /// Gives blocks that are counted already to the regions.
 fn give_counted(chain: &Chain, condemned: bool) {
     uncount(span::give_all(chain.runs(), condemned) as i64);
@@ -642,9 +664,29 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
         if let Some(block) = take_cached(class, own.map(|(i, _)| i)) {
             return made_good(block, size, align, zeroed);
         }
-        FRESH.fetch_add(1, Relaxed);
-        let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
-        new(mine).or_else(|| others().find_map(new))?
+        let gathered = || {
+            if grains < GATHER || !empty_full_caches() {
+                return None;
+            }
+            warm(mine).or_else(|| others().find_map(warm))
+        };
+        if let Some(run) = gathered() {
+            run
+        } else {
+            FRESH.fetch_add(1, Relaxed);
+            let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
+            let run = span::take_most(mine, grains)
+                .or_else(|| new(mine))
+                .or_else(|| others().find_map(new))?;
+            if grains >= GATHER {
+                // As much as the system is to add goes back to it, of the pages
+                // of small blocks free since before the last step of decay: what
+                // one phase has left does not add to what the next one takes.
+                let mut missing = (pages * os::PAGE).saturating_sub(run.warm());
+                slab::purge(0, &mut missing, 1);
+            }
+            run
+        }
     };
     let bytes = run.warm() as i64;
     // SAFETY: the calling thread's cache; `keep` touches its counts only.
@@ -1078,6 +1120,59 @@ pub(crate) mod tests {
                 let next = take(SIZE / 2);
                 assert!(Block::of(next as *mut u8) == Block::of(at as *mut u8));
                 assert_eq!(made_anew(), made);
+            },
+        );
+    }
+
+    /// Requirement: the memory of small pages free since before the last step of
+    /// decay goes back when the system makes as much for a large block, and of
+    /// those freed after it none does.
+    #[test]
+    fn new_memory_takes_the_place_of_old_small_pages() {
+        alone(
+            "large::tests::new_memory_takes_the_place_of_old_small_pages",
+            || {
+                let blocks = [(); 40_000].map(|()| slab::alloc(3, 64));
+                // SAFETY: just taken with these numbers.
+                blocks
+                    .iter()
+                    .for_each(|at| unsafe { slab::free(*at, 3, 64) });
+                let held = slab::held();
+                take(4 << 20);
+                assert!(slab::held() >= held, "what was just freed went");
+                slab::next_step();
+                take(1 << 20);
+                let gone = held - slab::held();
+                assert!((1 << 20..2 << 20).contains(&gone), "{gone} went for 1 MiB");
+            },
+        );
+    }
+
+    /// Requirement: the blocks in a live thread's full cache serve a larger one
+    /// of another thread before the system is asked for memory.
+    #[test]
+    fn cached_blocks_serve_a_larger_one_of_another_thread() {
+        alone(
+            "large::tests::cached_blocks_serve_a_larger_one_of_another_thread",
+            || {
+                const SIZE: usize = 3 << 20;
+                let (done, wait) = mpsc::channel::<()>();
+                let (tell, told) = mpsc::channel::<()>();
+                let holder = std::thread::spawn(move || {
+                    // One after the other in a new region.
+                    let blocks = [(); 3].map(|()| take(SIZE));
+                    blocks.iter().for_each(|at| give(*at, SIZE));
+                    tell.send(()).unwrap();
+                    wait.recv().unwrap();
+                });
+                told.recv().unwrap();
+                let held = held_large();
+                let at = take(2 * SIZE);
+                // But for the pages between one block and the next.
+                assert!(held - held_large() > 2 * SIZE as u64 * 9 / 10, "made anew");
+                give(at, 2 * SIZE);
+                done.send(()).unwrap();
+                holder.join().unwrap();
             },
         );
     }
