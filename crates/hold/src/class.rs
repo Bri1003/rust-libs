@@ -79,7 +79,7 @@ impl Class {
         }
         // More aligned, a block starts that far into its reservation.
         let room = if align > ALIGN { align } else { 0 };
-        if size > MAX - room || align > LARGE_ALIGN {
+        if align > LARGE_ALIGN || size > MAX - room {
             return Self::Huge;
         }
         let size = size + room;
@@ -256,7 +256,7 @@ mod tests {
     /// multiples, or room to start at one.
     #[test]
     fn an_aligned_block_has_room_to_be_aligned() {
-        for align in (5..22).map(|k| 1usize << k) {
+        for align in (5..30).map(|k| 1usize << k) {
             for size in [1, 100, 4000, 4096, 5000, 32 << 10, 100_000, 5 << 20] {
                 match Class::of(size, align) {
                     Class::Slab(c) if c >= MEDIUM => {

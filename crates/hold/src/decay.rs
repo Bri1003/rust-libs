@@ -9,13 +9,14 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
 
 use crate::large::{self, LISTS, PIECE, Step};
-use crate::lock::{Mutex, lock, try_lock};
+use crate::lock::{STALL, Wait};
+use crate::segment::POOLS;
 use crate::slab;
 
 /// How often the held blocks decay when nobody reports ticks, or the one
@@ -102,7 +103,17 @@ fn passed(last: &AtomicU64, every: u64, clock: impl FnOnce() -> u64) -> bool {
 /// another, with the limit full (10 s: 100 ms; [`DECAY_TICKS`]: 12 ticks).
 const ROOM_SHARE: u64 = 100;
 
-/// Whether that time has passed since it last had. The time is the caller's
+/// How often, at most, the caches are asked for the credit they do not use.
+/// By the clock, whatever the decay goes by: that credit is nobody's blocks.
+const CREDIT_NS: u64 = 10_000_000;
+
+/// Whether that time has passed since it last had.
+pub(crate) fn credit_is_due() -> bool {
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    passed(&LAST_NS, CREDIT_NS, clock_ns)
+}
+
+/// Whether the time of [`ROOM_SHARE`] has passed since it last had. The time is the caller's
 /// while it ticks, as for the decay: a paused caller keeps what it holds.
 pub(crate) fn room_is_due() -> bool {
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
@@ -116,55 +127,88 @@ pub(crate) fn room_is_due() -> bool {
     }
 }
 
-/// How far the step that goes on has come: the next list of large blocks to
-/// look at, then where the slab is to go on.
-struct Work {
-    list: usize,
-    slab: Option<(usize, usize)>,
+/// Where the step that goes on has come, written by who has the [`Turn`]: the
+/// next list of large blocks to look at, past them the next segment of the
+/// slab, or [`OVER`]. Every slow path reads it.
+static AT: AtomicUsize = AtomicUsize::new(OVER);
+
+/// No step goes on.
+const OVER: usize = usize::MAX;
+
+fn going() -> bool {
+    AT.load(Relaxed) != OVER
 }
-
-static WORK: Mutex<Work> = Mutex::new(Work {
-    list: LISTS,
-    slab: None,
-});
-
-/// A step goes on: every slow path reads this.
-static GOING: AtomicBool = AtomicBool::new(false);
 
 /// The bytes of large blocks condemned at a time, at most.
 const LOOK: usize = 16 << 20;
 
-impl Work {
-    fn begin(&mut self) {
-        slab::next_step();
-        self.list = 0;
-        self.slab = Some((0, 0));
+/// The right to go on with the step, one thread's at a time. Not a lock: a
+/// thread may be gone with it, so after [`STALL`] it is another's to take. If
+/// the first was only slow the two do no harm: all they share has locks of
+/// its own, and a list looked at twice only gives back more.
+struct Turn(u64);
+
+/// When it was taken, 0 while it is not.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+impl Turn {
+    fn take() -> Option<Self> {
+        let taken = TAKEN.load(Relaxed);
+        let now = clock_ns().max(1);
+        if taken != 0 && u128::from(now.saturating_sub(taken)) < STALL.as_nanos() {
+            return None;
+        }
+        TAKEN
+            .compare_exchange(taken, now, Acquire, Relaxed)
+            .is_ok()
+            // Not `then_some`: one made and dropped would give it back.
+            .then(|| Self(now))
     }
 
-    /// Goes on until `most` bytes have gone back to the system; whether the
-    /// step is over.
-    fn go_on(&mut self, most: &mut usize) -> bool {
+    fn begin(&self) {
+        slab::next_step();
+        AT.store(0, Relaxed);
+    }
+
+    /// Goes on until the step is over or `most` bytes have gone back to the
+    /// system.
+    fn go_on(&self, most: &mut usize) {
         loop {
             large::release_condemned(most);
             if *most == 0 {
-                return false;
+                return;
             }
             // Nothing is condemned: on to the next lists, until one has some.
             let mut look = LOOK;
-            while self.list < LISTS && look == LOOK {
-                large::condemn(self.list, Step::Period, &mut look);
-                if look > 0 {
-                    self.list += 1;
+            let mut at = AT.load(Relaxed);
+            while at < LISTS && look == LOOK {
+                if large::condemn(at, Step::Period, &mut look) {
+                    at += 1;
                 }
             }
+            AT.store(at, Relaxed);
             if look == LOOK {
                 break;
             }
         }
-        if let Some(from) = self.slab {
-            self.slab = slab::purge(from, most, false);
+        let Some(segment) = AT.load(Relaxed).checked_sub(LISTS) else {
+            return;
+        };
+        if going() {
+            let from = (segment % POOLS.len(), segment / POOLS.len());
+            let next = slab::purge(from, most, false);
+            AT.store(
+                next.map_or(OVER, |(pool, n)| LISTS + n * POOLS.len() + pool),
+                Relaxed,
+            );
         }
-        self.slab.is_none()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Unless it is another's by now.
+        let _ = TAKEN.compare_exchange(self.0, 0, Release, Relaxed);
     }
 }
 
@@ -179,12 +223,10 @@ fn piece() {
     if clock_ns() < NEXT.load(Relaxed) {
         return;
     }
-    let Some(mut work) = try_lock(&WORK) else {
+    let Some(turn) = Turn::take() else {
         return;
     };
-    if work.go_on(&mut { PIECE }) {
-        GOING.store(false, Relaxed);
-    }
+    turn.go_on(&mut { PIECE });
     NEXT.store(clock_ns() + PAUSE_NS, Relaxed);
 }
 
@@ -192,11 +234,12 @@ fn piece() {
 const LOOK_EVERY: u32 = 64;
 
 /// What each slow path of the allocator does for the decay: goes on with the
-/// step begun, and now and then (true) looks whether one is due.
+/// step begun, and now and then (true) looks whether one is due. The first of
+/// a thread looks: there may be no thread that lasts.
 #[inline]
 pub(crate) fn turn() -> bool {
     thread_local! {
-        static TURNS: Cell<u32> = const { Cell::new(0) };
+        static TURNS: Cell<u32> = const { Cell::new(LOOK_EVERY - 1) };
     }
     let turns = TURNS.with(|t| {
         t.set(t.get().wrapping_add(1));
@@ -205,7 +248,7 @@ pub(crate) fn turn() -> bool {
     let look = turns.is_multiple_of(LOOK_EVERY);
     if look {
         tick();
-    } else if GOING.load(Relaxed) {
+    } else if going() {
         piece();
     }
     look
@@ -224,13 +267,12 @@ pub fn tick() {
         || !ticking() && passed(&LAST_NS, DECAY_NS.load(Relaxed), clock_ns);
     // One still going on is the step of this period too.
     if due
-        && !GOING.load(Relaxed)
-        && let Some(mut work) = try_lock(&WORK)
+        && !going()
+        && let Some(turn) = Turn::take()
     {
-        work.begin();
-        GOING.store(true, Relaxed);
+        turn.begin();
     }
-    if GOING.load(Relaxed) {
+    if going() {
         piece();
     }
 }
@@ -239,21 +281,26 @@ pub fn tick() {
 /// took since the last step go back to the system (what a recurring burst
 /// uses stays, what one event left goes), and so does the memory of the pages
 /// of smaller blocks free since before the last step. The allocator does as
-/// much by itself, a piece at a time, once per [`DECAY`]; this call takes as
-/// long as the system takes for what there is to give back.
+/// much by itself, a piece at a time, once per [`DECAY`], and if it is in the
+/// middle of a step this call ends that one. It takes as long as the system
+/// takes for what there is to give back.
 pub fn decay() {
     if crate::exit::exiting() {
         return;
     }
-    let Some(mut work) = lock(&WORK) else {
-        return;
+    let mut wait = Wait::new();
+    let turn = loop {
+        if let Some(turn) = Turn::take() {
+            break turn;
+        }
+        wait.pause();
     };
-    let mut all = usize::MAX;
-    // What is left of the one that goes on is not this one.
-    work.go_on(&mut all);
-    work.begin();
-    work.go_on(&mut all);
-    GOING.store(false, Relaxed);
+    // One that goes on is ended instead: what is left of it and then another
+    // at once would take all that is free for unused.
+    if !going() {
+        turn.begin();
+    }
+    turn.go_on(&mut { usize::MAX });
 }
 
 /// The system has no memory: gives it all that is held and no block uses.
@@ -266,6 +313,23 @@ pub(crate) fn relieve() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Requirement: a thread that is gone in the middle of a step does not stop
+    /// the decay for good.
+    #[test]
+    fn a_step_left_by_a_thread_that_is_gone_is_taken_on() {
+        let left = loop {
+            // Another test's thread may have it now.
+            if let Some(turn) = Turn::take() {
+                break turn;
+            }
+        };
+        let taken = left.0;
+        std::mem::forget(left);
+        assert!(Turn::take().is_none(), "two at once");
+        decay();
+        assert_ne!(TAKEN.load(Relaxed), taken);
+    }
 
     /// Requirement: with several threads, one step a period: a thread whose
     /// time is older than the last step's makes none.

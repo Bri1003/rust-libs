@@ -1,14 +1,22 @@
 //! Blocks past [`MAX`](crate::MAX), or aligned past what the others are: made
-//! for each take and given back at each free. The addresses go up to the next
-//! power of two, so a buffer that grows moves once per doubling.
+//! for each take and given back at each free.
 
 use crate::os;
 
+/// Addresses cost nothing: a block takes them up to the next power of two, so
+/// one that grows moves once per doubling. Elsewhere they may be limited
+/// (`RLIMIT_AS`) or counted as memory (strict overcommit), and Linux moves a
+/// block without copying it.
+const ROOMY: bool = cfg!(all(
+    any(windows, target_vendor = "apple"),
+    target_pointer_width = "64"
+));
+
 /// The addresses of a block of `size` bytes.
 const fn reserved(size: usize) -> usize {
-    let size = if size > os::GRAIN { size } else { os::GRAIN };
+    let size = size.next_multiple_of(os::GRAIN);
     match size.checked_next_power_of_two() {
-        Some(room) if cfg!(target_pointer_width = "64") => room,
+        Some(room) if ROOMY => room,
         _ => size,
     }
 }
@@ -48,19 +56,26 @@ pub(crate) unsafe fn free(at: *mut u8, size: usize, align: usize) {
     unsafe { os::release(at, reserved(size), align) };
 }
 
-/// Makes the block at `at`, of `old` bytes, one of `new` where it is; false if
-/// it has to move.
+/// Makes the block at `at`, of `old` bytes, one of `new`, without copying it,
+/// and says where it is now; null, and nothing has changed, if that cannot be.
 ///
 /// # Safety
 /// As [`free`], but the block is the caller's and stays so.
 #[cold]
-pub(crate) unsafe fn resize(at: *mut u8, old: usize, new: usize) -> bool {
+pub(crate) unsafe fn resize(at: *mut u8, old: usize, new: usize, align: usize) -> *mut u8 {
     if reserved(old) != reserved(new) {
-        return false;
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if align <= os::PAGE {
+            // SAFETY: by the caller.
+            return unsafe { os::remap(at, reserved(old), reserved(new)) };
+        }
+        let _ = align;
+        return std::ptr::null_mut();
     }
     if new > old {
         // SAFETY: inside the reservation.
-        return unsafe { os::commit(at, new) };
+        let made = unsafe { os::commit(at, new) };
+        return if made { at } else { std::ptr::null_mut() };
     }
     let (from, to) = (
         new.next_multiple_of(os::GRAIN),
@@ -70,5 +85,5 @@ pub(crate) unsafe fn resize(at: *mut u8, old: usize, new: usize) -> bool {
         // SAFETY: whole grains past the block's new end, in its reservation.
         unsafe { os::decommit(at.add(from), to - from) };
     }
-    true
+    at
 }

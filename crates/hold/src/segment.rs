@@ -619,7 +619,9 @@ fn space() -> Option<usize> {
         }
         let at = os::reserve(REGION * SEGMENT, SEGMENT);
         if at.is_null() {
-            return None;
+            // Not so many; one may still be there.
+            let at = os::reserve(SEGMENT, SEGMENT);
+            return (!at.is_null()).then(|| at.expose_provenance());
         }
         // The address is exposed: the blocks are reached by it.
         let first = at.expose_provenance();

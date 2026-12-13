@@ -10,6 +10,8 @@ pub(crate) const PAGE: usize = 4 << 10;
 /// page of every other system.
 pub(crate) const GRAIN: usize = 64 << 10;
 
+#[cfg(all(target_os = "linux", not(miri)))]
+pub(crate) use imp::remap;
 pub(crate) use imp::{commit, decommit, release, reserve};
 
 #[cfg(all(windows, not(miri)))]
@@ -78,6 +80,13 @@ mod imp {
 mod imp {
     use super::GRAIN;
 
+    /// Where a system has it: what is only reserved is not to be counted as
+    /// used. The others do not count it.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    const NORESERVE: libc::c_int = libc::MAP_NORESERVE;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    const NORESERVE: libc::c_int = 0;
+
     fn map(bytes: usize) -> *mut u8 {
         // SAFETY: a new mapping, nothing of the process is touched.
         let at = unsafe {
@@ -85,7 +94,7 @@ mod imp {
                 std::ptr::null_mut(),
                 bytes,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | NORESERVE,
                 -1,
                 0,
             )
@@ -153,6 +162,24 @@ mod imp {
         let advice = libc::MADV_FREE;
         // SAFETY: by the caller.
         unsafe { libc::madvise(at.cast(), bytes, advice) == 0 }
+    }
+
+    /// Makes the reservation of `old` bytes at `at` one of `new`, with what is
+    /// in it and aligned to a page, and says where it is now: the system moves
+    /// it without copying. Null, and nothing has changed, if it cannot.
+    ///
+    /// # Safety
+    /// `at` came from [`reserve`] with `old`, and is the caller's.
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn remap(at: *mut u8, old: usize, new: usize) -> *mut u8 {
+        let (old, new) = (old.next_multiple_of(GRAIN), new.next_multiple_of(GRAIN));
+        // SAFETY: by the caller.
+        let at = unsafe { libc::mremap(at.cast(), old, new, libc::MREMAP_MAYMOVE) };
+        if at == libc::MAP_FAILED {
+            std::ptr::null_mut()
+        } else {
+            at.cast()
+        }
     }
 
     /// Gives a reservation up, with its memory.

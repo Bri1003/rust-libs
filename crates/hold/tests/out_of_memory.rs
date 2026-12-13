@@ -15,6 +15,19 @@ static ALLOC: Hold = Hold;
 
 const CHILD: &str = "HOLD_OUT_OF_MEMORY_CHILD";
 
+/// What each child takes in turn, every size of a kind the one before holds
+/// nothing for: blocks of a class, of another, in small pages, in medium ones,
+/// and one huge. Where it is the addresses that are limited a child ends with
+/// the first in pages: hold gives back their memory, not their addresses.
+const RUNS: &[&[usize]] = if cfg!(windows) {
+    &[&[1 << 20, 3 << 20, 1000, 12_000, ENOUGH, 200_000]]
+} else {
+    &[
+        &[1 << 20, 3 << 20, 1000],
+        &[200_000, ENOUGH, 1 << 20, 12_000],
+    ]
+};
+
 /// What the child may have, and how much of it it has to get: the rest is the
 /// program, its stacks and what a block has past its size.
 const ROOM: usize = 600 << 20;
@@ -52,12 +65,10 @@ fn fill(size: usize) -> usize {
 
 #[test]
 fn what_is_held_is_not_missing() {
-    if std::env::var_os(CHILD).is_some() {
+    if let Ok(run) = std::env::var(CHILD) {
         // As much as the process may have: only a refusal makes it give back.
         set_hold_limit(ROOM as u64);
-        // Each of a kind the one before holds nothing for: blocks of a class,
-        // of another, in small pages, in medium ones, and one huge.
-        for size in [1 << 20, 3 << 20, 1000, 12_000, ENOUGH, 200_000] {
+        for &size in RUNS[run.parse::<usize>().unwrap()] {
             limit_memory();
             let got = fill(size);
             assert!(
@@ -69,12 +80,14 @@ fn what_is_held_is_not_missing() {
         }
         return;
     }
-    let child = Command::new(std::env::current_exe().unwrap())
-        .arg("--nocapture")
-        .env(CHILD, "1")
-        .status()
-        .unwrap();
-    assert!(child.success());
+    for run in 0..RUNS.len() {
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--nocapture")
+            .env(CHILD, run.to_string())
+            .status()
+            .unwrap();
+        assert!(child.success(), "run {run}");
+    }
 }
 
 /// From the first call on the process may have `ROOM` bytes.

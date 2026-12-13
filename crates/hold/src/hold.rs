@@ -86,23 +86,28 @@ unsafe impl GlobalAlloc for Hold {
         let (old_size, align) = (layout.size(), layout.align());
         // After `process_exiting` every resize moves: `alloc` and `dealloc`
         // know what to do then.
-        let stays = !exit::exiting()
-            && match (Class::of(old_size, align), Class::of(new_size, align)) {
+        if !exit::exiting() {
+            match (Class::of(old_size, align), Class::of(new_size, align)) {
                 (Class::Slab(old), Class::Slab(class)) if old == class => {
                     slab::note_rounding(old_size as i64 - new_size as i64);
-                    true
+                    return ptr;
                 }
-                // SAFETY: by the caller the block is its own, of this class
-                // both ways.
-                (Class::Large(old), Class::Large(class)) if old == class => unsafe {
-                    large::resize(ptr, old_size, new_size)
-                },
-                // SAFETY: as above.
-                (Class::Huge, Class::Huge) => unsafe { huge::resize(ptr, old_size, new_size) },
-                _ => false,
-            };
-        if stays {
-            return ptr;
+                (Class::Large(old), Class::Large(class)) if old == class => {
+                    // SAFETY: by the caller the block is its own, of this
+                    // class both ways.
+                    if unsafe { large::resize(ptr, old_size, new_size) } {
+                        return ptr;
+                    }
+                }
+                (Class::Huge, Class::Huge) => {
+                    // SAFETY: as above.
+                    let at = unsafe { huge::resize(ptr, old_size, new_size, align) };
+                    if !at.is_null() {
+                        return at;
+                    }
+                }
+                _ => {}
+            }
         }
         // SAFETY: `new` has a non-zero size (it is the caller's `new_size`,
         // which `GlobalAlloc::realloc` asks to be so).

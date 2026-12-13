@@ -218,6 +218,8 @@ struct Chain {
     last: usize,
     len: usize,
     made: i64,
+    /// All there were to take.
+    whole: bool,
 }
 
 impl Free {
@@ -254,6 +256,7 @@ impl Free {
             last: 0,
             len: 0,
             made: 0,
+            whole: true,
         };
         while chain.len < unused && *most > 0 {
             let block = Block(self.head);
@@ -267,7 +270,8 @@ impl Free {
         self.len -= chain.len;
         // The other kind's mark counts those gone no more.
         self.low = self.low.map(|low| low.saturating_sub(chain.len));
-        if chain.len == unused {
+        chain.whole = chain.len == unused;
+        if chain.whole {
             self.low[step as usize] = self.len;
         }
         chain
@@ -508,7 +512,6 @@ fn look_for_cache() {
     let set = |i| MINE.with(|m| m.cache.set(i));
     // Set first: arming the destructor may allocate.
     set(NONE);
-    crate::lock::watch_forks();
     if END.try_with(|_| ()).is_err() {
         return;
     }
@@ -731,36 +734,48 @@ pub(crate) unsafe fn resize(at: *mut u8, old: usize, new: usize) -> bool {
 /// with nothing unused to make room, it goes back to the system.
 fn give_shared(block: Block, class: usize) {
     let made = block.made() as i64;
-    let limit = limit_bytes();
     HELD.0.fetch_add(made, SeqCst);
-    // One that can never fit asks for no room.
-    let mut may_ask = made <= limit;
-    loop {
-        let over = over(limit);
-        if over <= 0 {
-            break;
-        }
-        let mut most = over as usize;
-        if may_ask {
-            release_condemned(&mut most);
-        }
-        if most == 0 {
-            continue;
-        }
-        if !may_ask || !decay::room_is_due() {
-            HELD.0.fetch_sub(made, SeqCst);
-            block.release(class);
-            return;
-        }
-        may_ask = false;
-        make_room(limit, made);
-        let mut most = over as usize;
-        release_condemned(&mut most);
-    }
-    if with_list(my_part(), class, |list| list.push(block)).is_none() {
-        // The list is not to be had.
+    let held = fits(made, limit_bytes())
+        // Else the list is not to be had.
+        && with_list(my_part(), class, |list| list.push(block)).is_some();
+    if !held {
         HELD.0.fetch_sub(made, SeqCst);
         block.release(class);
+    }
+}
+
+/// Whether what is held, the `made` bytes of a block counted, is under
+/// `limit`, once what is the least use has made room.
+fn fits(made: i64, limit: i64) -> bool {
+    let fits = || over(limit) <= 0;
+    if fits() {
+        return true;
+    }
+    // One that can never fit asks for no room.
+    if made > limit {
+        return false;
+    }
+    let release_over = || release_condemned(&mut { over(limit).max(0) as usize });
+    release_over();
+    if !fits() && decay::credit_is_due() {
+        settle_caches();
+    }
+    if !fits() && decay::room_is_due() {
+        make_room(limit, made);
+        release_over();
+    }
+    fits()
+}
+
+/// The caches give up the credit they do not use: it may be of threads that
+/// wait.
+#[cold]
+fn settle_caches() {
+    for cache in &CACHE {
+        if cache.credit.load(Relaxed) != cache.bytes.load(Relaxed) {
+            // Skipped this time if its thread is in it.
+            cache.lists.try_remote(|_| cache.settle());
+        }
     }
 }
 
@@ -780,47 +795,55 @@ fn make_room(limit: i64, made: i64) {
     }
 }
 
-/// What [`condemn`] goes through: the parts' lists and the caches.
-pub(crate) const LISTS: usize = PARTS * LARGE + CACHES;
+/// What [`condemn`] goes through: the lists of the parts, then the caches'.
+pub(crate) const LISTS: usize = (PARTS + CACHES) * LARGE;
 
 /// Moves the blocks that list number `list` kept unused since the last step of
-/// this kind to the condemned, until their bytes have used up `most`. Nothing
-/// is given back to the system here.
-pub(crate) fn condemn(list: usize, step: Step, most: &mut usize) {
-    let to_condemned = |class: usize, chain: &Chain| {
-        if chain.len > 0 {
-            // With that list not to be had the blocks are lost.
-            with_list(CONDEMNED, class, |list| list.push_chain(chain));
+/// this kind to the condemned, until their bytes have used up `most`; whether
+/// there are no more: the list's time has started again, and to look at it
+/// again in the same step would take what is in use. Nothing is given back to
+/// the system here.
+pub(crate) fn condemn(list: usize, step: Step, most: &mut usize) -> bool {
+    let (class, chain) = if let Some(list) = list.checked_sub(PARTS * LARGE) {
+        let (i, class) = (list / LARGE, list % LARGE);
+        if CACHE_HAS[class].load(Relaxed) & 1 << i == 0 {
+            return true;
         }
-    };
-    if let Some(i) = list.checked_sub(PARTS * LARGE) {
         let cache = &CACHE[i];
-        // Nothing in it, or kept for it.
-        if cache.credit.load(Relaxed) == 0 {
-            return;
-        }
         // Skipped this time if its thread is in it.
-        let chains = cache.lists.try_remote(|lists| {
-            let chains = lists.each_mut().map(|list| list.take_unused(step, most));
-            let made: i64 = chains.iter().map(|chain| chain.made).sum();
-            cache.bytes.store(cache.bytes.load(Relaxed) - made, Relaxed);
+        let chain = cache.lists.try_remote(|lists| {
+            let chain = lists[class].take_unused(step, most);
+            cache
+                .bytes
+                .store(cache.bytes.load(Relaxed) - chain.made, Relaxed);
             // Counted as held before the credit goes: never over the limit by
             // more than these, never missing.
-            HELD.0.fetch_add(made, SeqCst);
+            HELD.0.fetch_add(chain.made, SeqCst);
             cache.settle();
-            chains
+            chain
         });
-        for (class, chain) in chains.iter().flatten().enumerate() {
-            to_condemned(class, chain);
-        }
+        (class, chain)
     } else {
         let (k, class) = (list % PARTS, list / PARTS);
-        if has(class, k)
-            && let Some(chain) = with_list(k, class, |list| list.take_unused(step, most))
-        {
-            to_condemned(class, &chain);
+        if !has(class, k) {
+            return true;
+        }
+        let chain = with_list(k, class, |list| list.take_unused(step, most));
+        (class, chain)
+    };
+    let Some(chain) = chain else {
+        return true;
+    };
+    if chain.len > 0 && with_list(CONDEMNED, class, |list| list.push_chain(&chain)).is_none() {
+        // That list is not to be had: they go at once.
+        let mut block = Block(chain.head);
+        for _ in 0..chain.len {
+            let next = block.next();
+            HELD.0.fetch_sub(block.release(class) as i64, SeqCst);
+            block = Block(next);
         }
     }
+    chain.whole
 }
 
 /// The memory given back at a time, at most: what the system takes about
@@ -847,13 +870,17 @@ pub(crate) fn release_condemned(most: &mut usize) {
                     let end = made.next_multiple_of(os::GRAIN);
                     os::decommit((block.0 + left) as *mut u8, end - left)
                 };
-            let gone = if cut {
+            let mut gone = made;
+            if cut {
                 block.set_made(left);
-                with_list(CONDEMNED, class, |list| list.push(block));
-                made - left
+                if with_list(CONDEMNED, class, |list| list.push(block)).is_some() {
+                    gone = made - left;
+                } else {
+                    block.release(class);
+                }
             } else {
-                block.release(class)
-            };
+                block.release(class);
+            }
             HELD.0.fetch_sub(gone as i64, SeqCst);
             *most = most.saturating_sub(gone);
         }
@@ -891,13 +918,15 @@ pub fn release() {
         let lists = cache.lists.remote(|lists| {
             cache.bytes.store(0, Relaxed);
             cache.settle();
+            for has in &CACHE_HAS {
+                has.fetch_and(!(1 << i), Relaxed);
+            }
             std::mem::replace(lists, [Free::EMPTY; LARGE])
         });
         for (class, mut list) in lists.into_iter().flatten().enumerate() {
             while let Some(block) = list.pop() {
                 block.release(class);
             }
-            CACHE_HAS[class].fetch_and(!(1 << i), Relaxed);
         }
     }
 }
@@ -1177,6 +1206,34 @@ mod tests {
             // SAFETY: the block just taken, of `SIZE` bytes.
             unsafe { (at as *mut u8).write_bytes(2, SIZE) };
             give(at, SIZE);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Requirement: with the list of the condemned not to be had, what would go
+    /// there goes back to the system at once and is not counted any more.
+    #[test]
+    #[cfg(all(windows, not(miri)))]
+    fn what_cannot_be_condemned_goes_at_once() {
+        const SIZE: usize = 60 << 20;
+        let c = class(SIZE);
+        std::thread::spawn(move || {
+            leave_cache();
+            let at = take(SIZE);
+            let list = my_part() + c * PARTS;
+            give(at, SIZE);
+            assert!(condemn(list, Step::Period, &mut { usize::MAX }));
+            let _gone = lock(&PART[CONDEMNED].lists[c]).unwrap();
+            let held = HELD.0.load(Relaxed);
+            assert!(condemn(list, Step::Period, &mut { usize::MAX }));
+            assert!(!has(c, my_part()));
+            // Its addresses are nobody's: no memory is to be had there. (Far
+            // from its start, where another test's block may be by now.)
+            // SAFETY: nothing is there to be touched.
+            assert!(!unsafe { os::commit((at + SIZE / 2) as *mut u8, 1) });
+            // The other tests hold less than this one gave up.
+            assert!(HELD.0.load(Relaxed) < held);
         })
         .join()
         .unwrap();

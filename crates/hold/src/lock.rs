@@ -34,8 +34,6 @@ fn threads_vanish() -> bool {
     cfg!(any(windows, miri)) || forks::is_child()
 }
 
-pub(crate) use forks::watch as watch_forks;
-
 #[cfg(all(unix, not(miri)))]
 mod forks {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -51,8 +49,8 @@ mod forks {
     }
 
     /// From now on the child of a `fork` knows that it is one. Called before
-    /// the first lock is taken.
-    pub(crate) fn watch() {
+    /// each lock is taken.
+    pub(super) fn watch() {
         static WATCHED: AtomicBool = AtomicBool::new(false);
         if !WATCHED.load(Relaxed) && !WATCHED.swap(true, Relaxed) {
             // SAFETY: the handler only writes an atomic. If it cannot be
@@ -68,7 +66,7 @@ mod forks {
         false
     }
 
-    pub(crate) fn watch() {}
+    pub(super) fn watch() {}
 }
 
 /// A wait for something another thread is expected to do shortly, bounded by
@@ -233,6 +231,7 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 /// The lock of `m` if nobody holds it.
 #[inline]
 pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    forks::watch();
     let w = m.state.load(Relaxed);
     if w & HELD != 0 {
         return None;

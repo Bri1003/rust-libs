@@ -16,7 +16,7 @@
 //! counters are the process's.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 
 use hold::{
@@ -39,6 +39,11 @@ fn blocks_are_held_and_taken_again() {
     a_page_with_room_is_found();
     free_pages_go_back_to_the_system();
     a_step_goes_a_piece_at_a_time();
+    a_step_leaves_what_a_burst_uses();
+    a_step_asked_for_ends_the_one_that_goes_on();
+    threads_that_last_little_decay();
+    room_nobody_fills_is_given_up();
+    a_block_given_back_during_a_release_is_found();
     an_ended_thread_leaves_its_segment();
     against_the_reference();
     many_threads_against_the_reference();
@@ -73,6 +78,174 @@ fn a_step_goes_a_piece_at_a_time() {
     assert!(most <= 1 << 20, "{most} bytes given back at once");
     set_hold_limit(0);
     set_decay(Duration::from_secs(10));
+}
+
+/// A step gives back what nobody used since the last, however much it is,
+/// and only that.
+fn a_step_leaves_what_a_burst_uses() {
+    set_decay(Duration::MAX);
+    release();
+    // Here and below: ends the step that may be going on.
+    decay();
+    let burst = |n: usize, size: usize| {
+        drop(
+            (0..n)
+                .map(|_| Vec::<u8>::with_capacity(size))
+                .collect::<Vec<_>>(),
+        );
+    };
+    // In one shared list, the one block too many being more than a step
+    // condemns at a time.
+    std::thread::spawn(move || {
+        flush_thread();
+        let size = 20 << 20;
+        burst(3, size);
+        decay();
+        burst(2, size);
+        decay();
+        let held = held_large() as usize;
+        assert!((2 * size..3 * size).contains(&held), "{held} bytes left");
+        // More than it condemns at a time, and all of it unused.
+        decay();
+        assert_eq!(held_large(), 0);
+    })
+    .join()
+    .unwrap();
+    release();
+    // In a thread's cache, of two classes: one all unused, one used.
+    burst(4, 5 << 20);
+    burst(2, 100_000);
+    decay();
+    burst(2, 100_000);
+    decay();
+    let held = held_large();
+    assert!((200_000..1 << 20).contains(&held), "{held} bytes left");
+    release();
+}
+
+/// A step asked for while the allocator's own goes on ends that one: what was
+/// used until then is not taken for unused.
+fn a_step_asked_for_ends_the_one_that_goes_on() {
+    set_decay(Duration::MAX);
+    release();
+    decay();
+    let used = || drop(Vec::<u8>::with_capacity(100_000));
+    std::thread::spawn(|| {
+        flush_thread();
+        drop(Vec::<u8>::with_capacity(8 << 20));
+    })
+    .join()
+    .unwrap();
+    used();
+    decay();
+    used();
+    // Begun, and not further than the 8 MiB nobody uses.
+    set_decay(Duration::ZERO);
+    tick();
+    set_decay(Duration::MAX);
+    assert!(held_large() > 4 << 20, "the step is over already");
+    decay();
+    let held = held_large();
+    assert!((100_000..1 << 20).contains(&held), "{held} bytes left");
+    release();
+}
+
+/// A program whose threads last little decays too.
+fn threads_that_last_little_decay() {
+    set_decay(Duration::MAX);
+    release();
+    decay();
+    drop(Vec::<u8>::with_capacity(2 << 20));
+    set_decay(Duration::from_millis(1));
+    for _ in 0..500 {
+        std::thread::spawn(|| drop(Vec::<u8>::with_capacity(100_000)))
+            .join()
+            .unwrap();
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    set_decay(Duration::MAX);
+    let held = held_large();
+    assert!(held < 1 << 20, "{held} bytes still held");
+    release();
+}
+
+/// What the caches of threads that wait could hold, and do not, leaves its
+/// place to the blocks in use, also with the decay stopped.
+fn room_nobody_fills_is_given_up() {
+    set_decay(Duration::MAX);
+    release();
+    decay();
+    set_hold_limit(8 << 20);
+    let gate = Arc::new(Barrier::new(9));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let mut blocks: Vec<Vec<u8>> =
+                    (0..4).map(|_| Vec::with_capacity(250_000)).collect();
+                gate.wait();
+                blocks.clear();
+                gate.wait();
+                blocks.extend((0..4).map(|_| Vec::with_capacity(250_000)));
+                gate.wait();
+                gate.wait();
+            })
+        })
+        .collect();
+    gate.wait();
+    gate.wait();
+    gate.wait();
+    let used = || drop(Vec::<u8>::with_capacity(3 << 20));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(50) {
+        used();
+    }
+    let made = misses().0;
+    (0..100).for_each(|_| used());
+    assert_eq!(misses().0, made, "the block in use was made anew");
+    gate.wait();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    set_hold_limit(0);
+    release();
+}
+
+/// A block given back while another thread releases what is held is found by
+/// the others, if it stayed.
+fn a_block_given_back_during_a_release_is_found() {
+    const SIZE: usize = 700_000;
+    set_decay(Duration::MAX);
+    release();
+    decay();
+    let gate = Arc::new(Barrier::new(2));
+    let giver = std::thread::spawn({
+        let gate = Arc::clone(&gate);
+        move || {
+            for round in 0..2000 {
+                let two = [(); 2].map(|()| Vec::<u8>::with_capacity(SIZE));
+                let [first, second] = two;
+                drop(first);
+                gate.wait();
+                (0..round % 400 * 10).for_each(|_| std::hint::spin_loop());
+                drop(second);
+                gate.wait();
+                gate.wait();
+            }
+        }
+    });
+    for round in 0..2000 {
+        gate.wait();
+        release();
+        gate.wait();
+        if held_large() > 0 {
+            let made = misses().0;
+            let found = Vec::<u8>::with_capacity(SIZE);
+            assert_eq!(misses().0, made, "round {round}: not found");
+            drop(found);
+        }
+        release();
+        gate.wait();
+    }
+    giver.join().unwrap();
 }
 
 /// Takes and gives nothing but slow paths until `done`: a step of decay goes
@@ -213,10 +386,10 @@ fn large_blocks() {
     set_hold_limit(limit);
     // Four waits: the blocks taken, the caches filled, the seconds given,
     // the look done.
-    let all = std::sync::Arc::new(std::sync::Barrier::new(9));
+    let all = Arc::new(Barrier::new(9));
     let threads: Vec<_> = (0..8)
         .map(|_| {
-            let all = std::sync::Arc::clone(&all);
+            let all = Arc::clone(&all);
             std::thread::spawn(move || {
                 // Every thread takes its two before any gives one back, so
                 // no take finds another thread's block.
