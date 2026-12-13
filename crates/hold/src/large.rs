@@ -446,8 +446,6 @@ struct Mine {
     cache: Cell<usize>,
     /// Its part, [`UNSET`] until its first large block.
     part: Cell<usize>,
-    /// Its takes and gives.
-    turns: Cell<u32>,
 }
 
 /// Not looked for yet.
@@ -462,7 +460,6 @@ thread_local! {
         Mine {
             cache: Cell::new(UNSET),
             part: Cell::new(UNSET),
-            turns: Cell::new(0),
         }
     };
     /// Its destructor gives the cache up when the thread ends.
@@ -573,27 +570,15 @@ fn my_part() -> usize {
     })
 }
 
-/// Takes and gives between two looks at the clock.
-const LOOK_EVERY: u32 = 64;
-
-/// What a take or a give does for the others: now and then the clock is
-/// looked at and the credit not used given up, and what a decay has left to
-/// do goes on.
+/// What a take or a give does for the others: goes on with the decay, and now
+/// and then gives up the credit it does not use.
 #[inline]
 fn turn() {
-    let turns = MINE.with(|m| {
-        let turns = m.turns.get().wrapping_add(1);
-        m.turns.set(turns);
-        turns
-    });
-    if turns.is_multiple_of(LOOK_EVERY) {
-        if let Some((_, cache)) = my_cache_if_any() {
-            // SAFETY: the calling thread's cache.
-            unsafe { cache.lists.own(|_| cache.settle()) };
-        }
-        decay::tick();
-    } else {
-        decay::go_on();
+    if decay::turn()
+        && let Some((_, cache)) = my_cache_if_any()
+    {
+        // SAFETY: the calling thread's cache.
+        unsafe { cache.lists.own(|_| cache.settle()) };
     }
 }
 

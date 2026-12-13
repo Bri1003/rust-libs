@@ -230,6 +230,8 @@ pub(crate) fn alloc(class: usize, waste: i64) -> *mut u8 {
 #[inline(never)]
 fn alloc_slow(h: &Heap, class: usize, waste: i64) -> *mut u8 {
     h.start();
+    // A process that only takes small blocks decays too.
+    crate::decay::turn();
     let mut block = take(h, class);
     if block.is_none() {
         // Out of memory: what hold keeps free may be what is missing.
@@ -366,9 +368,6 @@ fn carve(p: &Page, class: usize) -> Carved {
 /// A page of `class` for `h`: one listed, which has blocks of the class
 /// already; else a free one, with memory before without.
 fn next_page(h: &Heap, class: usize) -> Option<&'static Page> {
-    // A slow path: the clock of the decay is looked at here too, so a process
-    // that only takes small blocks decays as well.
-    crate::decay::tick();
     sweep(h);
     let n = pool_of(class);
     let pool = &POOLS[n];
@@ -383,9 +382,9 @@ fn next_page(h: &Heap, class: usize) -> Option<&'static Page> {
         let mut home = h.home[n].get();
         let place = pool.take_free(h.id.get(), &mut home);
         h.home[n].set(home);
-        let p = place?.page();
-        p.class.store(class as u8, Relaxed);
-        p
+        let place = place?;
+        place.set_class(class);
+        place.page()
     };
     p.home.store(h.id.get(), Relaxed);
     p.owner.store(h.id.get(), Relaxed);

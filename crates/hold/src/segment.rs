@@ -1,7 +1,7 @@
 //! Segments: [`SEGMENT`] bytes of address space, aligned to their size, in
 //! pages of one size, the first for the descriptors of the others. They are
 //! never given back to the system, only the memory of their free pages is
-//! (4 KiB of 4 MiB stay), so whoever reads a descriptor needs no lock.
+//! (8 KiB of 4 MiB stay), so whoever reads a descriptor needs no lock.
 //!
 //! Which pages are free, with memory or without, and which are listed
 //! ([`Remote`]) is in words of bits, one per segment, and above them in
@@ -28,16 +28,23 @@ pub const PAGE: usize = 64 << 10;
 /// Bytes of a page of medium blocks.
 const MEDIUM_PAGE: usize = 512 << 10;
 
-/// A page's descriptor, one cache line. `remote` is everybody's; the rest
-/// belongs to whoever has the page (atomics only to be shared, read and
-/// written `Relaxed`), but that anybody compares `owner` with itself.
-#[repr(C, align(64))]
+/// A page's descriptor, in two cache lines: what the threads that give blocks
+/// back look at, and what only the owner does, so that neither waits for the
+/// other's line. `remote` is everybody's; the rest belongs to whoever has the
+/// page (atomics only to be shared, read and written `Relaxed`), but that
+/// anybody compares `owner` with itself.
+#[repr(C, align(128))]
 pub(crate) struct Page {
     pub(crate) remote: Remote,
     /// The heap that takes blocks from the page, 0 for none.
     pub(crate) owner: AtomicU64,
     /// The last one that did.
     pub(crate) home: AtomicU64,
+    /// Bytes of the page, from its start, with memory.
+    pub(crate) made: AtomicU32,
+    /// The decay step it was freed at.
+    pub(crate) freed_at: AtomicU32,
+    _pad: [u64; 4],
     /// The owner's free list: the first word of a free block is the next.
     pub(crate) local: AtomicUsize,
     /// Links in the owner's list of pages of the class.
@@ -45,10 +52,6 @@ pub(crate) struct Page {
     pub(crate) next: AtomicUsize,
     /// Offset of the first block never handed out.
     pub(crate) bump: AtomicU32,
-    /// Bytes of the page, from its start, with memory.
-    pub(crate) made: AtomicU32,
-    /// The decay step it was freed at.
-    pub(crate) freed_at: AtomicU32,
     /// Blocks out, as far as the owner knows.
     pub(crate) used: AtomicU16,
     pub(crate) class: AtomicU8,
@@ -70,12 +73,15 @@ pub(crate) struct Segment {
     /// Its number in its pool.
     number: AtomicUsize,
     _pad: [u64; 3],
+    /// The class of each page: what a look for a class reads, so that it
+    /// touches no page of another.
+    classes: [AtomicU8; 64],
     pages: [Page; PAGES - 1],
 }
 
-/// The descriptors' bytes: the first page of the system in the segment.
+/// The descriptors' bytes.
 const HEADER: usize = size_of::<Segment>();
-const _: () = assert!(HEADER == os::PAGE);
+const _: () = assert!(HEADER == 2 * os::PAGE);
 
 impl Segment {
     /// The segment of an address inside one.
@@ -196,7 +202,8 @@ impl Place {
     /// The place of a page by its descriptor.
     pub(crate) fn of_page(p: &Page) -> Self {
         let at = std::ptr::from_ref(p).addr();
-        let i = (at & (SEGMENT - 1)) / size_of::<Page>();
+        let i = (at & (SEGMENT - 1)) - std::mem::offset_of!(Segment, pages);
+        let i = i / size_of::<Page>() + 1;
         let class = usize::from(p.class.load(Relaxed));
         Self {
             pool: &POOLS[pool_of(class)],
@@ -237,6 +244,12 @@ impl Place {
             self.segment.warm.fetch_or(1 << self.i, Relaxed);
         }
         true
+    }
+
+    /// The page, the caller's and with no block, is of `class` from now on.
+    pub(crate) fn set_class(&self, class: usize) {
+        self.page().class.store(class as u8, Relaxed);
+        self.segment.classes[self.i].store(class as u8, Relaxed);
     }
 
     /// The page, with no block out, is nobody's from now on: its memory stays
@@ -347,26 +360,29 @@ impl Pool {
     /// A listed page of `class`, the caller's from now on: the first block
     /// of its remote list and the blocks still out.
     pub(crate) fn take_listed(&'static self, class: usize) -> Option<(Place, u32, u32)> {
-        let of_class = |p: &Page| usize::from(p.class.load(Relaxed)) == class;
+        let of_class =
+            |segment: &Segment, i: usize| usize::from(segment.classes[i].load(Relaxed)) == class;
         self.search(
             |group| &group.listed[class - self.first],
             |segment| {
                 bits(segment.listed.load(Relaxed)).find_map(|i| {
+                    if !of_class(segment, i) {
+                        return None;
+                    }
                     let place = Place {
                         pool: self,
                         segment,
                         i,
                     };
                     let p = place.page();
-                    let (first, live) = p.remote.take(|| of_class(p))?;
+                    let (first, live) = p.remote.take(|| of_class(segment, i))?;
                     place.unlist();
                     Some((place, first, live))
                 })
             },
             |segment| {
                 bits(segment.listed.load(Relaxed))
-                    .map(|i| segment.page(i))
-                    .any(|p| p.remote.is_listed() && of_class(p))
+                    .any(|i| of_class(segment, i) && segment.page(i).remote.is_listed())
             },
         )
     }

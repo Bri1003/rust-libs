@@ -6,6 +6,7 @@
 //! at a time on the slow paths of every thread, with a pause between one
 //! piece and the next.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
@@ -165,14 +166,7 @@ impl Work {
 /// take a fiftieth of a thread's time, and give back half a gigabyte a second.
 const PAUSE_NS: u64 = 500_000;
 
-/// A piece of the step that goes on, if one does and the pause is over.
-#[inline]
-pub(crate) fn go_on() {
-    if GOING.load(Relaxed) {
-        piece();
-    }
-}
-
+/// A piece of the step that goes on, if the pause is over.
 #[cold]
 fn piece() {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -188,9 +182,33 @@ fn piece() {
     NEXT.store(clock_ns() + PAUSE_NS, Relaxed);
 }
 
+/// Slow paths of a thread between two looks at the clock.
+const LOOK_EVERY: u32 = 64;
+
+/// What each slow path of the allocator does for the decay: goes on with the
+/// step begun, and now and then (true) looks whether one is due.
+#[inline]
+pub(crate) fn turn() -> bool {
+    thread_local! {
+        static TURNS: Cell<u32> = const { Cell::new(0) };
+    }
+    let turns = TURNS.with(|t| {
+        t.set(t.get().wrapping_add(1));
+        t.get()
+    });
+    let look = turns.is_multiple_of(LOOK_EVERY);
+    if look {
+        tick();
+    } else if GOING.load(Relaxed) {
+        piece();
+    }
+    look
+}
+
 /// Begins the step that is due, by the caller's ticks or else by the clock,
-/// and goes on with the one begun. The allocator calls it on its slow paths
-/// (takes and gives of large blocks, new pages of small ones).
+/// and goes on with the one begun. The allocator does so now and then on its
+/// slow paths (takes and gives of large blocks, takes of small ones that find
+/// no free block at hand).
 pub fn tick() {
     static LAST_NS: AtomicU64 = AtomicU64::new(0);
     if crate::exit::exiting() {
@@ -206,7 +224,9 @@ pub fn tick() {
         work.begin();
         GOING.store(true, Relaxed);
     }
-    go_on();
+    if GOING.load(Relaxed) {
+        piece();
+    }
 }
 
 /// One whole step of decay, now: of every class of large blocks, those nobody
