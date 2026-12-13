@@ -182,6 +182,8 @@ impl Heap {
         if self.id.get() == UNSTARTED {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             self.id.set(NEXT.fetch_add(1, Relaxed));
+            #[cfg(all(unix, not(miri)))]
+            crate::fork::watch();
             // Arming it may allocate: the number is set, so that take does not
             // come back here.
             let _ = END.try_with(|_| ());

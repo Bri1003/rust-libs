@@ -53,7 +53,8 @@ The child of a `fork`, where only one thread is left, goes on using hold as the
 parent does: the thread that forks waits for the others to come out of what they
 share, and keeps them out until the child is made. As with the allocators of the
 systems, a signal handler that forks while its own thread is in the allocator
-would wait for ever.
+would wait for ever. So would a handler that a C library gave to
+`pthread_atfork` before the program's first block, if it allocates with hold.
 
 `process_exiting`, called from the thread that goes on before the first is
 ended, avoids those waits: from then on frees are ignored and new blocks come

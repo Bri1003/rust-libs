@@ -60,6 +60,12 @@ fn use_everything() {
     }
 }
 
+/// What a program gives to `pthread_atfork` may allocate.
+extern "C" fn handler() {
+    black_box(vec![1; 100_000]);
+    black_box(Box::new([1; 200]));
+}
+
 /// Does `f` in a child, which has to end well.
 fn in_child(run: usize, f: impl FnOnce() + std::panic::UnwindSafe) {
     FORKING.store(true, Relaxed);
@@ -90,6 +96,9 @@ fn in_child(run: usize, f: impl FnOnce() + std::panic::UnwindSafe) {
 
 #[test]
 fn a_child_goes_on() {
+    // SAFETY: what the handler does is hold's, which is ready for it.
+    let given = unsafe { libc::pthread_atfork(Some(handler), Some(handler), Some(handler)) };
+    assert_eq!(given, 0);
     let threads: Vec<_> = (0..6)
         .map(|t| std::thread::spawn(move || busy(t)))
         .collect();
