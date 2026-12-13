@@ -15,7 +15,10 @@ what is freed:
 - **Up to 256 MiB**, a block is a run of 64 KiB grains in regions the threads
   share, in 16 parts with a lock each. A free one stays first in its thread's
   cache; past that it is one with the free memory next to it, and serves blocks
-  of any size. A block grows and shrinks where it is when what follows is free.
+  of any size. Before the system makes memory for one of 1 MiB or more, the full
+  caches of all the threads are emptied into the regions; if it still has to, it
+  adds what is missing where most of the memory is, and up to 4 MiB of small
+  pages that a phase now over has left go back to it. A block grows and shrinks where it is when what follows is free.
 - **Past that**, the system, each time.
 
 What it holds is bounded (the large blocks by a 32nd of the memory the process
@@ -90,6 +93,7 @@ same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
 | `cross-large` | 1992.4 | 2164.7 | 107125.0 | 11 / 14 / 1 |
 | `mt-large-pair` | 3.1 | 122.6 | 7275.5 | 17 / 25 / 1 |
 | `mt-large-churn` | 87.2 | 182.2 | 7588.2 | 192 / 844 / 20 |
+| `mt-large-grow` | 5613.7 | 6356.4 | 23895.0 | 386 / 381 / 5 |
 | `tail-phases` | 1625.1 | 1716.2 | 53050.9 | 239 / 257 / 3 |
 | `tail-event` | 148.2 | 150.2 | 249.4 | 48 / 44 / 3 |
 
@@ -97,6 +101,10 @@ same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
 block every 4 KiB exactly, so all its writes fall in one set of the first cache,
 and which addresses the blocks have decides the time. With the writes 4160
 bytes apart (`large-staggered`) Hold is ahead.
+
+`mt-large-grow` (jobs of different sizes side by side, with buffers that double up
+to 16 MiB) was measured later, with other programs running. What counts there is
+the peak: 675 MiB, against 727 of hold 0.4.0 and 842 of mimalloc.
 
 `small-churn` moves between 10 and 13 ns with where the compiler puts the code,
 the source being the same.
@@ -156,8 +164,20 @@ machine, medians of 5 runs of each build, taking turns:
 | hold 0.2.0 | 89.9 | 1726 | 1861 | 3.1 million |
 | hold 0.3.0 | 89.9 | 1554 | 1679 | 2.5 million |
 
-The time does not change: that work is not bound by its allocator. 0.4.0
-was not measured there.
+The time does not change: that work is not bound by its allocator.
+
+A later version of the same program, again 5 runs of each taking turns, with
+other programs running: the time says nothing there, the memory does.
+
+| Allocator | Peak working set MB | Peak commit MB | Page faults |
+| --- | --- | --- | --- |
+| hold 0.3.1 | 1567 | 1632 | 1.9 million |
+| hold 0.4.0 | 1702 | 1746 | 3.1 million |
+| hold after 0.4.0 | 1541 | 1580 | 1.5 million |
+
+0.4.0 was worse than the version before it: the free memory was there, but in the
+other threads' caches or in pieces next to memory not made yet, and the system
+was asked for a whole block anew.
 
 ## Unsafe and limits
 

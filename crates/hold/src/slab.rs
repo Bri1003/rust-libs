@@ -944,37 +944,40 @@ mod tests {
     #[test]
     #[cfg(not(miri))]
     fn a_decay_goes_on_from_where_it_was() {
-        const SIZE: usize = 25_000;
-        let pages = 20;
-        std::thread::spawn(move || {
-            let blocks: Vec<usize> = (0..pages * per_page(SIZE)).map(|_| take(SIZE)).collect();
-            for at in &blocks {
+        const NAME: &str = "slab::tests::a_decay_goes_on_from_where_it_was";
+        crate::span::tests::alone(NAME, || {
+            const SIZE: usize = 25_000;
+            let pages = 20;
+            std::thread::spawn(move || {
+                let blocks: Vec<usize> = (0..pages * per_page(SIZE)).map(|_| take(SIZE)).collect();
+                for at in &blocks {
+                    // SAFETY: a block of `SIZE` bytes just taken.
+                    unsafe { (*at as *mut u8).write_bytes(1, SIZE) };
+                }
+                let places: Vec<&Page> = blocks.iter().map(|at| page_at(*at, SIZE)).collect();
+                let made = || places.iter().filter(|p| p.made.load(Relaxed) != 0).count();
+                blocks.iter().for_each(|at| give(*at, SIZE));
+                next_step();
+                purge(0, &mut { usize::MAX }, 2);
+                let before = made();
+                assert!(before >= places.len() / 2, "given back before a whole step");
+                next_step();
+                // A page at a time.
+                let mut from = Some(0);
+                let mut turns = 0;
+                while let Some(at) = from {
+                    from = purge(at, &mut 1, 2);
+                    turns += 1;
+                }
+                assert!(turns >= pages / 2, "{turns} turns");
+                assert!(made() < before / 2, "{} of {before} still made", made());
+                let at = take(SIZE);
                 // SAFETY: a block of `SIZE` bytes just taken.
-                unsafe { (*at as *mut u8).write_bytes(1, SIZE) };
-            }
-            let places: Vec<&Page> = blocks.iter().map(|at| page_at(*at, SIZE)).collect();
-            let made = || places.iter().filter(|p| p.made.load(Relaxed) != 0).count();
-            blocks.iter().for_each(|at| give(*at, SIZE));
-            next_step();
-            purge(0, &mut { usize::MAX }, 2);
-            let before = made();
-            assert!(before >= places.len() / 2, "given back before a whole step");
-            next_step();
-            // A page at a time.
-            let mut from = Some(0);
-            let mut turns = 0;
-            while let Some(at) = from {
-                from = purge(at, &mut 1, 2);
-                turns += 1;
-            }
-            assert!(turns >= pages / 2, "{turns} turns");
-            assert!(made() < before / 2, "{} of {before} still made", made());
-            let at = take(SIZE);
-            // SAFETY: a block of `SIZE` bytes just taken.
-            unsafe { (at as *mut u8).write_bytes(1, SIZE) };
-            give(at, SIZE);
-        })
-        .join()
-        .unwrap();
+                unsafe { (at as *mut u8).write_bytes(1, SIZE) };
+                give(at, SIZE);
+            })
+            .join()
+            .unwrap();
+        });
     }
 }

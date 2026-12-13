@@ -4,7 +4,8 @@
 //! free list per size would hold the memory of both.
 //!
 //! - The regions are in [`PARTS`] parts, each with its lock. A thread takes
-//!   from its own part, and from another only what has memory already.
+//!   from its own part, and from another only what has memory already: all of
+//!   it, or for a block that is not small the most there is.
 //! - A run belongs to who took it until it is given back. Which pages of its
 //!   grains have memory is written by that owner, without the lock.
 //! - Pages with memory in free grains are *warm*. Of those nobody needed for a
@@ -243,26 +244,37 @@ impl Region {
         None
     }
 
-    /// Of the free runs of `grains` the first with the most pages with memory,
-    /// and how many; `None` if none has any.
-    fn find_most(&self, grains: usize) -> Option<(usize, usize)> {
+    /// Of the free runs of `grains` the first with memory in the most of its first
+    /// `pages` pages, and in how many; `None` if none has any there.
+    fn find_most(&self, grains: usize, pages: usize) -> Option<(usize, usize)> {
         if self.longest.get() < grains || self.warm.get() == 0 {
             return None;
         }
+        let made = |i: usize| self.made()[i].load(Relaxed);
+        let (whole, rest) = (pages / PAGES, need(pages / PAGES, pages));
+        // Of the grain after the whole ones, which may be past the end.
+        let last = |i: usize| {
+            if rest == 0 {
+                0
+            } else {
+                (made(i) & rest).count_ones() as usize
+            }
+        };
         let mut best = (0, 0);
         let mut at = self.next_free(self.low.get());
         while at < self.top.get() {
             let end = self.next_used(at);
             if end - at >= grains {
-                let mut pages = self.pages(at, grains);
+                let mut sum = self.pages(at, whole);
                 // From `top` on there is none to gain.
                 for first in at..=(end - grains).min(self.top.get()) {
                     if first > at {
-                        pages += self.pages(first + grains - 1, 1);
-                        pages -= self.pages(first - 1, 1);
+                        sum += self.pages(first + whole - 1, 1);
+                        sum -= self.pages(first - 1, 1);
                     }
-                    if pages > best.1 {
-                        best = (first, pages);
+                    let warm = sum + last(first + whole);
+                    if warm > best.1 {
+                        best = (first, warm);
                     }
                 }
             }
@@ -717,20 +729,30 @@ pub(crate) fn take(k: usize, grains: usize, pages: usize, wait: bool) -> Option<
     Some(regions.take(region, first, grains))
 }
 
-/// Of the free runs of `grains` of every part, from `k` on, the one with the most
-/// memory: what the system has to add is the least. `None` if none has any.
-pub(crate) fn take_most(k: usize, grains: usize) -> Option<Run> {
+/// Of the free runs of `grains` of every part, from `mine` on, the one with memory
+/// in the most of its first `pages` pages: what the system has to add is the
+/// least. `None` if none has any. Parts whose lock another has are passed over,
+/// but for `mine`.
+pub(crate) fn take_most(mine: usize, grains: usize, pages: usize) -> Option<Run> {
     let find = |regions: &Regions| {
-        let found = regions
-            .each()
-            .filter_map(|r| r.find_most(grains).map(|(first, pages)| (r, first, pages)));
+        let found = regions.each().filter_map(|r| {
+            r.find_most(grains, pages)
+                .map(|(first, pages)| (r, first, pages))
+        });
         found.reduce(|best, r| if r.2 > best.2 { r } else { best })
     };
-    let mut best = (k, 0);
-    for k in (0..PARTS).map(|n| (k + n) % PARTS) {
+    let mut best = (mine, 0);
+    for k in (0..PARTS).map(|n| (mine + n) % PARTS) {
         let part = &PART[k];
+        let held = || {
+            if k == mine {
+                part.lock()
+            } else {
+                part.try_lock()
+            }
+        };
         if part.warm.load(Relaxed) > best.1
-            && let Some(regions) = part.lock()
+            && let Some(regions) = held()
             && let Some((.., pages)) = find(&regions)
             && pages > best.1
         {
@@ -984,7 +1006,7 @@ pub(crate) mod tests {
     #[test]
     fn the_run_with_the_most_memory_is_taken() {
         alone("span::tests::the_run_with_the_most_memory_is_taken", || {
-            assert!(take_most(0, 1).is_none(), "nothing has memory");
+            assert!(take_most(0, 1, PAGES).is_none(), "nothing has memory");
             let little = with_memory(4, 1);
             let _between = with_memory(1, 1);
             let cold = take_warm(2, 0).unwrap();
@@ -992,13 +1014,16 @@ pub(crate) mod tests {
             let _after = with_memory(1, 1);
             assert_eq!(little.give() + cold.give() + much.give(), 0);
             // Not from the first free grain, which has none.
-            let run = take_most(3, 4).unwrap();
+            let run = take_most(3, 4, 4 * PAGES).unwrap();
             assert_eq!(run.start(), cold.start() + GRAIN);
             assert_eq!(run.warm(), 3 * GRAIN);
             check(0);
-            let other = take_most(3, 4).unwrap();
+            let other = take_most(3, 4, 4 * PAGES).unwrap();
             assert_eq!(other.start(), little.start());
-            assert!(take_most(3, 4).is_none(), "the rest has no memory");
+            assert!(
+                take_most(3, 4, 4 * PAGES).is_none(),
+                "the rest has no memory"
+            );
             // The most is in the second of three regions.
             let runs = [1, 3, 2].map(|n| {
                 let run = take_new(1, 4).unwrap();
@@ -1011,7 +1036,10 @@ pub(crate) mod tests {
             let after = [(); 2].map(|()| take_new(2, 4).unwrap());
             after.iter().for_each(|run| run.set_made(2 * GRAIN));
             after.iter().for_each(|run| assert_eq!(run.give(), 0));
-            assert_eq!(take_most(1, 4).unwrap().region(), runs[1].region());
+            assert_eq!(
+                take_most(1, 4, 4 * PAGES).unwrap().region(),
+                runs[1].region()
+            );
             check(0);
         });
     }
@@ -1044,15 +1072,18 @@ pub(crate) mod tests {
                 let pages = 1 + random(grains * PAGES);
                 let pages = [0, pages, pages][random(3)];
                 let mut most = None;
+                let needs = random(grains * PAGES + 1);
+                let has = |i: usize| region.made()[i / PAGES].load(Relaxed) >> (i % PAGES) & 1;
                 for at in 1..=region.grains.saturating_sub(grains) {
-                    let pages = region.pages(at, grains);
+                    let start = at * PAGES;
+                    let pages = (start..start + needs).map(|i| has(i) as usize).sum();
                     if pages > most.map_or(0, |(_, most)| most)
                         && (at..at + grains).all(|i| !region.is_used(i))
                     {
                         most = Some((at, pages));
                     }
                 }
-                assert_eq!(region.find_most(grains), most);
+                assert_eq!(region.find_most(grains, needs), most);
                 match random(8) {
                     0..4 => {
                         let expected = first_fit(grains, pages);

@@ -87,6 +87,10 @@ const CACHE_KEPT: i64 = 6 << 20;
 /// costs microseconds, and the pages of such a block hundreds.
 const GATHER: usize = 16;
 
+/// The memory of small pages that goes back for such a block, at most: the take
+/// waits for it, a quarter of a millisecond.
+const SWAPPED: usize = 16 * PIECE;
+
 /// The start of a run, before its block.
 #[repr(C)]
 struct Header {
@@ -588,19 +592,17 @@ fn empty_cache(cache: &Cache) {
     }
 }
 
-/// The blocks of every cache that holds more than [`CACHE_KEPT`] go to the
-/// regions; whether there were any.
-fn empty_full_caches() -> bool {
-    let mut any = false;
-    for cache in &CACHE {
-        if cache.bytes.load(Relaxed) > CACHE_KEPT
-            && let Some(all) = cache.lists.remote(|lists| cache.pop_all(lists))
-        {
+/// The blocks of the caches that hold more than [`CACHE_KEPT`] go to the
+/// regions, one cache at a time until `find` finds what it looks for.
+fn empty_full_caches<T>(find: impl Fn() -> Option<T>) -> Option<T> {
+    let full = CACHE
+        .iter()
+        .filter(|cache| cache.bytes.load(Relaxed) > CACHE_KEPT);
+    full.filter_map(|cache| cache.lists.remote(|lists| cache.pop_all(lists)))
+        .find_map(|all| {
             give_counted(&all, false);
-            any = true;
-        }
-    }
-    any
+            find()
+        })
 }
 
 /// Gives blocks that are counted already to the regions.
@@ -664,26 +666,24 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
         if let Some(block) = take_cached(class, own.map(|(i, _)| i)) {
             return made_good(block, size, align, zeroed);
         }
-        let gathered = || {
-            if grains < GATHER || !empty_full_caches() {
-                return None;
-            }
-            warm(mine).or_else(|| others().find_map(warm))
-        };
-        if let Some(run) = gathered() {
+        let is_big = grains >= GATHER;
+        let anywhere = || warm(mine).or_else(|| others().find_map(warm));
+        let gathered = is_big.then(|| empty_full_caches(anywhere)).flatten();
+        if let Some(run) = gathered {
             run
         } else {
             FRESH.fetch_add(1, Relaxed);
             let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
-            let run = span::take_most(mine, grains)
+            let most = is_big.then(|| span::take_most(mine, grains, pages));
+            let run = (most.flatten())
                 .or_else(|| new(mine))
                 .or_else(|| others().find_map(new))?;
-            if grains >= GATHER {
-                // As much as the system is to add goes back to it, of the pages
-                // of small blocks free since before the last step of decay: what
-                // one phase has left does not add to what the next one takes.
-                let mut missing = (pages * os::PAGE).saturating_sub(run.warm());
-                slab::purge(0, &mut missing, 1);
+            if is_big {
+                // What the system is to add, it gets back of the pages of small
+                // blocks free since before the last step of decay: what one phase
+                // has left does not add to what the next one takes.
+                let missing = (pages * os::PAGE).saturating_sub(run.warm());
+                slab::purge(0, &mut missing.min(SWAPPED), 1);
             }
             run
         }
@@ -1128,6 +1128,7 @@ pub(crate) mod tests {
     /// decay goes back when the system makes as much for a large block, and of
     /// those freed after it none does.
     #[test]
+    #[cfg(not(miri))]
     fn new_memory_takes_the_place_of_old_small_pages() {
         alone(
             "large::tests::new_memory_takes_the_place_of_old_small_pages",
@@ -1151,6 +1152,7 @@ pub(crate) mod tests {
     /// Requirement: the blocks in a live thread's full cache serve a larger one
     /// of another thread before the system is asked for memory.
     #[test]
+    #[cfg(not(miri))]
     fn cached_blocks_serve_a_larger_one_of_another_thread() {
         alone(
             "large::tests::cached_blocks_serve_a_larger_one_of_another_thread",
@@ -1256,34 +1258,34 @@ pub(crate) mod tests {
     #[test]
     #[cfg(all(windows, not(miri)))]
     fn a_block_left_in_a_cache_is_found() {
-        const SIZE: usize = 3_000_000;
-        // Not the first one free, which the threads of other tests go to.
-        const LAST: &Cache = &CACHE[CACHES - 1];
-        let (tell, told) = mpsc::channel::<()>();
-        let (end, wait) = mpsc::channel::<()>();
-        let thread = std::thread::spawn(move || {
-            assert!(!LAST.taken.swap(true, Acquire) && LAST.lists.adopt());
-            MINE.with(|m| m.cache.set(CACHES - 1));
-            // More than the other tests' threads take meanwhile.
-            let out = [(); 8].map(|()| take(SIZE));
-            out.into_iter().for_each(|at| give(at, SIZE));
-            tell.send(()).unwrap();
-            wait.recv().unwrap();
+        alone("large::tests::a_block_left_in_a_cache_is_found", || {
+            const SIZE: usize = 3_000_000;
+            const LAST: &Cache = &CACHE[CACHES - 1];
+            let (tell, told) = mpsc::channel::<()>();
+            let (end, wait) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                assert!(!LAST.taken.swap(true, Acquire) && LAST.lists.adopt());
+                MINE.with(|m| m.cache.set(CACHES - 1));
+                let out = [(); 8].map(|()| take(SIZE));
+                out.into_iter().for_each(|at| give(at, SIZE));
+                tell.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            told.recv().unwrap();
+            let c = class(SIZE);
+            // In there until the thread is gone.
+            let (left, marked) = LAST
+                .lists
+                .remote(|lists| {
+                    end.send(()).unwrap();
+                    thread.join().unwrap();
+                    let marked = LAST.has(c);
+                    (lists[c].len, marked)
+                })
+                .unwrap();
+            assert!(left > 0, "none left to find");
+            assert!(marked, "{left} blocks lost");
         });
-        told.recv().unwrap();
-        let c = class(SIZE);
-        // In there until the thread is gone.
-        let (left, marked) = LAST
-            .lists
-            .remote(|lists| {
-                end.send(()).unwrap();
-                thread.join().unwrap();
-                let marked = LAST.has(c);
-                (lists[c].len, marked)
-            })
-            .unwrap();
-        assert!(left > 0, "none left to find");
-        assert!(marked, "{left} blocks lost");
     }
 
     /// Requirement: to give everything back waits for a thread that is in its
