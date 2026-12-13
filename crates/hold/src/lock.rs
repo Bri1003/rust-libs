@@ -213,8 +213,6 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 /// The lock of `m` if nobody holds it.
 #[inline]
 pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    #[cfg(all(unix, not(miri)))]
-    crate::fork::watch();
     let w = m.state.load(Relaxed);
     if w & HELD != 0 {
         return None;

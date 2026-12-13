@@ -9,19 +9,27 @@
 //! at once; those above them, of the segments that have something, may be old,
 //! and are only hints; and the rest is a thread's own, which is gone.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
 use crate::{decay, large, segment};
 
-/// From now on a fork is waited for. Called before each lock is taken.
-pub(crate) fn watch() {
-    static WATCHED: AtomicBool = AtomicBool::new(false);
-    if !WATCHED.load(Relaxed) && !WATCHED.swap(true, Relaxed) {
+/// Run before `main`, or when the library is loaded: before there is a fork to
+/// miss, and before whatever else the program gives to `pthread_atfork`. Of that
+/// the first given is the last to run before a fork and the first after it,
+/// so the others find hold open.
+#[used]
+// SAFETY: the section is of pointers to functions such as this one.
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func,mod_init_funcs")
+)]
+#[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+static WATCH: extern "C" fn() = {
+    extern "C" fn watch() {
         // SAFETY: the three are functions for it. If they cannot be
         // registered, the child may wait for ever for a lock that was taken.
         unsafe { libc::pthread_atfork(Some(before), Some(after), Some(in_child)) };
     }
-}
+    watch
+};
 
 extern "C" fn before() {
     decay::start_clock();
