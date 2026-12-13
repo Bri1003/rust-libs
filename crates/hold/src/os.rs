@@ -213,11 +213,23 @@ mod imp {
         // SAFETY: by the caller the range is its own, inside a mapping.
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if unsafe { map(at, bytes, libc::MAP_FIXED) } == at {
-            true
+            return true;
+        }
+        // Refused before or after the old one went?
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if is_mapped(at, bytes) {
+            false
         } else {
-            // The old one may be gone: to go on would be to hand out a hole.
+            // To go on would be to hand out a hole.
             std::process::abort()
         }
+    }
+
+    /// Whether there is a mapping in all of `at .. at + bytes`.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) fn is_mapped(at: *mut u8, bytes: usize) -> bool {
+        // SAFETY: memory of no file is left as it is.
+        unsafe { libc::msync(at.cast(), bytes, libc::MS_ASYNC) == 0 }
     }
 
     /// Makes the reservation of `old` bytes at `at` one of `new`, with what is
@@ -330,6 +342,21 @@ mod tests {
                     release(at, bytes, align);
                 }
             }
+        }
+    }
+
+    /// Requirement: a hole in a mapping is seen.
+    #[test]
+    #[cfg(all(unix, not(any(miri, target_os = "linux", target_os = "android"))))]
+    fn a_hole_is_seen() {
+        let at = reserve(9 * GRAIN, GRAIN);
+        assert!(imp::is_mapped(at, 9 * GRAIN));
+        // SAFETY: the range just reserved, used only here.
+        unsafe { release(at.add(4 * GRAIN), GRAIN, GRAIN) };
+        assert!(!imp::is_mapped(at, 9 * GRAIN));
+        for part in [0, 5] {
+            // SAFETY: as above.
+            unsafe { release(at.add(part * GRAIN), 4 * GRAIN, GRAIN) };
         }
     }
 
