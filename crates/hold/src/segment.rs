@@ -548,15 +548,15 @@ impl Pool {
         bits(!segment.free.load(Acquire) & self.pages()).map(|i| segment.page(i))
     }
 
-    /// Gives back to the system the memory of the pages free for long
-    /// (`old`, of the step they were freed at), from the segment numbered
-    /// `from` on, until `most` bytes are used up; where to go on from, `None`
-    /// at the end.
+    /// Gives back to the system the memory of the pages free since `steps`
+    /// steps before `now` or earlier, from the segment numbered `from` on, until
+    /// `most` bytes are used up; where to go on from, `None` at the end.
     pub(crate) fn purge(
         &'static self,
         from: usize,
         most: &mut usize,
-        old: impl Fn(u32) -> bool,
+        now: u32,
+        steps: u32,
     ) -> Option<usize> {
         self.search(
             from,
@@ -567,8 +567,9 @@ impl Pool {
                         return Some(segment.number.load(Relaxed));
                     }
                     let place = self.place(segment, i);
-                    if old(place.page().freed_at.load(Relaxed)) && segment.claim_page(i) {
-                        *most = most.saturating_sub(place.unmake());
+                    let freed = place.page().freed_at.load(Relaxed);
+                    if now.wrapping_sub(freed) >= steps && segment.claim_page(i) {
+                        *most = most.saturating_sub(place.unmake(now));
                         place.put_back();
                     }
                 }
@@ -581,14 +582,19 @@ impl Pool {
 
 impl Place {
     /// Takes the memory of the page, the caller's and with no block out;
-    /// the bytes given back.
-    fn unmake(&self) -> usize {
+    /// the bytes tried. Refused by the system, it counts as freed `now`: who
+    /// comes next goes on to the others.
+    fn unmake(&self, now: u32) -> usize {
         let p = self.page();
         let made = p.made.load(Relaxed) as usize;
+        if made == 0 {
+            return 0;
+        }
         // SAFETY: the page is the caller's and none of its blocks is out; its
         // memory is made in whole steps of `PAGE`.
-        if made == 0 || !unsafe { os::decommit(self.start() as *mut u8, made) } {
-            return 0;
+        if !unsafe { os::decommit(self.start() as *mut u8, made) } {
+            p.freed_at.store(now, Relaxed);
+            return made;
         }
         p.made.store(0, Relaxed);
         self.segment.warm.fetch_and(!(1 << self.i), Relaxed);

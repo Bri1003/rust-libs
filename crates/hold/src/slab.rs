@@ -595,10 +595,9 @@ pub(crate) fn next_step() {
 /// bytes are used up; where to go on from, `None` at the end.
 pub(crate) fn purge(mut from: usize, most: &mut usize, steps: u32) -> Option<usize> {
     let now = STEP.load(Relaxed);
-    let old = |freed: u32| now.wrapping_sub(freed) >= steps;
     while let Some(pool) = POOLS.get(from / SEGMENTS) {
         let first = from - from % SEGMENTS;
-        if let Some(next) = pool.purge(from % SEGMENTS, most, old) {
+        if let Some(next) = pool.purge(from % SEGMENTS, most, now, steps) {
             return Some(first + next);
         }
         from = first + SEGMENTS;
@@ -936,6 +935,28 @@ mod tests {
             });
             assert!(!wrong, "something to find, and no word says where");
         }
+    }
+
+    /// Requirement: memory the system refuses to take back uses the budget up too,
+    /// and is not tried again before it has aged anew. Under Miri it refuses all.
+    #[test]
+    #[cfg(miri)]
+    fn a_refusal_is_paid_and_not_repeated() {
+        const SIZE: usize = 25_000;
+        let blocks = [(); 60].map(|()| take(SIZE));
+        blocks.iter().for_each(|at| give(*at, SIZE));
+        next_step();
+        let mut turns = 0;
+        let mut from = Some(0);
+        while let Some(at) = from {
+            from = purge(at, &mut 1, 1);
+            turns += 1;
+            assert!(turns < 1000, "the same page again and again");
+        }
+        assert!(turns > 1, "a refusal costs nothing");
+        let mut most = usize::MAX;
+        purge(0, &mut most, 1);
+        assert_eq!(most, usize::MAX, "tried again in the same step");
     }
 
     /// Requirement: a decay gives back, as much at a time as it is told, the

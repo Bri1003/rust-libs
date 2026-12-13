@@ -400,6 +400,11 @@ fn credit_kept(limit: i64) -> i64 {
 }
 
 impl Cache {
+    /// It holds more than [`CACHE_KEPT`].
+    fn is_full(&self) -> bool {
+        self.bytes.load(Relaxed) > CACHE_KEPT
+    }
+
     fn has(&self, class: usize) -> bool {
         self.classes.load(Relaxed) & 1 << class != 0
     }
@@ -595,10 +600,10 @@ fn empty_cache(cache: &Cache) {
 /// The blocks of the caches that hold more than [`CACHE_KEPT`] go to the
 /// regions, one cache at a time until `find` finds what it looks for.
 fn empty_full_caches<T>(find: impl Fn() -> Option<T>) -> Option<T> {
-    let full = CACHE
+    CACHE
         .iter()
-        .filter(|cache| cache.bytes.load(Relaxed) > CACHE_KEPT);
-    full.filter_map(|cache| cache.lists.remote(|lists| cache.pop_all(lists)))
+        .filter(|cache| cache.is_full())
+        .filter_map(|cache| cache.lists.remote(|lists| cache.pop_all(lists)))
         .find_map(|all| {
             give_counted(&all, false);
             find()
@@ -640,6 +645,24 @@ fn take_own(class: usize) -> Option<Block> {
     None
 }
 
+/// A run of `grains` with less memory than its first `pages` pages need: the
+/// system has to add some.
+fn take_fresh(mine: usize, grains: usize, pages: usize) -> Option<Run> {
+    FRESH.fetch_add(1, Relaxed);
+    let is_big = grains >= GATHER;
+    let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
+    let most = is_big.then(|| span::take_most(mine, grains, pages));
+    let run = (most.flatten()).or_else(|| (0..PARTS).map(|k| (mine + k) % PARTS).find_map(new))?;
+    if is_big {
+        // What the system is to add, it gets back of the pages of small blocks
+        // free since before the last step of decay: what one phase has left does
+        // not add to what the next one takes.
+        let missing = (pages * os::PAGE).saturating_sub(run.warm());
+        slab::purge(0, &mut missing.min(SWAPPED), 1);
+    }
+    Some(run)
+}
+
 /// A block of `class` for `size` bytes aligned to `align`, zeroed if `zeroed`: of
 /// free memory of the regions, the calling thread's part first; else of the
 /// other threads' caches, else of the system.
@@ -653,7 +676,7 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
     let found = warm(mine)
         .or_else(|| {
             let (_, cache) = own?;
-            if cache.bytes.load(Relaxed) <= CACHE_KEPT {
+            if !cache.is_full() {
                 return None;
             }
             empty_cache(cache);
@@ -666,27 +689,11 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
         if let Some(block) = take_cached(class, own.map(|(i, _)| i)) {
             return made_good(block, size, align, zeroed);
         }
-        let is_big = grains >= GATHER;
         let anywhere = || warm(mine).or_else(|| others().find_map(warm));
-        let gathered = is_big.then(|| empty_full_caches(anywhere)).flatten();
-        if let Some(run) = gathered {
-            run
-        } else {
-            FRESH.fetch_add(1, Relaxed);
-            let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
-            let most = is_big.then(|| span::take_most(mine, grains, pages));
-            let run = (most.flatten())
-                .or_else(|| new(mine))
-                .or_else(|| others().find_map(new))?;
-            if is_big {
-                // What the system is to add, it gets back of the pages of small
-                // blocks free since before the last step of decay: what one phase
-                // has left does not add to what the next one takes.
-                let missing = (pages * os::PAGE).saturating_sub(run.warm());
-                slab::purge(0, &mut missing.min(SWAPPED), 1);
-            }
-            run
-        }
+        (grains >= GATHER)
+            .then(|| empty_full_caches(anywhere))
+            .flatten()
+            .or_else(|| take_fresh(mine, grains, pages))?
     };
     let bytes = run.warm() as i64;
     // SAFETY: the calling thread's cache; `keep` touches its counts only.
@@ -1395,7 +1402,8 @@ pub(crate) mod tests {
         assert!(starts.iter().all(|s| s.is_multiple_of(ALIGN)));
         starts.sort_unstable();
         starts.dedup();
-        assert!(starts.len() >= 6, "{starts:?}");
+        // Under Miri each has a region of its own, and Miri says where.
+        assert!(cfg!(miri) || starts.len() >= 6, "{starts:?}");
         out.into_iter().for_each(|at| give(at, SIZE));
 
         for align in [128, 4096, os::GRAIN / 2] {

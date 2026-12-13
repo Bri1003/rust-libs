@@ -501,6 +501,11 @@ impl Part {
         Some(self.held(try_lock(&self.regions)?))
     }
 
+    /// Waits for the lock only if `wait`.
+    fn lock_if(&self, wait: bool) -> Option<Held<'_>> {
+        if wait { self.lock() } else { self.try_lock() }
+    }
+
     /// Takes condemned pages out, up to `most` bytes in one run and at least a
     /// grain's; `None` if there are none.
     fn take_condemned(&self, most: usize) -> Option<Run> {
@@ -722,7 +727,7 @@ pub(crate) fn take(k: usize, grains: usize, pages: usize, wait: bool) -> Option<
     if part.warm.load(Relaxed) < pages {
         return None;
     }
-    let mut regions = if wait { part.lock() } else { part.try_lock() }?;
+    let mut regions = part.lock_if(wait)?;
     let (region, first) = regions
         .each()
         .find_map(|region| Some((region, region.find(grains, pages)?)))?;
@@ -744,15 +749,8 @@ pub(crate) fn take_most(mine: usize, grains: usize, pages: usize) -> Option<Run>
     let mut best = (mine, 0);
     for k in (0..PARTS).map(|n| (mine + n) % PARTS) {
         let part = &PART[k];
-        let held = || {
-            if k == mine {
-                part.lock()
-            } else {
-                part.try_lock()
-            }
-        };
         if part.warm.load(Relaxed) > best.1
-            && let Some(regions) = held()
+            && let Some(regions) = part.lock_if(k == mine)
             && let Some((.., pages)) = find(&regions)
             && pages > best.1
         {
