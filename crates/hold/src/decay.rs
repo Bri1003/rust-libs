@@ -57,6 +57,13 @@ fn clock_ns() -> u64 {
     u64::try_from(FIRST.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// The clock's first reading, if it had none: the child of a `fork` would wait
+/// for ever for a thread that was taking it.
+#[cfg(all(unix, not(miri)))]
+pub(crate) fn start_clock() {
+    clock_ns();
+}
+
 /// Whether the caller reports ticks and is not stopped, as far as the slow
 /// paths, which look at the clock, have seen its count change.
 fn ticking() -> bool {
@@ -154,6 +161,12 @@ struct Turn(u64);
 
 /// When it was taken, 0 while it is not.
 static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whoever had the turn is gone.
+#[cfg(all(unix, not(miri)))]
+pub(crate) fn forget_turn() {
+    TAKEN.store(0, Relaxed);
+}
 
 impl Turn {
     fn take() -> Option<Self> {

@@ -130,3 +130,34 @@ impl<T> Biased<T> {
         (!self.busy.load(Acquire)).then(|| f(unsafe { &mut *self.value.get() }))
     }
 }
+
+/// For the time of a `fork`.
+#[cfg(all(unix, not(miri)))]
+impl<T> Biased<T> {
+    /// Waits for whoever is in and keeps everybody out, until
+    /// [`Biased::open`].
+    pub(crate) fn shut(&self) {
+        if let Some(mut seen) = lock(&self.mutex) {
+            self.share(&mut seen);
+            let mut wait = Wait::new();
+            while self.busy.load(Acquire) {
+                wait.pause();
+            }
+            std::mem::forget(seen);
+        }
+    }
+
+    /// The owner, gone, may have been looking whether it could go in.
+    pub(crate) fn forget_owner(&self) {
+        self.busy.store(false, Relaxed);
+    }
+
+    /// Lets the others in again.
+    ///
+    /// # Safety
+    /// As [`Mutex::open`], after [`Biased::shut`].
+    pub(crate) unsafe fn open(&self) {
+        // SAFETY: by the caller.
+        unsafe { self.mutex.open() };
+    }
+}

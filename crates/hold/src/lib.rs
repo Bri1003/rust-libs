@@ -44,6 +44,8 @@ mod bias;
 mod class;
 mod decay;
 mod exit;
+#[cfg(all(unix, not(miri)))]
+mod fork;
 mod hold;
 mod huge;
 mod large;

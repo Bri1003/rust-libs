@@ -466,6 +466,8 @@ impl Pool {
 
     /// A new segment, the calling heap's.
     fn segment(&'static self) -> Option<&'static Segment> {
+        #[cfg(all(unix, not(miri)))]
+        let _growing = crate::lock::lock(&GROWING);
         let at = space()?;
         // SAFETY: the start of a segment nobody has.
         if !unsafe { os::commit(at as *mut u8, HEADER) } {
@@ -594,6 +596,11 @@ impl Place {
         made
     }
 }
+
+/// Had by who makes a segment, from its addresses to where the others find it:
+/// no `fork` comes between.
+#[cfg(all(unix, not(miri)))]
+pub(crate) static GROWING: crate::lock::Mutex<()> = crate::lock::Mutex::new(());
 
 /// Segments of address space reserved at once, so that aligning them wastes
 /// little and asks little of the system.

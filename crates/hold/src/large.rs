@@ -891,6 +891,42 @@ pub fn release() {
     release_condemned(&mut { usize::MAX });
 }
 
+/// Takes every lock of the large blocks, for the time of a `fork`.
+#[cfg(all(unix, not(miri)))]
+pub(crate) fn shut() {
+    for cache in &CACHE {
+        cache.lists.shut();
+    }
+    for part in &PART {
+        part.lists.iter().for_each(Mutex::shut);
+    }
+}
+
+/// The threads that had a cache are gone.
+#[cfg(all(unix, not(miri)))]
+pub(crate) fn forget_owners() {
+    for cache in &CACHE {
+        cache.lists.forget_owner();
+    }
+}
+
+/// Gives the locks back.
+///
+/// # Safety
+/// As [`Mutex::open`], after [`shut`].
+#[cfg(all(unix, not(miri)))]
+pub(crate) unsafe fn open() {
+    // SAFETY: by the caller.
+    unsafe {
+        for part in &PART {
+            part.lists.iter().for_each(|list| list.open());
+        }
+        for cache in &CACHE {
+            cache.lists.open();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;

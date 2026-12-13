@@ -38,9 +38,8 @@ it now, and `release` gives the free large blocks back.
 ## Threads that are gone
 
 A process that exits with other threads running, or ends them where they are
-(`TerminateThread`) on its way out, owes hold nothing, and neither does the
-child of a `fork`, where only one thread is left. A thread gone while inside the
-allocator leaves a lock of hold taken for ever, so no wait of hold lasts for
+(`TerminateThread`) on its way out, owes hold nothing. A thread gone while inside
+the allocator leaves a lock of hold taken for ever, so no wait of hold lasts for
 ever: after half a second the one waiting does without what it was after (a free
 block stays where it is, a new one comes from elsewhere), and the next ones do
 not wait. Nor does hold keep a queue of waiters, whose entries would be on the
@@ -49,6 +48,12 @@ process, whose locks such a thread may have left taken too. What it does not
 cover is the rest of the process: whatever waits with `WaitOnAddress`, the
 standard library's `Mutex` included, can still hang or crash a program whose
 threads were ended.
+
+The child of a `fork`, where only one thread is left, goes on using hold as the
+parent does: the thread that forks waits for the others to come out of what they
+share, and keeps them out until the child is made. As with the allocators of the
+systems, a signal handler that forks while its own thread is in the allocator
+would wait for ever.
 
 `process_exiting`, called from the thread that goes on before the first is
 ended, avoids those waits: from then on frees are ignored and new blocks come

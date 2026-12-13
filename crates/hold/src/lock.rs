@@ -1,9 +1,10 @@
 //! The locks of the allocator: they must not allocate, and no wait on them
-//! lasts for ever. A thread can be ended where it is (`TerminateThread`, or
-//! `ExitProcess` on the other threads) with one taken, and in the child of a
-//! `fork` every thread but one is gone. So `lock` gives up after [`STALL`] and
-//! its caller does without: a block is left where it is. That is sound also
-//! when the holder was only slow.
+//! lasts for ever. On Windows a thread can be ended where it is
+//! (`TerminateThread`, or `ExitProcess` on the other threads) with one taken.
+//! So `lock` gives up after [`STALL`] and its caller does without: a block is
+//! left where it is. That is sound also when the holder was only slow.
+//! Elsewhere a thread is gone with a lock taken only in the child of a
+//! `fork`, which sees to it (`fork.rs`).
 //!
 //! Nor does a waiter queue to be woken: `WaitOnAddress`, and the locks built
 //! on it, keep that queue on the waiters' stacks, and the stack of a thread
@@ -28,46 +29,8 @@ pub(crate) const STALL: Duration = Duration::from_millis(500);
 const YIELDS: Duration = Duration::from_millis(20);
 const SLEEP: Duration = Duration::from_millis(1);
 
-/// Whether a thread may be gone with a lock taken: always possible on
-/// Windows, elsewhere in the child of a `fork`.
-fn threads_vanish() -> bool {
-    cfg!(any(windows, miri)) || forks::is_child()
-}
-
-#[cfg(all(unix, not(miri)))]
-mod forks {
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-    static CHILD: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn in_child() {
-        CHILD.store(true, Relaxed);
-    }
-
-    pub(super) fn is_child() -> bool {
-        CHILD.load(Relaxed)
-    }
-
-    /// From now on the child of a `fork` knows that it is one. Called before
-    /// each lock is taken.
-    pub(super) fn watch() {
-        static WATCHED: AtomicBool = AtomicBool::new(false);
-        if !WATCHED.load(Relaxed) && !WATCHED.swap(true, Relaxed) {
-            // SAFETY: the handler only writes an atomic. If it cannot be
-            // registered, a child waits for a lost lock as long as it takes.
-            unsafe { libc::pthread_atfork(None, None, Some(in_child)) };
-        }
-    }
-}
-
-#[cfg(not(all(unix, not(miri))))]
-mod forks {
-    pub(super) fn is_child() -> bool {
-        false
-    }
-
-    pub(super) fn watch() {}
-}
+/// Whether a thread may be gone with a lock taken.
+const THREADS_VANISH: bool = cfg!(any(windows, miri));
 
 /// A wait for something another thread is expected to do shortly, bounded by
 /// [`STALL`].
@@ -111,7 +74,7 @@ impl Wait {
         // The clock is looked at only past the spins.
         let now = Instant::now();
         let since = *self.since.get_or_insert(now);
-        if now.duration_since(since) >= STALL && threads_vanish() {
+        if now.duration_since(since) >= STALL && THREADS_VANISH {
             return false;
         }
         if now.duration_since(*self.began.get_or_insert(now)) < YIELDS {
@@ -190,6 +153,25 @@ impl<T> Mutex<T> {
     }
 }
 
+/// For the time of a `fork`.
+#[cfg(all(unix, not(miri)))]
+impl<T> Mutex<T> {
+    /// Takes the lock, until [`Mutex::open`].
+    pub(crate) fn shut(&self) {
+        std::mem::forget(lock(self));
+    }
+
+    /// Gives the lock back.
+    ///
+    /// # Safety
+    /// The calling thread, or the one it is the copy of in the child, has it
+    /// by [`Mutex::shut`] (or a guard it forgot).
+    pub(crate) unsafe fn open(&self) {
+        let number = self.state.load(Relaxed) & !FLAGS;
+        self.state.store(number, Release);
+    }
+}
+
 pub(crate) struct MutexGuard<'a, T> {
     lock: &'a Mutex<T>,
     number: u32,
@@ -231,7 +213,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 /// The lock of `m` if nobody holds it.
 #[inline]
 pub(crate) fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    forks::watch();
+    #[cfg(all(unix, not(miri)))]
+    crate::fork::watch();
     let w = m.state.load(Relaxed);
     if w & HELD != 0 {
         return None;

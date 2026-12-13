@@ -71,6 +71,11 @@ mod lock {
             self.0
                 .get_or_init(|| loom::sync::Mutex::new(self.1.take().unwrap()))
         }
+
+        /// What only a `fork` uses: no model has one.
+        pub(crate) unsafe fn open(&self) {
+            unimplemented!()
+        }
     }
 
     pub(crate) fn lock<T>(m: &Mutex<T>) -> Option<loom::sync::MutexGuard<'_, T>> {

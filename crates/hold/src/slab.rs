@@ -13,7 +13,8 @@
 //! - A page whose blocks are all back is free for any class, its memory kept
 //!   made. A decay gives back the memory of those free for a whole step.
 //!
-//! There are no locks here, and no thread waits for another.
+//! There are no locks here, and no thread waits for another (but where there is
+//! `fork`, to make a new segment).
 //!
 //! [`Remote`]: crate::remote::Remote
 
