@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 use crate::large::Step;
 use crate::lock::{Mutex, MutexGuard, lock, try_lock};
+use crate::memory::addresses_are_few;
 use crate::os::{self, GRAIN, PAGE};
 
 /// Pages of a grain: a bit each in [`Region::made`].
@@ -23,17 +24,14 @@ const PAGES: usize = GRAIN / PAGE;
 const _: () = assert!(PAGES == u16::BITS as usize);
 
 /// The first region of a part has these bytes of addresses, and each other as
-/// many as the part has already, up to [`REGION_MAX`]. With neither Windows nor
-/// unix they are memory at once.
-const REGION: usize = if cfg!(any(miri, not(any(windows, unix)))) {
-    4 << 20
-} else if cfg!(target_pointer_width = "64") {
-    64 << 20
-} else {
-    16 << 20
-};
+/// many as the part has already, up to [`REGION_MAX`]: a block in a large one has
+/// room to grow.
+const REGION: usize = 64 << 20;
+/// [`REGION`] where addresses are few: a part takes about twice what it needs.
+const REGION_FEW: usize = 4 << 20;
+/// With neither Windows nor unix a region is memory at once.
 const REGION_MAX: usize = if cfg!(any(miri, not(any(windows, unix)))) {
-    REGION
+    REGION_FEW
 } else if cfg!(target_pointer_width = "64") {
     1 << 30
 } else {
@@ -114,13 +112,13 @@ impl Region {
         Some(region)
     }
 
-    /// Gives its addresses back to the system.
+    /// Gives the addresses of the region at `at` back to the system.
     ///
     /// # Safety
-    /// Nobody else knows it.
-    unsafe fn release(&self) {
+    /// Nobody else knows it, and it has `grains`.
+    unsafe fn release(at: usize, grains: usize) {
         // SAFETY: by the caller; of `Region::new` with these numbers.
-        unsafe { os::release(self.start() as *mut u8, self.grains * GRAIN, GRAIN) };
+        unsafe { os::release(at as *mut u8, grains * GRAIN, GRAIN) };
     }
 
     fn start(&self) -> usize {
@@ -556,9 +554,6 @@ impl Run {
         let region = self.its_region();
         let part = &PART[region.part];
         let first = self.first + self.grains;
-        if first + more > region.grains {
-            return None;
-        }
         let mut regions = lock(&part.regions)?;
         if region.next_used(first) < first + more {
             return None;
@@ -585,7 +580,7 @@ impl Run {
         part.leave(regions);
         if over {
             // SAFETY: out of the list and with no run out.
-            unsafe { region.release() };
+            unsafe { Region::release(region.start(), region.grains) };
         }
         true
     }
@@ -641,16 +636,26 @@ pub(crate) fn take(k: usize, grains: usize, pages: usize, wait: bool) -> Option<
 
 /// A run of `grains` in a new region of part `k`.
 pub(crate) fn take_new(k: usize, grains: usize) -> Option<Run> {
+    let first = if addresses_are_few() {
+        REGION_FEW
+    } else {
+        REGION
+    };
+    take_new_of(k, grains, first)
+}
+
+/// As [`take_new`], where the first region of a part has `first` bytes.
+fn take_new_of(k: usize, grains: usize, first: usize) -> Option<Run> {
     let part = &PART[k];
     let has = lock(&part.regions)?.bytes;
     let least = (grains + 1) * GRAIN;
     // Where addresses are few, as many as there are.
-    let region = [has.clamp(REGION, REGION_MAX), REGION, least]
+    let region = [has.clamp(first, REGION_MAX), first, least]
         .into_iter()
         .find_map(|bytes| Region::new(k, bytes.max(least)))?;
     let Some(mut regions) = lock(&part.regions) else {
         // SAFETY: just made.
-        unsafe { region.release() };
+        unsafe { Region::release(region.start(), region.grains) };
         return None;
     };
     regions.link(region);
@@ -729,7 +734,7 @@ pub(crate) fn release_empty() {
             regions.unlink(region);
             part.leave(regions);
             // SAFETY: out of the list and with no run out.
-            unsafe { region.release() };
+            unsafe { Region::release(region.start(), region.grains) };
         }
     }
 }
@@ -895,7 +900,7 @@ pub(crate) mod tests {
     #[test]
     fn what_is_found_is_the_first_that_fits() {
         alone("span::tests::what_is_found_is_the_first_that_fits", || {
-            let region = Region::new(0, REGION / 4).unwrap();
+            let region = Region::new(0, REGION_FEW / 4).unwrap();
             lock(&PART[0].regions).unwrap().link(region);
             let first_fit = |grains: usize, pages: usize| {
                 let used = |i: usize| region.words().0[i / 64].get() >> (i % 64) & 1 != 0;
@@ -1025,6 +1030,26 @@ pub(crate) mod tests {
             release_empty();
             assert_eq!(check(0), 0);
         });
+    }
+
+    /// Requirement: a part takes few addresses until it needs many, and then not
+    /// many more than it needs.
+    #[test]
+    fn a_part_takes_addresses_as_it_needs_them() {
+        alone(
+            "span::tests::a_part_takes_addresses_as_it_needs_them",
+            || {
+                const RUN: usize = 5;
+                for n in 1..=if cfg!(miri) { 20 } else { 400 } {
+                    take_warm(RUN, 0)
+                        .or_else(|| take_new_of(0, RUN, REGION_FEW))
+                        .expect("addresses");
+                    let (bytes, needed) = (lock(&PART[0].regions).unwrap().bytes, n * RUN * GRAIN);
+                    assert!(bytes <= 2 * needed + REGION_FEW, "{bytes} for {needed}");
+                }
+                assert!(check(0) < 10, "too many regions");
+            },
+        );
     }
 
     /// Requirement: a run whose memory went back in part, or had some left of

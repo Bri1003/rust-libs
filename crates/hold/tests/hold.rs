@@ -42,6 +42,7 @@ fn blocks_are_held_and_taken_again() {
     a_step_leaves_what_a_burst_uses();
     a_step_asked_for_ends_the_one_that_goes_on();
     threads_that_last_little_decay();
+    a_program_that_only_resizes_decays();
     room_nobody_fills_is_given_up();
     a_block_finds_what_one_of_its_size_left();
     a_block_given_back_during_a_release_is_found();
@@ -169,6 +170,36 @@ fn threads_that_last_little_decay() {
     set_decay(Duration::MAX);
     let held = held_large();
     assert!(held < 1 << 20, "{held} bytes still held");
+    release();
+}
+
+/// A program whose large blocks grow and shrink where they are, and that takes
+/// no others, decays too.
+fn a_program_that_only_resizes_decays() {
+    set_decay(Duration::MAX);
+    release();
+    decay();
+    // Without a cache: what is after the block is free.
+    std::thread::spawn(|| {
+        flush_thread();
+        let mut block = Vec::<u8>::with_capacity(300_000);
+        drop([(); 8].map(|()| Vec::<u8>::with_capacity(5 << 20)));
+        assert!(held_large() > 30 << 20);
+        let at = block.as_ptr();
+        set_decay(Duration::from_millis(1));
+        let start = Instant::now();
+        while held_large() > 1 << 20 && start.elapsed() < Duration::from_secs(10) {
+            block.reserve_exact(600_000);
+            block.shrink_to(300_000);
+            std::thread::yield_now();
+        }
+        set_decay(Duration::MAX);
+        let held = held_large();
+        assert!(held <= 1 << 20, "{held} bytes still held");
+        assert_eq!(block.as_ptr(), at, "moved: this has tried something else");
+    })
+    .join()
+    .unwrap();
     release();
 }
 

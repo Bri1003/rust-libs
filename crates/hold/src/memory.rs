@@ -11,6 +11,28 @@ pub(crate) fn physical_bytes() -> Option<u64> {
     machine
 }
 
+/// Address space is worth saving: there is little of it, or the process may
+/// have so much (`RLIMIT_AS`), or the system counts it as memory (strict
+/// overcommit). A program may set its limit at any time: not to be kept.
+pub(crate) fn addresses_are_few() -> bool {
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    if cfg!(target_pointer_width = "64") {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: a struct of integers, filled by the call.
+        let known = unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut limit) } == 0;
+        return known && limit.rlim_cur != libc::RLIM_INFINITY
+            || cgroup::read(b"/proc/sys/vm/overcommit_memory\0", &mut [0; 8])
+                .is_some_and(|mode| mode.starts_with(b"2"));
+    }
+    !cfg!(all(
+        any(windows, target_vendor = "apple"),
+        target_pointer_width = "64"
+    ))
+}
+
 #[cfg(all(windows, not(miri)))]
 fn machine() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -94,7 +116,7 @@ mod cgroup {
 
     /// The start of the file `name` (ended by a zero).
     #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
-    fn read<'a>(name: &[u8], buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+    pub(super) fn read<'a>(name: &[u8], buffer: &'a mut [u8]) -> Option<&'a [u8]> {
         assert_eq!(name.last(), Some(&0));
         // SAFETY: the name ends with a zero; the file is closed once, and what
         // is read goes into the buffer, as long as it says.

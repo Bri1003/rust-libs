@@ -192,11 +192,12 @@ mod imp {
     /// # Safety
     /// As [`decommit`].
     pub(crate) unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            // SAFETY: by the caller.
-            return unsafe { decommit(at, bytes) };
+        // SAFETY: by the caller.
+        if cfg!(any(target_os = "linux", target_os = "android")) && unsafe { decommit(at, bytes) } {
+            return true;
         }
-        // The others may leave what was there: a new mapping in its place.
+        // Linux refuses for memory locked in place, and the others may leave
+        // what was there: a new mapping instead.
         // SAFETY: by the caller the range is its own, inside a mapping.
         unsafe {
             libc::mmap(
@@ -320,6 +321,22 @@ mod tests {
                     release(at, bytes, align);
                 }
             }
+        }
+    }
+
+    /// Requirement: memory a program has locked in place goes back too.
+    #[test]
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn locked_memory_goes_back() {
+        let at = reserve(GRAIN, GRAIN);
+        // SAFETY: the range just reserved, used only here.
+        unsafe {
+            at.write(1);
+            assert_eq!(libc::mlock(at.cast(), GRAIN), 0);
+            assert!(!decommit(at, GRAIN), "the system takes it as it is");
+            assert!(renew(at, GRAIN));
+            assert_eq!(at.read(), 0);
+            release(at, GRAIN, GRAIN);
         }
     }
 }

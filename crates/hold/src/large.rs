@@ -77,7 +77,7 @@ fn limit_bytes() -> i64 {
 
 /// Bytes a thread's cache keeps when it has no block of the class asked for:
 /// past them what it holds goes to the regions, to serve the other sizes.
-const CACHE_KEPT: i64 = 4 << 20;
+const CACHE_KEPT: i64 = 6 << 20;
 
 /// The start of a run, before its block.
 #[repr(C)]
@@ -762,6 +762,7 @@ pub(crate) unsafe fn free(at: *mut u8, class: usize, size: usize) {
 /// # Safety
 /// As [`free`], but the block is the caller's and stays so.
 pub(crate) unsafe fn resize(at: *mut u8, old: (usize, usize), new: (usize, usize)) -> bool {
+    decay::turn();
     let block = Block::of(at);
     let start = at.addr() - block.0;
     let (run, needs) = (block.run(), grains(new.0));
@@ -1150,7 +1151,7 @@ pub(crate) mod tests {
     #[test]
     fn a_full_cache_serves_another_size() {
         alone("large::tests::a_full_cache_serves_another_size", || {
-            let out = [(); 6].map(|()| take(1 << 20));
+            let out = [(); 8].map(|()| take(1 << 20));
             out.iter().for_each(|at| give(*at, 1 << 20));
             let made = made_anew();
             take(700_000);

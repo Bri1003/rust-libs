@@ -28,6 +28,10 @@ const RUNS: &[&[usize]] = if cfg!(windows) {
     ]
 };
 
+/// Threads of a child that each keep a block while the others run: what they
+/// keep is little, and so must be what is taken for it.
+const KEEPERS: usize = 8;
+
 /// What the child may have, and how much of it it has to get: the rest is the
 /// program, its stacks and what a block has past its size.
 const ROOM: usize = 600 << 20;
@@ -68,8 +72,11 @@ fn what_is_held_is_not_missing() {
     if let Ok(run) = std::env::var(CHILD) {
         // As much as the process may have: only a refusal makes it give back.
         set_hold_limit(ROOM as u64);
+        limit_memory();
+        let _kept: Vec<Vec<u8>> = (0..KEEPERS)
+            .map(|_| std::thread::spawn(|| vec![1; 40_000]).join().unwrap())
+            .collect();
         for &size in RUNS[run.parse::<usize>().unwrap()] {
-            limit_memory();
             let got = fill(size);
             assert!(
                 got >= ENOUGH,
