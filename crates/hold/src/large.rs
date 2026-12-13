@@ -1075,9 +1075,10 @@ mod tests {
     }
 
     /// Requirement: a block that a thread could not take out of its cache at its
-    /// end, with another in there for long, is still found.
+    /// end, with another in there for long, is still found. Elsewhere it waits
+    /// for the other as long as it takes, and leaves none.
     #[test]
-    #[cfg(not(miri))]
+    #[cfg(all(windows, not(miri)))]
     fn a_block_left_in_a_cache_is_found() {
         const SIZE: usize = 3_000_000;
         // Not the first one free, which the threads of other tests go to.
@@ -1094,21 +1095,19 @@ mod tests {
             wait.recv().unwrap();
         });
         told.recv().unwrap();
-        let (inside, is_in) = mpsc::channel::<()>();
-        let other = std::thread::spawn(move || {
-            LAST.lists.remote(|_| {
-                inside.send(()).unwrap();
-                std::thread::sleep(crate::lock::STALL * 2);
-            });
-        });
-        is_in.recv().unwrap();
-        end.send(()).unwrap();
-        thread.join().unwrap();
-        other.join().unwrap();
         let c = class(SIZE);
-        let left = LAST.lists.remote(|lists| lists[c].len).unwrap();
-        let marked = CACHE_HAS[c].load(Relaxed) & 1 << (CACHES - 1) != 0;
-        assert!(left > 0 && marked, "{left} blocks lost");
+        // In there until the thread is gone.
+        let (left, marked) = LAST
+            .lists
+            .remote(|lists| {
+                end.send(()).unwrap();
+                thread.join().unwrap();
+                let marked = CACHE_HAS[c].load(Relaxed) & 1 << (CACHES - 1) != 0;
+                (lists[c].len, marked)
+            })
+            .unwrap();
+        assert!(left > 0, "none left to find");
+        assert!(marked, "{left} blocks lost");
     }
 
     /// Requirement: to give everything back waits for a thread that is in its

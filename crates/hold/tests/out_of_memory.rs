@@ -134,9 +134,7 @@ fn limit_memory() {
             rlim_max: most,
         };
         // SAFETY: only a limit of this process is set.
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) },
-            0
-        );
+        let set = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
+        assert_eq!(set, 0);
     });
 }
