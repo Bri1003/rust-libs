@@ -1,0 +1,1027 @@
+//! Where the large blocks are: *regions* of addresses in grains of 64 KiB, a
+//! block a run of them. A run given back is one with its free neighbours, so
+//! the memory of blocks nobody has any more serves blocks of any other size; a
+//! free list per size would hold the memory of both.
+//!
+//! - The regions are in [`PARTS`] parts, each with its lock. A thread takes
+//!   from its own part, and from another only what has memory already.
+//! - A run belongs to who took it until it is given back. Which pages of its
+//!   grains have memory is written by that owner, without the lock.
+//! - Pages with memory in free grains are *warm*. Of those nobody needed for a
+//!   while some are *condemned*: their number, not which. The lowest run that
+//!   fits is taken, so what nobody needs is at the end, and goes from there.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
+
+use crate::large::Step;
+use crate::lock::{Mutex, MutexGuard, lock, try_lock};
+use crate::os::{self, GRAIN, PAGE};
+
+/// Pages of a grain: a bit each in [`Region::made`].
+const PAGES: usize = GRAIN / PAGE;
+const _: () = assert!(PAGES == u16::BITS as usize);
+
+/// The first region of a part has these bytes of addresses, and each other as
+/// many as the part has already, up to [`REGION_MAX`].
+const REGION: usize = if cfg!(miri) {
+    4 << 20
+} else if cfg!(target_pointer_width = "64") {
+    64 << 20
+} else {
+    16 << 20
+};
+const REGION_MAX: usize = if cfg!(target_pointer_width = "64") {
+    1 << 30
+} else {
+    64 << 20
+};
+
+/// The start of a region, in its first grain, which is no block's. A word of
+/// bits for every 64 grains comes after it, and then the pages of each grain.
+/// All but `part` and `grains`, which do not change, is for who has the lock
+/// of the part.
+struct Region {
+    part: usize,
+    grains: usize,
+    /// The next of its part, 0 for none.
+    next: Cell<usize>,
+    /// Grains that are not free.
+    used: Cell<usize>,
+    /// Pages with memory in the free ones.
+    warm: Cell<usize>,
+    /// No free run is longer.
+    longest: Cell<usize>,
+    /// No grain before this one is free.
+    low: Cell<usize>,
+    /// No grain from this one on is free and has memory.
+    top: Cell<usize>,
+}
+
+/// The bits of a grain's pages that the first `pages` pages of a run take of
+/// its grain `k`.
+fn need(k: usize, pages: usize) -> u16 {
+    let here = pages.saturating_sub(k * PAGES).min(PAGES);
+    ((1u32 << here) - 1) as u16
+}
+
+impl Region {
+    /// The region at `at`, if not 0.
+    ///
+    /// # Safety
+    /// There is one, and it stays: the caller has the lock of its part, or a
+    /// run of it.
+    unsafe fn get(at: usize) -> Option<&'static Self> {
+        // SAFETY: by the caller.
+        unsafe { (at as *const Self).as_ref() }
+    }
+
+    /// Bytes of its start with memory.
+    const fn header(grains: usize) -> usize {
+        size_of::<Self>() + grains.div_ceil(64) * 16 + grains * 2
+    }
+
+    /// A new one for part `part`, of `bytes`, with every grain free but the
+    /// first; `None` if the system has not so much.
+    fn new(part: usize, bytes: usize) -> Option<&'static Self> {
+        let grains = bytes / GRAIN;
+        assert!(Self::header(grains) <= GRAIN);
+        let at = os::reserve_made(bytes, Self::header(grains).next_multiple_of(PAGE), GRAIN);
+        if at.is_null() {
+            return None;
+        }
+        let at = at.expose_provenance();
+        // SAFETY: the start of the memory just made, zeroed.
+        let region = unsafe {
+            (at as *mut Self).write(Self {
+                part,
+                grains,
+                next: Cell::new(0),
+                used: Cell::new(1),
+                warm: Cell::new(0),
+                longest: Cell::new(grains - 1),
+                low: Cell::new(1),
+                top: Cell::new(0),
+            });
+            Self::get(at)
+        }?;
+        region.mark(0, 1, true);
+        // What the last word has past the end is never free.
+        region.mark(grains, grains.next_multiple_of(64) - grains, true);
+        Some(region)
+    }
+
+    fn start(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    /// Per grain a bit: it is somebody's. And, good for the free ones, another:
+    /// all its pages have memory.
+    fn words(&self) -> (&[Cell<u64>], &[Cell<u64>]) {
+        let at = self.start() + size_of::<Self>();
+        let n = self.grains.div_ceil(64);
+        // SAFETY: they come after the header (see [`Region::header`]).
+        unsafe { std::slice::from_raw_parts(at as *const _, 2 * n) }.split_at(n)
+    }
+
+    /// Per grain, its pages with memory.
+    fn made(&self) -> &[AtomicU16] {
+        let at = self.start() + size_of::<Self>() + self.grains.div_ceil(64) * 16;
+        // SAFETY: as in `words`.
+        unsafe { std::slice::from_raw_parts(at as *const _, self.grains) }
+    }
+
+    fn mark(&self, first: usize, grains: usize, used: bool) {
+        let end = first + grains;
+        let mut i = first;
+        while i < end {
+            let n = (64 - i % 64).min(end - i);
+            let bits = (u64::MAX >> (64 - n)) << (i % 64);
+            let word = &self.words().0[i / 64];
+            word.set(if used {
+                word.get() | bits
+            } else {
+                word.get() & !bits
+            });
+            i += n;
+        }
+    }
+
+    /// The first grain from `i` on whose bit is set in the words `of` says, or
+    /// the end.
+    fn first(&self, i: usize, of: impl Fn(u64, u64) -> u64) -> usize {
+        let (used, full) = self.words();
+        let words = used.iter().zip(full).enumerate().skip(i / 64);
+        words
+            .map(|(w, (used, full))| {
+                let seen = if w == i / 64 {
+                    u64::MAX << (i % 64)
+                } else {
+                    u64::MAX
+                };
+                (w, of(used.get(), full.get()) & seen)
+            })
+            .find(|(_, bits)| *bits != 0)
+            .map_or(self.grains, |(w, bits)| {
+                w * 64 + bits.trailing_zeros() as usize
+            })
+            .min(self.grains)
+    }
+
+    fn next_free(&self, i: usize) -> usize {
+        self.first(i, |used, _| !used)
+    }
+
+    fn next_used(&self, i: usize) -> usize {
+        self.first(i, |used, _| used)
+    }
+
+    /// Where the free run that ends before grain `i` starts. The first grain
+    /// of a region is never free.
+    fn run_start(&self, i: usize) -> usize {
+        let used = self.words().0;
+        let mut w = i / 64;
+        let mut bits = used.get(w).map_or(0, |word| word.get()) & !(u64::MAX << (i % 64));
+        while bits == 0 {
+            w -= 1;
+            bits = used[w].get();
+        }
+        (w + 1) * 64 - bits.leading_zeros() as usize
+    }
+
+    fn pages(&self, first: usize, grains: usize) -> usize {
+        let made = &self.made()[first..first + grains];
+        made.iter()
+            .map(|m| m.load(Relaxed).count_ones() as usize)
+            .sum()
+    }
+
+    /// Where the first free run of `grains` starts whose first `pages` pages
+    /// have memory.
+    fn find(&self, grains: usize, pages: usize) -> Option<usize> {
+        if self.longest.get() < grains || self.warm.get() < pages {
+            return None;
+        }
+        self.low.set(self.next_free(self.low.get()));
+        if pages > 0 {
+            return self.find_warm(grains, pages);
+        }
+        let mut at = self.low.get();
+        let mut longest = 0;
+        while at < self.grains {
+            let end = self.next_used(at);
+            if end - at >= grains {
+                return Some(at);
+            }
+            longest = longest.max(end - at);
+            at = self.next_free(end);
+        }
+        self.longest.set(longest);
+        None
+    }
+
+    fn find_warm(&self, grains: usize, pages: usize) -> Option<usize> {
+        let made = self.made();
+        // Every grain that needs memory needs all of it, but for the last.
+        let whole = pages / PAGES;
+        let rest = need(whole, pages);
+        let has_rest = |i: usize| made[i].load(Relaxed) & rest == rest;
+        let fits = |at: usize| self.next_used(at) >= at + grains;
+        let mut at = self.low.get();
+        if whole == 0 {
+            while at < self.top.get() {
+                if has_rest(at) && fits(at) {
+                    return Some(at);
+                }
+                at = self.next_free(at + 1);
+            }
+            return None;
+        }
+        loop {
+            at = self.first(at, |used, full| !used & full);
+            if at >= self.top.get() {
+                return None;
+            }
+            let end = self.first(at, |used, full| used | !full);
+            // Of the places in there only the first may do: if not for its
+            // end, then the others are too near to it too.
+            let warm = end - at > whole
+                || end - at == whole && (rest == 0 || { end < self.grains && has_rest(end) });
+            if warm && fits(at) {
+                return Some(at);
+            }
+            at = end;
+        }
+    }
+
+    /// The free grains `first .. first + grains` are somebody's; the pages
+    /// with memory they have.
+    fn take(&self, first: usize, grains: usize) -> usize {
+        self.mark(first, grains, true);
+        let pages = self.pages(first, grains);
+        self.used.set(self.used.get() + grains);
+        self.warm.set(self.warm.get() - pages);
+        if first == self.low.get() {
+            self.low.set(first + grains);
+        }
+        pages
+    }
+
+    /// They are free again.
+    fn put(&self, first: usize, grains: usize) -> usize {
+        self.mark(first, grains, false);
+        let mut pages = 0;
+        let full = self.words().1;
+        for (i, made) in self.made().iter().enumerate().skip(first).take(grains) {
+            let made = made.load(Relaxed);
+            pages += made.count_ones() as usize;
+            let bit = 1 << (i % 64);
+            let word = full[i / 64].get();
+            full[i / 64].set(if made == u16::MAX {
+                word | bit
+            } else {
+                word & !bit
+            });
+        }
+        self.used.set(self.used.get() - grains);
+        self.warm.set(self.warm.get() + pages);
+        self.low.set(self.low.get().min(first));
+        if pages > 0 {
+            self.top.set(self.top.get().max(first + grains));
+        }
+        let run = self.next_used(first) - self.run_start(first);
+        self.longest.set(self.longest.get().max(run));
+        pages
+    }
+
+    /// The free grains with memory at the end, with the free ones between
+    /// them, of `pages` pages at least or as many as there are in one run.
+    fn last_warm(&self, pages: usize) -> Option<(usize, usize)> {
+        let made = self.made();
+        let used = |i: usize| self.words().0[i / 64].get() >> (i % 64) & 1 != 0;
+        let mut end = self.top.get();
+        while end > 0 && (used(end - 1) || made[end - 1].load(Relaxed) == 0) {
+            end -= 1;
+        }
+        self.top.set(end);
+        let mut first = end;
+        let mut found = 0;
+        while found < pages && first > 0 && !used(first - 1) {
+            first -= 1;
+            found += made[first].load(Relaxed).count_ones() as usize;
+        }
+        (found > 0).then_some((first, end - first))
+    }
+}
+
+/// The parts: so threads in a burst do not queue on one lock.
+pub(crate) const PARTS: usize = 16;
+
+#[repr(align(128))]
+struct Part {
+    regions: Mutex<Regions>,
+    /// [`Regions::warm`] and [`Regions::condemned`] as they were when the lock
+    /// was last given back, to be read without it.
+    warm: AtomicUsize,
+    condemned: AtomicUsize,
+}
+
+/// What a part has, in pages but for the first two.
+struct Regions {
+    /// The first region, 0 for none. New ones go to the end.
+    first: usize,
+    /// Bytes of addresses.
+    bytes: usize,
+    warm: usize,
+    /// Of the warm ones.
+    condemned: usize,
+    /// By [`Step`], but for the last: the fewest that were warm and not
+    /// condemned since the last step of that kind, so that many nobody needed
+    /// in the whole time.
+    low: [usize; 2],
+}
+
+static PART: [Part; PARTS] = [const {
+    Part {
+        regions: Mutex::new(Regions::EMPTY),
+        warm: AtomicUsize::new(0),
+        condemned: AtomicUsize::new(0),
+    }
+}; PARTS];
+
+impl Regions {
+    const EMPTY: Self = Self {
+        first: 0,
+        bytes: 0,
+        warm: 0,
+        condemned: 0,
+        low: [0; 2],
+    };
+
+    fn each(&self) -> impl Iterator<Item = &'static Region> + use<> {
+        // SAFETY: whoever has a `Regions` has the lock of the part.
+        unsafe { std::iter::successors(Region::get(self.first), |r| Region::get(r.next.get())) }
+    }
+
+    /// Those of `region` from `first` on leave.
+    fn take(&mut self, region: &Region, first: usize, grains: usize) -> Run {
+        self.warm -= region.take(first, grains);
+        self.condemned = self.condemned.min(self.warm);
+        self.low = self.low.map(|low| low.min(self.warm - self.condemned));
+        Run {
+            region: region.start(),
+            first,
+            grains,
+        }
+    }
+
+    /// `run`, of `region`, is free again, its memory `condemned` or not.
+    fn put(&mut self, region: &Region, run: Run, condemned: bool) {
+        let pages = region.put(run.first, run.grains);
+        self.warm += pages;
+        if condemned {
+            self.condemned += pages;
+        }
+    }
+
+    fn link(&mut self, region: &Region) {
+        match self.each().last() {
+            Some(last) => last.next.set(region.start()),
+            None => self.first = region.start(),
+        }
+        self.bytes += region.grains * GRAIN;
+    }
+
+    /// Takes `region` out, unless it is the only one.
+    fn unlink(&mut self, region: &Region) -> bool {
+        let (at, next) = (region.start(), region.next.get());
+        if self.first == at {
+            if next == 0 {
+                return false;
+            }
+            self.first = next;
+        } else if let Some(before) = self.each().find(|r| r.next.get() == at) {
+            before.next.set(next);
+        }
+        self.bytes -= region.grains * GRAIN;
+        true
+    }
+}
+
+impl Part {
+    /// Gives the lock back.
+    fn leave(&self, regions: MutexGuard<'_, Regions>) {
+        self.warm.store(regions.warm, Relaxed);
+        self.condemned.store(regions.condemned, Relaxed);
+        drop(regions);
+    }
+}
+
+/// Grains of a region, the caller's.
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    region: usize,
+    first: usize,
+    grains: usize,
+}
+
+impl Run {
+    /// The one at `at`, of `grains`, in the region at `region`.
+    pub(crate) fn of(region: usize, at: usize, grains: usize) -> Self {
+        Self {
+            region,
+            first: (at - region) / GRAIN,
+            grains,
+        }
+    }
+
+    fn its_region(&self) -> &'static Region {
+        // SAFETY: the run is the caller's, so its region stays.
+        unsafe { Region::get(self.region) }.expect("a run has a region")
+    }
+
+    fn made_of(&self) -> &'static [AtomicU16] {
+        &self.its_region().made()[self.first..self.first + self.grains]
+    }
+
+    pub(crate) fn region(&self) -> usize {
+        self.region
+    }
+
+    pub(crate) fn start(&self) -> usize {
+        self.region + self.first * GRAIN
+    }
+
+    pub(crate) fn grains(&self) -> usize {
+        self.grains
+    }
+
+    /// Its first `grains`, and what is past them.
+    pub(crate) fn split(self, grains: usize) -> (Self, Self) {
+        let rest = Self {
+            first: self.first + grains,
+            grains: self.grains - grains,
+            ..self
+        };
+        (Self { grains, ..self }, rest)
+    }
+
+    /// The bytes with memory, from its start to the first page without.
+    pub(crate) fn made(&self) -> usize {
+        let mut pages = 0;
+        for made in self.made_of() {
+            let here = made.load(Relaxed).trailing_ones() as usize;
+            pages += here;
+            if here < PAGES {
+                break;
+            }
+        }
+        pages * PAGE
+    }
+
+    /// All its bytes with memory.
+    pub(crate) fn warm(&self) -> usize {
+        self.its_region().pages(self.first, self.grains) * PAGE
+    }
+
+    /// Its first `bytes`, or all it has, have memory.
+    pub(crate) fn set_made(&self, bytes: usize) {
+        let pages = bytes / PAGE;
+        for (k, made) in self
+            .made_of()
+            .iter()
+            .enumerate()
+            .take(pages.div_ceil(PAGES))
+        {
+            made.store(made.load(Relaxed) | need(k, pages), Relaxed);
+        }
+    }
+
+    /// Zeroes what is not zero in the bytes `from .. to`, all with memory by
+    /// now and none by [`Run::set_made`]: grains with no page that had some
+    /// are as the system makes them.
+    ///
+    /// # Safety
+    /// Nobody else uses them.
+    pub(crate) unsafe fn clear(&self, from: usize, to: usize) {
+        for (k, made) in self.made_of().iter().enumerate().skip(from / GRAIN) {
+            let (a, b) = (from.max(k * GRAIN), to.min((k + 1) * GRAIN));
+            if a >= b {
+                return;
+            }
+            if made.load(Relaxed) != 0 {
+                // SAFETY: by the caller.
+                unsafe { ((self.start() + a) as *mut u8).write_bytes(0, b - a) };
+            }
+        }
+    }
+
+    /// Gives memory back to the system, the end first, until at most `most`
+    /// bytes have some; false if the system does not take it.
+    pub(crate) fn cut(&self, most: usize) -> bool {
+        let made = self.made_of();
+        let mut left = self.warm() / PAGE;
+        let mut from = self.grains;
+        while left * PAGE > most {
+            from -= 1;
+            left -= made[from].load(Relaxed).count_ones() as usize;
+        }
+        if from == self.grains {
+            return true;
+        }
+        let at = (self.start() + from * GRAIN) as *mut u8;
+        // SAFETY: whole grains of a run, the caller's, that nobody uses.
+        if !unsafe { os::renew(at, (self.grains - from) * GRAIN) } {
+            return false;
+        }
+        made[from..].iter().for_each(|m| m.store(0, Relaxed));
+        true
+    }
+
+    /// Takes the `more` grains after it too, if they are free: they, with the
+    /// memory they have.
+    pub(crate) fn extend(&self, more: usize) -> Option<Self> {
+        let region = self.its_region();
+        let part = &PART[region.part];
+        let first = self.first + self.grains;
+        if first + more > region.grains {
+            return None;
+        }
+        let mut regions = lock(&part.regions)?;
+        if region.next_used(first) < first + more {
+            return None;
+        }
+        let run = regions.take(region, first, more);
+        part.leave(regions);
+        Some(run)
+    }
+
+    /// Gives the run back to its part; false if the lock is not to be had. A region left with nothing goes back to the system,
+    /// unless it is the only one of the part.
+    pub(crate) fn give(self) -> bool {
+        let region = self.its_region();
+        let part = &PART[region.part];
+        let Some(mut regions) = lock(&part.regions) else {
+            return false;
+        };
+        regions.put(region, self, false);
+        let over = region.used.get() == 1 && region.warm.get() == 0 && regions.unlink(region);
+        part.leave(regions);
+        if over {
+            // SAFETY: of `Region::new` with these numbers; out of the list and
+            // with no run out, nobody else knows it.
+            unsafe { os::release(self.region as *mut u8, region.grains * GRAIN, GRAIN) };
+        }
+        true
+    }
+}
+
+/// Gives `runs`, with memory, back to their parts, `condemned` or not; `lost` is
+/// told of those whose lock is not to be had.
+pub(crate) fn give_all(
+    runs: impl Iterator<Item = Run>,
+    condemned: bool,
+    mut lost: impl FnMut(Run),
+) {
+    // Most are of one part: its lock is taken once.
+    let mut at: Option<(&Part, MutexGuard<'_, Regions>)> = None;
+    for run in runs {
+        let region = run.its_region();
+        let part = &PART[region.part];
+        if !at.as_ref().is_some_and(|(p, _)| std::ptr::eq(*p, part)) {
+            if let Some((part, regions)) = at.take() {
+                part.leave(regions);
+            }
+            at = lock(&part.regions).map(|regions| (part, regions));
+        }
+        match &mut at {
+            Some((_, regions)) => regions.put(region, run, condemned),
+            None => lost(run),
+        }
+    }
+    if let Some((part, regions)) = at {
+        part.leave(regions);
+    }
+}
+
+/// The first run of `grains` of part `k` whose first `pages` pages have memory.
+/// With `wait` not given, also `None` if another has the lock.
+pub(crate) fn take(k: usize, grains: usize, pages: usize, wait: bool) -> Option<Run> {
+    let part = &PART[k];
+    if part.warm.load(Relaxed) < pages {
+        return None;
+    }
+    let mut regions = if wait {
+        lock(&part.regions)?
+    } else {
+        try_lock(&part.regions)?
+    };
+    let found = regions
+        .each()
+        .find_map(|region| Some((region, region.find(grains, pages)?)));
+    let run = found.map(|(region, first)| regions.take(region, first, grains));
+    part.leave(regions);
+    run
+}
+
+/// A run of `grains` in a new region of part `k`.
+pub(crate) fn take_new(k: usize, grains: usize) -> Option<Run> {
+    let part = &PART[k];
+    let has = lock(&part.regions)?.bytes;
+    let least = (grains + 1) * GRAIN;
+    // Where addresses are few, as many as there are.
+    let region = [has.clamp(REGION, REGION_MAX), REGION, least]
+        .into_iter()
+        .find_map(|bytes| Region::new(k, bytes.max(least)))?;
+    let Some(mut regions) = lock(&part.regions) else {
+        // SAFETY: just made, and nobody else knows it.
+        unsafe { os::release(region.start() as *mut u8, region.grains * GRAIN, GRAIN) };
+        return None;
+    };
+    regions.link(region);
+    let run = regions.take(region, 1, grains);
+    part.leave(regions);
+    Some(run)
+}
+
+/// Condemns the pages part `k` kept warm the whole time since the last step of
+/// this kind, until their bytes have used up `most`; whether that was all of
+/// them: then the time starts again.
+pub(crate) fn condemn(k: usize, step: Step, most: &mut usize) -> bool {
+    let part = &PART[k];
+    if part.warm.load(Relaxed) == 0 {
+        return true;
+    }
+    let Some(mut regions) = lock(&part.regions) else {
+        return true;
+    };
+    let kept = regions.warm - regions.condemned;
+    let unused = regions.low.get(step as usize).copied().unwrap_or(kept);
+    let pages = unused.min(most.div_ceil(PAGE));
+    regions.condemned += pages;
+    // The other kind's mark counts those gone no more.
+    regions.low = regions.low.map(|low| low.saturating_sub(pages));
+    if pages == unused
+        && let Some(low) = regions.low.get_mut(step as usize)
+    {
+        *low = kept - pages;
+    }
+    part.leave(regions);
+    *most = most.saturating_sub(pages * PAGE);
+    pages == unused
+}
+
+/// Gives memory of the condemned pages of any part back to the system, up to
+/// `most` bytes in one go and at least a grain's; how many, `None` if there
+/// are none.
+pub(crate) fn release_condemned(most: usize) -> Option<usize> {
+    PART.iter()
+        .filter(|part| part.condemned.load(Relaxed) > 0)
+        .find_map(|part| {
+            let mut regions = lock(&part.regions)?;
+            let condemned = regions.condemned;
+            let region = regions.each().filter(|r| r.warm.get() > 0).last();
+            let found = region.and_then(|region| {
+                let pages = condemned.min(most.div_ceil(PAGE));
+                Some((region, region.last_warm(pages)?))
+            });
+            let Some((region, (first, grains))) = found else {
+                regions.condemned = 0;
+                part.leave(regions);
+                return None;
+            };
+            // Before they leave: the marks are of what is not condemned.
+            regions.condemned -= region.pages(first, grains).min(condemned);
+            let run = regions.take(region, first, grains);
+            let bytes = run.warm();
+            part.leave(regions);
+            // Not with the lock: it takes the system a while.
+            let gone = run.cut(0);
+            if !run.give() || gone {
+                return Some(bytes);
+            }
+            None
+        })
+}
+
+/// Takes every lock, for the time of a `fork`.
+#[cfg(all(unix, not(miri)))]
+pub(crate) fn shut() {
+    PART.iter().for_each(|part| part.regions.shut());
+}
+
+/// Gives them back.
+///
+/// # Safety
+/// As [`Mutex::open`], after [`shut`].
+#[cfg(all(unix, not(miri)))]
+pub(crate) unsafe fn open() {
+    // SAFETY: by the caller.
+    PART.iter().for_each(|part| unsafe { part.regions.open() });
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Runs `f` in a process of its own, where no other test has taken or
+    /// given anything: `name` is the test that calls. (Miri has no processes,
+    /// and runs the tests one at a time: there what the others left is dropped.)
+    pub(crate) fn alone(name: &str, f: impl FnOnce()) {
+        const CHILD: &str = "HOLD_ALONE";
+        if cfg!(miri) {
+            afresh();
+            crate::large::tests::afresh();
+            return f();
+        }
+        if std::env::var_os(CHILD).is_some() {
+            return f();
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && out.contains("1 passed"),
+            "{out}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    fn afresh() {
+        for part in &PART {
+            let mut regions = lock(&part.regions).unwrap();
+            *regions = Regions::EMPTY;
+            part.leave(regions);
+        }
+    }
+
+    /// The lock of part `k`, not given back while what is returned lives.
+    #[cfg(windows)]
+    pub(crate) fn taken_away(k: usize) -> impl Drop {
+        lock(&PART[k].regions).unwrap()
+    }
+
+    /// The regions of part `k` as they say they are, against what their bits
+    /// say; how many there are.
+    fn check(k: usize) -> usize {
+        let regions = lock(&PART[k].regions).unwrap();
+        let mut warm = 0;
+        let mut n = 0;
+        for region in regions.each() {
+            let used = |i: usize| region.words().0[i / 64].get() >> (i % 64) & 1 != 0;
+            let free: Vec<usize> = (0..region.grains).filter(|&i| !used(i)).collect();
+            let pages = |i: usize| region.made()[i].load(Relaxed).count_ones() as usize;
+            assert_eq!(region.used.get(), region.grains - free.len());
+            assert_eq!(
+                region.warm.get(),
+                free.iter().map(|&i| pages(i)).sum::<usize>()
+            );
+            let longest = free.chunk_by(|a, b| a + 1 == *b).map(<[_]>::len).max();
+            assert!(region.longest.get() >= longest.unwrap_or(0));
+            assert!(free.iter().all(|&i| {
+                let full = region.words().1[i / 64].get() >> (i % 64) & 1 != 0;
+                full == (pages(i) == PAGES) && i >= region.low.get()
+            }));
+            assert!(free.iter().all(|&i| i < region.top.get() || pages(i) == 0));
+            warm += region.warm.get();
+            n += 1;
+        }
+        assert_eq!(regions.warm, warm);
+        assert!(regions.condemned <= warm);
+        assert!(
+            regions
+                .low
+                .iter()
+                .all(|low| *low <= warm - regions.condemned)
+        );
+        n
+    }
+
+    fn take_warm(grains: usize, pages: usize) -> Option<Run> {
+        take(0, grains, pages, true)
+    }
+
+    /// A run of part 0 with memory for `pages` pages.
+    fn with_memory(grains: usize, pages: usize) -> Run {
+        let run = take_warm(grains, pages)
+            .or_else(|| take_warm(grains, 0))
+            .or_else(|| take_new(0, grains))
+            .unwrap();
+        // SAFETY: the run is the caller's, and as long.
+        assert!(unsafe { os::commit(run.start() as *mut u8, pages * PAGE) });
+        run.set_made(pages * PAGE);
+        run
+    }
+
+    /// Requirement: runs given back are one with their neighbours, whichever
+    /// comes back first, and the lowest that fits is taken.
+    #[test]
+    fn neighbours_given_back_are_one_run() {
+        alone("span::tests::neighbours_given_back_are_one_run", || {
+            let [a, b, c, d] = [3, 5, 2, 1].map(|n| with_memory(n, n * PAGES));
+            let at = a.start();
+            for order in [[a, b, c], [c, b, a], [b, a, c], [a, c, b]] {
+                order.into_iter().for_each(|run| assert!(run.give()));
+                // All of it has memory: nothing is asked of the system.
+                let all = take_warm(10, 10 * PAGES).expect("one run of ten");
+                assert_eq!(all.start(), at);
+                assert_eq!(all.made(), 10 * GRAIN);
+                assert!(all.give());
+                for run in [a, b, c] {
+                    assert_eq!(take_warm(run.grains, 0).unwrap().start(), run.start());
+                }
+            }
+            assert!(take_warm(1, 1).is_none(), "memory nobody gave");
+            assert!(d.give());
+            check(0);
+        });
+    }
+
+    /// Requirement: of two free runs the one with memory is taken, when it is
+    /// asked for, though the other comes first.
+    #[test]
+    fn a_run_with_memory_is_found_after_one_without() {
+        alone(
+            "span::tests::a_run_with_memory_is_found_after_one_without",
+            || {
+                let cold = take_new(0, 4).unwrap();
+                let _between = with_memory(1, 1);
+                let warm = with_memory(4, 3 * PAGES + 5);
+                let _after = with_memory(1, 1);
+                assert!(cold.give() && warm.give());
+                assert!(take_warm(4, 3 * PAGES + 6).is_none(), "a page too many");
+                let found = take_warm(4, 3 * PAGES + 5).unwrap();
+                assert_eq!(found.start(), warm.start());
+                assert_eq!(take_warm(4, 0).unwrap().start(), cold.start());
+            },
+        );
+    }
+
+    /// Requirement: what a region finds is what a look at every grain finds,
+    /// after any takes, gives, growths and returns of memory to the system.
+    #[test]
+    fn what_is_found_is_the_first_that_fits() {
+        alone("span::tests::what_is_found_is_the_first_that_fits", || {
+            let region = Region::new(0, REGION / 4).unwrap();
+            lock(&PART[0].regions).unwrap().link(region);
+            let first_fit = |grains: usize, pages: usize| {
+                let used = |i: usize| region.words().0[i / 64].get() >> (i % 64) & 1 != 0;
+                let has = |i: usize| region.made()[i / PAGES].load(Relaxed) >> (i % PAGES) & 1;
+                (1..=region.grains.saturating_sub(grains)).find(|&at| {
+                    (at..at + grains).all(|i| !used(i))
+                        && (0..pages).all(|p| has(at * PAGES + p) == 1)
+                })
+            };
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut random = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 8) as usize % n
+            };
+            let mut out: Vec<Run> = Vec::new();
+            for _ in 0..if cfg!(miri) { 300 } else { 30_000 } {
+                let most = [40, 6, 6, 6][random(4)];
+                let grains = 1 + random(most);
+                let pages = 1 + random(grains * PAGES);
+                let pages = [0, pages, pages][random(3)];
+                match random(8) {
+                    0..4 => {
+                        let expected = first_fit(grains, pages);
+                        let found = take(0, grains, pages, true);
+                        assert_eq!(found.map(|run| run.first), expected);
+                        if let Some(run) = found {
+                            run.set_made(random(grains * PAGES + 1) * PAGE);
+                            out.push(run);
+                        }
+                    }
+                    4..7 if !out.is_empty() => {
+                        let run = out.swap_remove(random(out.len()));
+                        // Nothing is written here: only the bits matter.
+                        if random(4) == 0 {
+                            run.made_of().iter().for_each(|m| m.store(0, Relaxed));
+                        }
+                        give_all([run].into_iter(), random(2) == 0, |_| panic!("no lock"));
+                    }
+                    7 if !out.is_empty() => {
+                        let i = random(out.len());
+                        let end = out[i].first + out[i].grains;
+                        let free =
+                            end + grains <= region.grains && region.next_used(end) >= end + grains;
+                        let more = out[i].extend(grains);
+                        assert_eq!(more.is_some(), free);
+                        if more.is_some() {
+                            out[i].grains += grains;
+                        }
+                    }
+                    _ => {}
+                }
+                check(0);
+            }
+        });
+    }
+
+    /// Requirement: the memory that goes back is what nobody needed since the
+    /// last step of the same kind, from the end, about as much as asked.
+    #[test]
+    fn unused_memory_goes_from_the_end_a_piece_at_a_time() {
+        alone(
+            "span::tests::unused_memory_goes_from_the_end_a_piece_at_a_time",
+            || {
+                const ALL: usize = 40;
+                let bytes = |k: usize| PART[k].warm.load(Relaxed) * PAGE;
+                let run = with_memory(ALL, ALL * PAGES);
+                let at = run.start();
+                assert!(run.give());
+                // The first only looks: just given back, it is not unused.
+                assert!(condemn(0, Step::Period, &mut { usize::MAX }));
+                assert_eq!(release_condemned(usize::MAX), None);
+                // Ten grains were needed since: thirty go, in pieces of four.
+                assert!(take_warm(10, 10 * PAGES).unwrap().give());
+                assert!(condemn(0, Step::Room, &mut { usize::MAX }));
+                assert_eq!(release_condemned(usize::MAX), None, "another kind's mark");
+                assert!(!condemn(0, Step::Period, &mut { 20 * GRAIN }), "cut short");
+                let mut left = ALL - release_condemned(4 * GRAIN).unwrap() / GRAIN;
+                // Some went meanwhile: that the rest was not needed still holds.
+                assert!(condemn(0, Step::Period, &mut { usize::MAX }));
+                while let Some(gone) = release_condemned(4 * GRAIN) {
+                    assert!((GRAIN..=4 * GRAIN).contains(&gone));
+                    left -= gone / GRAIN;
+                    assert_eq!(bytes(0), left * GRAIN);
+                    check(0);
+                }
+                assert_eq!(left, 10);
+                let kept = take_warm(10, 10 * PAGES).expect("what was needed");
+                assert_eq!(kept.start(), at);
+                // All of it, used or not.
+                assert!(kept.give());
+                assert!(condemn(0, Step::All, &mut { usize::MAX }));
+                assert_eq!(release_condemned(usize::MAX), Some(10 * GRAIN));
+                assert_eq!(bytes(0), 0);
+            },
+        );
+    }
+
+    /// Requirement: a region with nothing in it goes back to the system, but
+    /// for the last of its part.
+    #[test]
+    fn an_empty_region_goes_back() {
+        alone("span::tests::an_empty_region_goes_back", || {
+            let runs = [(); 3].map(|()| take_new(0, 8).unwrap());
+            assert_eq!(check(0), 3);
+            // With memory it stays.
+            runs[1].set_made(GRAIN);
+            for (i, left) in [(0, 2), (1, 2), (2, 1)] {
+                assert!(runs[i].give());
+                assert_eq!(check(0), left);
+            }
+            let mut regions = lock(&PART[0].regions).unwrap();
+            assert_eq!(
+                regions.bytes,
+                regions.each().map(|r| r.grains * GRAIN).sum()
+            );
+            assert_eq!(regions.each().next().unwrap().start(), runs[1].region());
+            regions.condemned = regions.warm;
+            PART[0].leave(regions);
+            while release_condemned(usize::MAX).is_some() {}
+            assert_eq!(check(0), 1, "the last one went too");
+        });
+    }
+
+    /// Requirement: a run whose memory went back in part, or had some left of
+    /// blocks before, is zero once cleared.
+    #[test]
+    fn a_cleared_run_is_zero() {
+        alone("span::tests::a_cleared_run_is_zero", || {
+            let bytes = |run: &Run| {
+                // SAFETY: the run is the test's, all of it with memory.
+                unsafe { std::slice::from_raw_parts_mut(run.start() as *mut u8, 6 * GRAIN) }
+            };
+            let run = with_memory(6, 6 * PAGES);
+            bytes(&run).fill(7);
+            // Two grains go back, and one in the middle is another's for a while.
+            assert!(run.cut(4 * GRAIN));
+            assert_eq!((run.made(), run.warm()), (4 * GRAIN, 4 * GRAIN));
+            assert!(run.split(5).1.give());
+            let last = take_warm(1, 0).unwrap();
+            assert_eq!(last.start(), run.start() + 5 * GRAIN);
+            // SAFETY: the grain is the test's.
+            unsafe {
+                assert!(os::commit(last.start() as *mut u8, GRAIN));
+                (last.start() as *mut u8).add(100).write(9);
+            }
+            last.set_made(PAGE);
+            assert_eq!((run.made(), run.warm()), (4 * GRAIN, 4 * GRAIN + PAGE));
+            // SAFETY: as above.
+            unsafe {
+                assert!(os::commit(run.start() as *mut u8, 6 * GRAIN));
+                (run.start() as *mut u8).write_bytes(0, run.made());
+                run.clear(run.made(), 6 * GRAIN);
+            }
+            assert!(bytes(&run).iter().all(|b| *b == 0));
+        });
+    }
+}

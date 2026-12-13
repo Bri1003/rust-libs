@@ -12,7 +12,7 @@ pub(crate) const GRAIN: usize = 64 << 10;
 
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use imp::remap;
-pub(crate) use imp::{commit, decommit, release, reserve};
+pub(crate) use imp::{commit, decommit, release, renew, reserve};
 
 /// A reservation ([`reserve`]) whose first `made` bytes have memory; null if
 /// the system has not so much.
@@ -67,6 +67,15 @@ mod imp {
     pub(crate) unsafe fn decommit(at: *mut u8, bytes: usize) -> bool {
         // SAFETY: by the caller.
         unsafe { VirtualFree(at.cast(), bytes, MEM_DECOMMIT) != 0 }
+    }
+
+    /// [`decommit`], and what is made there again is zeroed.
+    ///
+    /// # Safety
+    /// As [`decommit`].
+    pub(crate) unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
+        // SAFETY: by the caller.
+        unsafe { decommit(at, bytes) }
     }
 
     /// Gives a reservation up, with its memory.
@@ -178,6 +187,29 @@ mod imp {
         unsafe { libc::madvise(at.cast(), bytes, advice) == 0 }
     }
 
+    /// [`decommit`], and what is made there again is zeroed.
+    ///
+    /// # Safety
+    /// As [`decommit`].
+    pub(crate) unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            // SAFETY: by the caller.
+            return unsafe { decommit(at, bytes) };
+        }
+        // The others may leave what was there: a new mapping in its place.
+        // SAFETY: by the caller the range is its own, inside a mapping.
+        unsafe {
+            libc::mmap(
+                at.cast(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | NORESERVE,
+                -1,
+                0,
+            ) == at.cast()
+        }
+    }
+
     /// Makes the reservation of `old` bytes at `at` one of `new`, with what is
     /// in it and aligned to a page, and says where it is now: the system moves
     /// it without copying. Null, and nothing has changed, if it cannot.
@@ -235,6 +267,18 @@ mod imp {
         false
     }
 
+    /// Under Miri as a system that takes it back; elsewhere false.
+    ///
+    /// # Safety
+    /// The range is inside a reservation, and nothing in it is used any more.
+    pub(crate) unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
+        if cfg!(miri) {
+            // SAFETY: by the caller.
+            unsafe { at.write_bytes(0, bytes) };
+        }
+        cfg!(miri)
+    }
+
     /// # Safety
     /// `at` came from [`reserve`] with these numbers, and nothing uses it.
     pub(crate) unsafe fn release(at: *mut u8, bytes: usize, align: usize) {
@@ -266,6 +310,12 @@ mod tests {
                     if decommit(at, bytes) {
                         assert!(commit(at, bytes));
                         at.write(2);
+                    }
+                    at.add(bytes - 1).write(3);
+                    if renew(at, bytes) {
+                        assert!(commit(at, bytes));
+                        assert_eq!((at.read(), at.add(bytes - 1).read()), (0, 0));
+                        at.write(4);
                     }
                     release(at, bytes, align);
                 }

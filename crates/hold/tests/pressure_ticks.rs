@@ -20,8 +20,9 @@ fn take_and_give(size: usize) {
 fn a_paused_caller_keeps_what_it_holds() {
     set_hold_limit(LIMIT);
     advance_ticks(1);
-    let cold: Vec<Vec<u8>> = (0..16).map(|_| Vec::with_capacity(1 << 20)).collect();
-    drop(cold);
+    // Every other is freed, so none of their memory is enough for 3 MiB.
+    let mut blocks: Vec<Vec<u8>> = (0..32).map(|_| Vec::with_capacity(1 << 20)).collect();
+    blocks.iter_mut().step_by(2).for_each(|b| *b = Vec::new());
     let held = held_large();
     assert!(held > LIMIT / 2, "the limit was not filled");
 
@@ -33,7 +34,7 @@ fn a_paused_caller_keeps_what_it_holds() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(misses().0 - before, 10, "room was made during a pause");
-    assert_eq!(held_large(), held, "given back during a pause");
+    assert!(held_large() >= held, "given back during a pause");
 
     for _ in 0..10 {
         advance_ticks(12);

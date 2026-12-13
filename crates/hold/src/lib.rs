@@ -55,6 +55,7 @@ mod os;
 mod remote;
 mod segment;
 mod slab;
+mod span;
 mod sync;
 
 pub use class::{ALIGN, MAX, SLAB_MAX};

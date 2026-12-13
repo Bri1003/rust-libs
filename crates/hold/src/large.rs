@@ -1,33 +1,34 @@
-//! Blocks from 32 KiB to 256 MiB, each a reservation of its own, held when
-//! free: taking one again costs no page made anew.
+//! Blocks from 32 KiB to 256 MiB, held when free: taking one again costs no
+//! page made anew.
 //!
 //! - A free block goes first to its thread's cache (a list per class that only
 //!   that thread uses), up to [`CACHE_SHARE`] of the limit; past it, or on a
-//!   thread with no cache, to the shared lists, in [`PARTS`] parts. A take
-//!   looks in its cache, in the parts, in the other threads' caches, and
-//!   only then asks the system.
-//! - The blocks held are at most [`hold_limit`] bytes. A cache has a credit:
+//!   thread with no cache, to the regions ([`crate::span`]), where it is one
+//!   with the free memory next to it and serves blocks of any size. A take
+//!   looks in its cache and in the regions; a cache that holds more than
+//!   [`CACHE_KEPT`] with nothing of the class goes there too; then come the
+//!   other threads' caches, and only then the system.
+//! - The memory held is at most [`hold_limit`] bytes. A cache has a credit:
 //!   bytes of the limit that are its own, full or not, so that a thread that
 //!   takes and gives in turn writes nothing that others read.
-//! - What nobody took for a while is *condemned*: moved to lists of its own,
-//!   from which the memory goes back to the system a piece at a time, as the
-//!   limit asks for room or as a decay goes on ([`crate::decay`]). Until then
-//!   a take that finds no other may have it back.
+//! - What nobody took for a while is *condemned*: it goes back to the system a
+//!   piece at a time, as the limit asks for room or as a decay goes on
+//!   ([`crate::decay`]). Until then a take may still have it.
 //!
-//! A block starts a varying number of cache lines into its reservation:
-//! blocks that all started at a page's first byte would compete for the same
-//! few lines of the cache when a program reads several together.
+//! A block starts a varying number of cache lines into its first page: blocks
+//! that all started at a page's first byte would compete for the same few
+//! lines of the cache when a program reads several together.
 
 use std::cell::Cell;
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 
 use crate::bias::Biased;
 use crate::class::{ALIGN, LARGE, large_size};
-use crate::lock::{Mutex, lock};
 use crate::segment::bits;
+use crate::span::{self, PARTS, Run};
 use crate::sync::Padded;
 use crate::{decay, os, slab};
 
@@ -74,29 +75,96 @@ fn limit_bytes() -> i64 {
     i64::try_from(hold_limit()).unwrap_or(i64::MAX)
 }
 
-/// The start of a reservation, before its block.
+/// Bytes a thread's cache keeps when it has no block of the class asked for:
+/// past them what it holds goes to the regions, to serve the other sizes.
+const CACHE_KEPT: i64 = 4 << 20;
+
+/// The start of a run, before its block.
 #[repr(C)]
 struct Header {
-    /// The next reservation of the list it is in.
+    /// The next block of the list it is in.
     next: usize,
-    /// Its bytes with memory, from its start.
+    /// Its bytes with memory, from its start to the first page without.
     made: usize,
+    /// All that have some: there may be more past that page.
+    warm: usize,
+    /// Where its region is.
+    region: usize,
+    grains: usize,
     /// How far in its block starts, unless an alignment says otherwise.
     start: usize,
 }
 
 const _: () = assert!(size_of::<Header>() <= ALIGN);
 
-/// A reservation, by its address: the caller's, or in a list whose lock the
-/// caller holds.
+/// A run with a header, by its address: the caller's, or in a list whose lock
+/// the caller holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Block(usize);
 
 impl Block {
-    /// The reservation of the block at `at`: they are aligned to a grain, and
-    /// a block starts in the first one.
+    /// The run of the block at `at`: they are aligned to a grain, and a block
+    /// starts in the first one.
     fn of(at: *mut u8) -> Self {
         Self(at.addr() & !(os::GRAIN - 1))
+    }
+
+    /// A block in `run`, the caller's, good for the bytes `start .. end`,
+    /// zeroed or not; `None`, and the run given back, if the system has no
+    /// memory for it.
+    fn new(run: Run, start: usize, end: usize, zeroed: bool) -> Option<Self> {
+        let made = run.made();
+        if !fill(run, made, start, end, zeroed) {
+            give_run(run);
+            return None;
+        }
+        let block = Self(run.start());
+        // SAFETY: the start of the run, with memory.
+        unsafe {
+            block.header().write(Header {
+                next: 0,
+                made: made.max(end),
+                warm: run.warm(),
+                region: run.region(),
+                grains: run.grains(),
+                start: start_of(run.start(), ALIGN),
+            });
+        }
+        Some(block)
+    }
+
+    /// Makes it good for the bytes `start .. end`, as `new`; false if the
+    /// system has no memory for it.
+    fn make(self, start: usize, end: usize, zeroed: bool) -> bool {
+        let made = self.made();
+        if made >= end && !zeroed {
+            return true;
+        }
+        let run = self.run();
+        if !fill(run, made, start, end, zeroed) {
+            return false;
+        }
+        if made < end {
+            self.set(end, run);
+        }
+        true
+    }
+
+    /// From now on it is `run`, with memory up to `made`.
+    fn set(self, made: usize, run: Run) {
+        // SAFETY: as in `made`.
+        unsafe {
+            (*self.header()).made = made;
+            (*self.header()).warm = run.warm();
+            (*self.header()).grains = run.grains();
+        }
+    }
+
+    /// The whole of it.
+    fn run(self) -> Run {
+        // SAFETY: as in `made`.
+        let (region, grains) = unsafe { ((*self.header()).region, (*self.header()).grains) };
+        Run::of(region, self.0, grains)
     }
 
     fn header(self) -> *mut Header {
@@ -108,9 +176,9 @@ impl Block {
         unsafe { (*self.header()).made }
     }
 
-    fn set_made(self, made: usize) {
+    fn warm(self) -> i64 {
         // SAFETY: as in `made`.
-        unsafe { (*self.header()).made = made };
+        unsafe { (*self.header()).warm as i64 }
     }
 
     fn next(self) -> usize {
@@ -131,59 +199,48 @@ impl Block {
         // SAFETY: as in `made`.
         unsafe { (*self.header()).start }
     }
+}
 
-    /// A new reservation of `class`, its first `made` bytes with memory.
-    fn new(class: usize, size: usize, align: usize) -> Option<Self> {
-        /// Places a block starts at: the lines of a page but the header's.
-        const STARTS: usize = os::PAGE / ALIGN - 1;
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let start = (NEXT.fetch_add(1, Relaxed) % STARTS + 1) * ALIGN;
-        let made = end_of(if align > ALIGN { align } else { start }, size);
-        // As long as a block of the class from the farthest start.
-        let at = os::reserve_made(reserved(class), made, os::GRAIN);
-        if at.is_null() {
-            return None;
-        }
-        let block = Self(at.expose_provenance());
-        // SAFETY: the start of the memory just made.
-        unsafe {
-            block.header().write(Header {
-                next: 0,
-                made,
-                start,
-            });
-        }
-        Some(block)
-    }
-
-    /// Makes the memory up to `end`; false if the system has none.
-    fn make(self, end: usize) -> bool {
-        let made = self.made();
-        if end <= made {
-            return true;
-        }
-        // SAFETY: inside the reservation: the block has room for its class.
-        if !unsafe { os::commit((self.0 + made) as *mut u8, end - made) } {
+/// Makes the memory of `run`, the caller's, up to `end`, where `made` bytes
+/// have it already, and zeroes it from `start` if asked to; false if the system
+/// has none.
+fn fill(run: Run, made: usize, start: usize, end: usize, zeroed: bool) -> bool {
+    // SAFETY: inside the run, which is as long as its class.
+    unsafe {
+        if made < end && !os::commit((run.start() + made) as *mut u8, end - made) {
             return false;
         }
-        self.set_made(end);
-        true
+        if zeroed {
+            let made = made.clamp(start, end);
+            ((run.start() + start) as *mut u8).write_bytes(0, made - start);
+            run.clear(made, end);
+        }
     }
+    if made < end {
+        run.set_made(end);
+    }
+    true
+}
 
-    /// Gives the reservation, the caller's, back to the system; the bytes of
-    /// memory it had.
-    fn release(self, class: usize) -> usize {
-        let made = self.made();
-        // SAFETY: of `new` for this class, and nobody uses it.
-        unsafe { os::release(self.0 as *mut u8, reserved(class), os::GRAIN) };
-        made
+/// How far in the run at `at` a block aligned to `align` starts: one of the
+/// lines of a page but the header's, unless the alignment says otherwise.
+fn start_of(at: usize, align: usize) -> usize {
+    /// A prime, so that runs of any length one after the other differ.
+    const STARTS: usize = 61;
+    const _: () = assert!(STARTS * ALIGN <= FARTHEST);
+    if align > ALIGN {
+        align
+    } else {
+        (at / os::GRAIN % STARTS + 1) * ALIGN
     }
 }
 
-/// The addresses a block of `class` takes: its room, and a page for where
-/// it starts.
-const fn reserved(class: usize) -> usize {
-    (large_size(class) + os::PAGE).next_multiple_of(os::GRAIN)
+/// The last line of a page: no block that is not more aligned starts past it.
+const FARTHEST: usize = os::PAGE - ALIGN;
+
+/// The grains of a block of `class`: its room, and a page for where it starts.
+const fn grains(class: usize) -> usize {
+    (large_size(class) + os::PAGE).div_ceil(os::GRAIN)
 }
 
 /// Where the memory of a block ends: `size` bytes from `start`.
@@ -215,11 +272,23 @@ pub(crate) enum Step {
 /// Blocks out of their list, linked.
 struct Chain {
     head: usize,
-    last: usize,
     len: usize,
-    made: i64,
+    /// Their bytes with memory.
+    warm: i64,
     /// All there were to take.
     whole: bool,
+}
+
+impl Chain {
+    /// Their runs, each looked at before it is given to anybody.
+    fn runs(&self) -> impl Iterator<Item = Run> {
+        let mut at = self.head;
+        (0..self.len).map(move |_| {
+            let block = Block(at);
+            at = block.next();
+            block.run()
+        })
+    }
 }
 
 impl Free {
@@ -253,17 +322,15 @@ impl Free {
         let unused = self.low.get(step as usize).copied().unwrap_or(self.len);
         let mut chain = Chain {
             head: self.head,
-            last: 0,
             len: 0,
-            made: 0,
+            warm: 0,
             whole: true,
         };
         while chain.len < unused && *most > 0 {
             let block = Block(self.head);
-            let made = block.made();
-            *most = most.saturating_sub(made);
-            chain.made += made as i64;
-            chain.last = block.0;
+            let warm = block.warm();
+            *most = most.saturating_sub(warm as usize);
+            chain.warm += warm;
             chain.len += 1;
             self.head = block.next();
         }
@@ -278,42 +345,9 @@ impl Free {
         }
         chain
     }
-
-    fn push_chain(&mut self, chain: &Chain) {
-        Block(chain.last).set_next(self.head);
-        self.head = chain.head;
-        self.len += chain.len;
-    }
 }
 
-/// Parts the shared lists are split in: a thread gives to its own and goes to
-/// the others only when that has no block of the class, so threads in a burst
-/// do not queue on one lock.
-const PARTS: usize = 16;
-
-/// The part of the condemned blocks, past the threads'.
-const CONDEMNED: usize = PARTS;
-
-/// A list per class, on cache lines of its own.
-#[repr(align(128))]
-struct Part {
-    lists: [Mutex<Free>; LARGE],
-}
-
-static PART: [Part; PARTS + 1] = [const {
-    Part {
-        lists: [const { Mutex::new(Free::EMPTY) }; LARGE],
-    }
-}; PARTS + 1];
-
-/// Per class, the parts whose list has a block, changed under that list's
-/// lock. Read without it, it may be a moment late: a take then misses a
-/// block, as it would a moment earlier.
-static HAS: [AtomicU32; LARGE] = [const { AtomicU32::new(0) }; LARGE];
-
-const _: () = assert!(PARTS < 32);
-
-/// Bytes of the limit that are taken: those of the blocks in the parts, and
+/// Bytes of the limit that are taken: those of the regions' free memory, and
 /// the caches' credits.
 static COUNTED: Padded<AtomicI64> = Padded(AtomicI64::new(0));
 
@@ -330,29 +364,6 @@ fn uncount(bytes: i64) {
     COUNTED.0.fetch_sub(bytes, Relaxed);
 }
 
-/// Does `f` on the list of `class` in part `k` and marks whether it has a
-/// block; `None` if its lock is given up on.
-fn with_list<R>(k: usize, class: usize, f: impl FnOnce(&mut Free) -> R) -> Option<R> {
-    let mut list = lock(&PART[k].lists[class])?;
-    let had = list.len > 0;
-    let out = f(&mut list);
-    if had != (list.len > 0) {
-        HAS[class].fetch_xor(1 << k, Relaxed);
-    }
-    Some(out)
-}
-
-/// The first block of the list of `class` in part `k`, held no more.
-fn pop_part(k: usize, class: usize) -> Option<Block> {
-    let block = with_list(k, class, Free::pop)??;
-    uncount(block.made() as i64);
-    Some(block)
-}
-
-fn has(class: usize, k: usize) -> bool {
-    HAS[class].load(Relaxed) & 1 << k != 0
-}
-
 /// Threads with a cache of their own; past them a thread goes by the parts.
 const CACHES: usize = 64;
 
@@ -363,9 +374,12 @@ struct Cache {
     /// A thread has it.
     taken: AtomicBool,
     lists: Biased<[Free; LARGE]>,
-    /// Bytes of the blocks in it, changed by who is in `lists`.
+    /// The classes it has a block of, a bit each: so is what follows, changed by
+    /// who is in `lists`.
+    classes: AtomicU64,
+    /// Bytes of the blocks in it.
     bytes: AtomicI64,
-    /// Its part of [`COUNTED`], at least `bytes`, changed likewise.
+    /// Its part of [`COUNTED`], at least `bytes`.
     credit: AtomicI64,
 }
 
@@ -373,17 +387,13 @@ static CACHE: [Cache; CACHES] = [const {
     Cache {
         taken: AtomicBool::new(false),
         lists: Biased::new([Free::EMPTY; LARGE]),
+        classes: AtomicU64::new(0),
         bytes: AtomicI64::new(0),
         credit: AtomicI64::new(0),
     }
 }; CACHES];
 
-/// Per class, the caches that may have a block: set when one comes in,
-/// cleared by another thread that finds none. A stale mark costs one look,
-/// and the thread that takes its block and gives it back writes nothing here.
-static CACHE_HAS: [AtomicU64; LARGE] = [const { AtomicU64::new(0) }; LARGE];
-
-const _: () = assert!(CACHES <= 64);
+const _: () = assert!(LARGE <= u64::BITS as usize);
 
 /// The credit a cache asks for at a time, at least: small enough that all of
 /// them leave most of `limit` to be used.
@@ -391,12 +401,30 @@ fn credit_step(limit: i64) -> i64 {
     limit / (8 * CACHES as i64)
 }
 
+/// The credit a cache keeps unused, of the memory its thread takes from the
+/// regions, at most: all of them leave half of `limit`.
+fn credit_kept(limit: i64) -> i64 {
+    limit / (2 * CACHES as i64)
+}
+
 impl Cache {
-    /// Puts `block` in, if the cache has or gets the credit for it. Who calls
-    /// is in `lists`, as below; `i` is the cache's number.
-    fn push(&self, i: usize, class: usize, lists: &mut [Free; LARGE], block: Block) -> bool {
+    fn has(&self, class: usize) -> bool {
+        self.classes.load(Relaxed) & 1 << class != 0
+    }
+
+    /// Says whether there is a block of `class`. Who calls is in `lists`, as
+    /// below.
+    fn mark(&self, class: usize, has: bool) {
+        if self.has(class) != has {
+            let classes = self.classes.load(Relaxed) ^ 1 << class;
+            self.classes.store(classes, Relaxed);
+        }
+    }
+
+    /// Puts `block` in, if the cache has or gets the credit for it.
+    fn push(&self, class: usize, lists: &mut [Free; LARGE], block: Block) -> bool {
         let limit = limit_bytes();
-        let bytes = self.bytes.load(Relaxed) + block.made() as i64;
+        let bytes = self.bytes.load(Relaxed) + block.warm();
         if bytes > limit / CACHE_SHARE as i64 {
             return false;
         }
@@ -406,9 +434,7 @@ impl Cache {
         }
         lists[class].push(block);
         self.bytes.store(bytes, Relaxed);
-        if CACHE_HAS[class].load(Relaxed) & 1 << i == 0 {
-            CACHE_HAS[class].fetch_or(1 << i, Relaxed);
-        }
+        self.mark(class, true);
         true
     }
 
@@ -423,9 +449,49 @@ impl Cache {
 
     fn pop(&self, class: usize, lists: &mut [Free; LARGE]) -> Option<Block> {
         let block = lists[class].pop()?;
-        let bytes = self.bytes.load(Relaxed) - block.made() as i64;
+        let bytes = self.bytes.load(Relaxed) - block.warm();
         self.bytes.store(bytes, Relaxed);
+        self.mark(class, lists[class].len > 0);
         Some(block)
+    }
+
+    /// Takes every block out, with its part of the credit.
+    fn pop_all(&self, lists: &mut [Free; LARGE]) -> Chain {
+        let mut all = Chain {
+            head: 0,
+            len: 0,
+            warm: 0,
+            whole: true,
+        };
+        for class in bits(self.classes.load(Relaxed)) {
+            let chain = lists[class].take_unused(Step::All, &mut { usize::MAX });
+            let last = (1..chain.len).fold(Block(chain.head), |block, _| Block(block.next()));
+            last.set_next(all.head);
+            all.head = chain.head;
+            all.len += chain.len;
+            all.warm += chain.warm;
+            self.take_out(class, lists, &chain);
+        }
+        all
+    }
+
+    /// `chain` left the list of `class`, with its part of the credit.
+    fn take_out(&self, class: usize, lists: &[Free; LARGE], chain: &Chain) {
+        for count in [&self.bytes, &self.credit] {
+            count.store(count.load(Relaxed) - chain.warm, Relaxed);
+        }
+        self.mark(class, lists[class].len > 0);
+    }
+
+    /// Takes the `bytes` of the limit of memory its thread took, if it does not
+    /// have much unused already.
+    fn keep(&self, bytes: i64) -> bool {
+        let credit = self.credit.load(Relaxed) + bytes;
+        let keeps = credit - self.bytes.load(Relaxed) <= credit_kept(limit_bytes());
+        if keeps {
+            self.credit.store(credit, Relaxed);
+        }
+        keeps
     }
 
     /// Gives up the credit the cache does not use.
@@ -516,10 +582,9 @@ fn look_for_cache() {
     }
 }
 
-/// The calling thread gives its cache up: its blocks go to the parts (or back
-/// to the system past the limit), and the cache to the next thread.
+/// The calling thread gives its cache up, to the next thread.
 pub(crate) fn leave_cache() {
-    let Some((i, cache)) = my_cache_if_any() else {
+    let Some((_, cache)) = my_cache_if_any() else {
         // One refused a cache stays so, and its takes stay counted.
         MINE.with(|m| {
             if m.cache.get() == UNSET {
@@ -529,27 +594,28 @@ pub(crate) fn leave_cache() {
         return;
     };
     MINE.with(|m| m.cache.set(NONE));
-    for (class, caches) in CACHE_HAS.iter().enumerate() {
-        if caches.load(Relaxed) & 1 << i == 0 {
-            continue;
-        }
-        // One by one: no lock of the cache is held while a part's is taken.
-        // SAFETY: the calling thread had this cache, and has it still.
-        while let Some(Some(block)) = unsafe { cache.lists.own(|lists| cache.pop(class, lists)) } {
-            // Its credit first: else the limit would count it twice.
-            // SAFETY: as above.
-            unsafe { cache.lists.own(|_| cache.settle()) };
-            give_shared(block, class);
-        }
-        // Not if another stayed in there: the mark is how what is left is found.
-        // SAFETY: as above.
-        if unsafe { cache.lists.own(|lists| lists[class].len == 0) } == Some(true) {
-            caches.fetch_and(!(1 << i), Relaxed);
-        }
-    }
-    // SAFETY: as above.
+    empty_cache(cache);
+    // SAFETY: the calling thread had this cache, and has it still.
     unsafe { cache.lists.own(|_| cache.settle()) };
     cache.taken.store(false, Release);
+}
+
+/// The blocks of the calling thread's cache go to the regions. If another stays
+/// in there they are left, for those who look in it.
+fn empty_cache(cache: &Cache) {
+    // SAFETY: it is the calling thread's.
+    if let Some(all) = unsafe { cache.lists.own(|lists| cache.pop_all(lists)) } {
+        give_counted(&all, false);
+    }
+}
+
+/// Gives blocks that are counted already to the regions.
+fn give_counted(chain: &Chain, condemned: bool) {
+    span::give_all(chain.runs(), condemned, |run| {
+        // The lock of its part is not to be had: its addresses stay taken.
+        uncount(run.warm() as i64);
+        run.cut(0);
+    });
 }
 
 /// The calling thread's part, given in turn.
@@ -563,61 +629,84 @@ fn my_part() -> usize {
     })
 }
 
-/// Blocks the system made.
+/// Blocks the system had to make memory for.
 static FRESH: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn made_anew() -> u64 {
     FRESH.load(Relaxed)
 }
 
-/// A held block of `class`, if there is one: from the calling thread's cache,
-/// else the parts, its own first, else the other threads' caches, else the
-/// condemned.
-fn take_held(class: usize) -> Option<Block> {
-    let own = my_cache();
-    if let Some((_, cache)) = own {
+/// A block of `class` from the calling thread's cache.
+fn take_own(class: usize) -> Option<Block> {
+    if let Some((_, cache)) = my_cache() {
         // SAFETY: the calling thread's cache; `pop` touches the lists only.
-        let block = unsafe { cache.lists.own(|lists| cache.pop(class, lists)) }.flatten();
-        if block.is_some() {
-            return block;
-        }
-    } else if MINE.with(|m| m.cache.get()) == REFUSED {
+        return unsafe { cache.lists.own(|lists| cache.pop(class, lists)) }.flatten();
+    }
+    if MINE.with(|m| m.cache.get()) == REFUSED {
         UNCACHED_TAKES.fetch_add(1, Relaxed);
     }
-    let first = my_part();
-    (0..PARTS)
-        .map(|k| (first + k) % PARTS)
-        .filter(|k| has(class, *k))
-        .find_map(|k| pop_part(k, class))
-        .or_else(|| take_cached(class, own.map_or(0, |(i, _)| 1 << i)))
-        .or_else(|| {
-            has(class, CONDEMNED)
-                .then(|| pop_part(CONDEMNED, class))
-                .flatten()
-        })
+    None
 }
 
-/// A block from the caches of other threads (not `own`, a bit), so one that
-/// a thread freed is not made again for another.
-fn take_cached(class: usize, own: u64) -> Option<Block> {
-    bits(CACHE_HAS[class].load(Relaxed) & !own).find_map(|i| {
-        let cache = &CACHE[i];
-        // Marked still, with its only block out: to look would cost its
-        // thread its quick way in.
-        if cache.bytes.load(Relaxed) == 0 {
-            return None;
-        }
-        cache
-            .lists
-            .remote(|lists| {
-                let block = cache.pop(class, lists);
-                if block.is_none() {
-                    CACHE_HAS[class].fetch_and(!(1 << i), Relaxed);
-                }
-                block
-            })
-            .flatten()
-    })
+/// A block of `class` for `size` bytes aligned to `align`, zeroed if `zeroed`: of
+/// free memory of the regions, the calling thread's part first; else of the
+/// other threads' caches, else of the system.
+fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<Block> {
+    let grains = grains(class);
+    let mine = my_part();
+    let others = || (1..PARTS).map(|k| (mine + k) % PARTS);
+    let pages = end_of(if align > ALIGN { align } else { FARTHEST }, size) / os::PAGE;
+    let warm = |k| span::take(k, grains, pages, k == mine);
+    let own = my_cache_if_any();
+    let run = warm(mine)
+        .or_else(|| {
+            let (_, cache) = own?;
+            if cache.bytes.load(Relaxed) <= CACHE_KEPT {
+                return None;
+            }
+            empty_cache(cache);
+            warm(mine)
+        })
+        .or_else(|| others().find_map(warm));
+    if run.is_none()
+        && let Some(block) = take_cached(class, own.map(|(i, _)| i))
+    {
+        return made_good(block, size, align, zeroed);
+    }
+    let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
+    let run = run.or_else(|| {
+        FRESH.fetch_add(1, Relaxed);
+        new(mine).or_else(|| others().find_map(new))
+    })?;
+    let bytes = run.warm() as i64;
+    // SAFETY: the calling thread's cache; `keep` touches its counts only.
+    let kept = own.and_then(|(_, cache)| unsafe { cache.lists.own(|_| cache.keep(bytes)) });
+    if kept != Some(true) {
+        uncount(bytes);
+    }
+    let start = start_of(run.start(), align);
+    Block::new(run, start, end_of(start, size), zeroed)
+}
+
+/// `block`, the caller's, with memory for `size` bytes aligned to `align`;
+/// `None`, and the block given back, if the system has none.
+fn made_good(block: Block, size: usize, align: usize, zeroed: bool) -> Option<Block> {
+    let start = block.start(align);
+    if block.make(start, end_of(start, size), zeroed) {
+        return Some(block);
+    }
+    give_run(block.run());
+    None
+}
+
+/// A block from the caches of other threads, not `own`, so one that a thread
+/// freed is not made again for another.
+fn take_cached(class: usize, own: Option<usize>) -> Option<Block> {
+    CACHE
+        .iter()
+        .enumerate()
+        .filter(|(i, cache)| Some(*i) != own && cache.has(class))
+        .find_map(|(_, cache)| cache.lists.remote(|lists| cache.pop(class, lists))?)
 }
 
 /// A block of `class` for `size` bytes aligned to `align`, zeroed if
@@ -625,30 +714,15 @@ fn take_cached(class: usize, own: u64) -> Option<Block> {
 #[inline(never)]
 pub(crate) fn alloc(class: usize, size: usize, align: usize, zeroed: bool) -> *mut u8 {
     decay::turn();
-    let held = take_held(class).and_then(|block| {
-        if block.make(end_of(block.start(align), size)) {
-            return Some(block);
-        }
-        // Without memory to make it whole it goes, and a new one is tried.
-        block.release(class);
-        None
-    });
-    let dirty = held.is_some();
-    let block = held.or_else(|| {
-        FRESH.fetch_add(1, Relaxed);
-        decay::or_relieve(|| Block::new(class, size, align))
-    });
+    let block = take_own(class)
+        .and_then(|block| made_good(block, size, align, zeroed))
+        .or_else(|| decay::or_relieve(|| take_shared(class, size, align, zeroed)));
     let Some(block) = block else {
         return std::ptr::null_mut();
     };
     let start = block.start(align);
     slab::note_rounding((end_of(start, size) - size) as i64);
-    let at = (block.0 + start) as *mut u8;
-    if dirty && zeroed {
-        // SAFETY: the block is the caller's, with memory for `size` bytes.
-        unsafe { at.write_bytes(0, size) };
-    }
-    at
+    (block.0 + start) as *mut u8
 }
 
 /// Gives back the block at `at`, of `class` and `size` bytes.
@@ -661,12 +735,12 @@ pub(crate) unsafe fn free(at: *mut u8, class: usize, size: usize) {
     decay::turn();
     let block = Block::of(at);
     slab::note_rounding(-((end_of(at.addr() - block.0, size) - size) as i64));
-    if let Some((i, cache)) = my_cache() {
+    if let Some((_, cache)) = my_cache() {
         // What it does not take may need the credit it does not use.
         // SAFETY: the calling thread's cache; `push` touches the lists only.
         let kept = unsafe {
             cache.lists.own(|lists| {
-                let kept = cache.push(i, class, lists, block);
+                let kept = cache.push(class, lists, block);
                 if !kept {
                     cache.settle();
                 }
@@ -677,37 +751,65 @@ pub(crate) unsafe fn free(at: *mut u8, class: usize, size: usize) {
             return;
         }
     }
-    give_shared(block, class);
+    give_run(block.run());
 }
 
-/// Makes the block at `at`, of `old` bytes, good for `new` of the same class
-/// where it is; false if the system has no memory.
+/// Makes the block at `at`, whose class and size are `old`, one of `new` where
+/// it is; false, and nothing has changed, if what is after it is not free or the
+/// system has no memory.
 ///
 /// # Safety
 /// As [`free`], but the block is the caller's and stays so.
-pub(crate) unsafe fn resize(at: *mut u8, old: usize, new: usize) -> bool {
+pub(crate) unsafe fn resize(at: *mut u8, old: (usize, usize), new: (usize, usize)) -> bool {
     let block = Block::of(at);
     let start = at.addr() - block.0;
-    if !block.make(end_of(start, new)) {
+    let (run, needs) = (block.run(), grains(new.0));
+    let had = run.grains();
+    if needs > had {
+        let Some(more) = run.extend(needs - had) else {
+            return false;
+        };
+        uncount(more.warm() as i64);
+        let all = Run::of(run.region(), block.0, needs);
+        block.set(block.made(), all);
+        if !block.make(start, end_of(start, new.1), false) {
+            block.set(block.made(), run);
+            give_run(more);
+            return false;
+        }
+    } else if !block.make(start, end_of(start, new.1), false) {
         return false;
+    } else if needs < had {
+        let (kept, rest) = run.split(needs);
+        block.set(block.made().min(needs * os::GRAIN), kept);
+        give_run(rest);
     }
     let rounding = |size| (end_of(start, size) - size) as i64;
-    slab::note_rounding(rounding(new) - rounding(old));
+    slab::note_rounding(rounding(new.1) - rounding(old.1));
     true
 }
 
-/// Holds `block`, the caller's, in the calling thread's part; past the limit,
-/// with nothing unused to make room, it goes back to the system.
-fn give_shared(block: Block, class: usize) {
-    let made = block.made() as i64;
-    if count_with_room(made, limit_bytes()) {
-        if with_list(my_part(), class, |list| list.push(block)).is_some() {
-            return;
-        }
-        // The list is not to be had.
-        uncount(made);
+/// Gives `run`, the caller's, to its region. Past the limit, with nothing unused
+/// to make room, as much of its memory as does not fit goes back to the system.
+fn give_run(run: Run) {
+    let limit = limit_bytes();
+    let mut bytes = run.warm() as i64;
+    if !count_with_room(bytes, limit) {
+        // Counted before it is there: others may give at the same moment.
+        let some = |counted: i64| (limit - counted).clamp(0, bytes);
+        let counted = COUNTED
+            .0
+            .fetch_update(Relaxed, Relaxed, |counted| Some(counted + some(counted)));
+        let room = counted.map_or(0, some);
+        run.cut(room as usize);
+        bytes = run.warm() as i64;
+        uncount(room - bytes);
     }
-    block.release(class);
+    if !run.give() {
+        // The lock of its part is not to be had: its addresses stay taken.
+        uncount(bytes);
+        run.cut(0);
+    }
 }
 
 /// [`count`], once what is the least use has made room, if need be.
@@ -773,57 +875,36 @@ fn make_room(limit: i64, made: i64) {
     }
 }
 
-/// What [`condemn`] goes through: the lists of the parts, then the caches'.
-pub(crate) const LISTS: usize = (PARTS + CACHES) * LARGE;
+/// What [`condemn`] goes through: the parts, then the lists of the caches.
+pub(crate) const LISTS: usize = PARTS + CACHES * LARGE;
 
-/// Moves the blocks that list number `list` kept unused since the last step of
-/// this kind to the condemned, until their bytes have used up `most`; whether
-/// there are no more: the list's time has started again, and to look at it
-/// again in the same step would take what is in use. Nothing is given back to
-/// the system here.
+/// Condemns what list number `list` kept unused since the last step of this
+/// kind, until its bytes have used up `most`; whether there is no more: the
+/// list's time has started again, and to look at it again in the same step would
+/// take what is in use. Nothing is given back to the system here.
 pub(crate) fn condemn(list: usize, step: Step, most: &mut usize) -> bool {
-    let (class, chain) = if let Some(list) = list.checked_sub(PARTS * LARGE) {
-        let (i, class) = (list / LARGE, list % LARGE);
-        if CACHE_HAS[class].load(Relaxed) & 1 << i == 0 {
-            return true;
-        }
-        let cache = &CACHE[i];
-        let take = |lists: &mut [Free; LARGE]| {
-            let chain = lists[class].take_unused(step, most);
-            // Their part of the credit goes with them: the count is the same.
-            for count in [&cache.bytes, &cache.credit] {
-                count.store(count.load(Relaxed) - chain.made, Relaxed);
-            }
-            if lists[class].len == 0 {
-                CACHE_HAS[class].fetch_and(!(1 << i), Relaxed);
-            }
-            chain
-        };
-        // Skipped this time if its thread is in it, unless all has to go.
-        let chain = match step {
-            Step::All => cache.lists.remote(take),
-            _ => cache.lists.try_remote(take),
-        };
-        (class, chain)
-    } else {
-        let (k, class) = (list % PARTS, list / PARTS);
-        if !has(class, k) {
-            return true;
-        }
-        let chain = with_list(k, class, |list| list.take_unused(step, most));
-        (class, chain)
+    let Some(list) = list.checked_sub(PARTS) else {
+        return span::condemn(list, step, most);
+    };
+    let (i, class) = (list / LARGE, list % LARGE);
+    let cache = &CACHE[i];
+    if !cache.has(class) {
+        return true;
+    }
+    let take = |lists: &mut [Free; LARGE]| {
+        let chain = lists[class].take_unused(step, most);
+        cache.take_out(class, lists, &chain);
+        chain
+    };
+    // Skipped this time if its thread is in it, unless all has to go.
+    let chain = match step {
+        Step::All => cache.lists.remote(take),
+        _ => cache.lists.try_remote(take),
     };
     let Some(chain) = chain else {
         return true;
     };
-    if chain.len > 0 && with_list(CONDEMNED, class, |list| list.push_chain(&chain)).is_none() {
-        // That list is not to be had: they go at once.
-        let mut list = Free::EMPTY;
-        list.push_chain(&chain);
-        while let Some(block) = list.pop() {
-            uncount(block.release(class) as i64);
-        }
-    }
+    give_counted(&chain, true);
     chain.whole
 }
 
@@ -831,40 +912,14 @@ pub(crate) fn condemn(list: usize, step: Step, most: &mut usize) -> bool {
 /// ten microseconds for.
 pub(crate) const PIECE: usize = 256 << 10;
 
-/// Gives memory of the condemned blocks back to the system until `most` bytes
-/// are used up or there are none, the end of a long block first.
+/// Gives memory of what is condemned back to the system until `most` bytes are
+/// used up or there is none.
 pub(crate) fn release_condemned(most: &mut usize) {
-    for class in 0..LARGE {
-        while *most > 0 && has(class, CONDEMNED) {
-            let Some(Some(block)) = with_list(CONDEMNED, class, Free::pop) else {
-                break;
-            };
-            let made = block.made();
-            let left = made
-                .saturating_sub(PIECE.max(*most))
-                .next_multiple_of(os::GRAIN);
-            // The header stays: what is left is at least a grain, or none.
-            // SAFETY: the block is the caller's, and the range in whole grains
-            // inside its reservation, which is in grains too.
-            let cut = left > 0
-                && unsafe {
-                    let end = made.next_multiple_of(os::GRAIN);
-                    os::decommit((block.0 + left) as *mut u8, end - left)
-                };
-            let mut gone = made;
-            if cut {
-                block.set_made(left);
-                if with_list(CONDEMNED, class, |list| list.push(block)).is_some() {
-                    gone = made - left;
-                } else {
-                    block.release(class);
-                }
-            } else {
-                block.release(class);
-            }
-            uncount(gone as i64);
-            *most = most.saturating_sub(gone);
-        }
+    while *most > 0
+        && let Some(gone) = span::release_condemned(*most)
+    {
+        uncount(gone as i64);
+        *most = most.saturating_sub(gone);
     }
 }
 
@@ -897,9 +952,7 @@ pub(crate) fn shut() {
     for cache in &CACHE {
         cache.lists.shut();
     }
-    for part in &PART {
-        part.lists.iter().for_each(Mutex::shut);
-    }
+    span::shut();
 }
 
 /// The threads that had a cache are gone.
@@ -918,9 +971,7 @@ pub(crate) fn forget_owners() {
 pub(crate) unsafe fn open() {
     // SAFETY: by the caller.
     unsafe {
-        for part in &PART {
-            part.lists.iter().for_each(|list| list.open());
-        }
+        span::open();
         for cache in &CACHE {
             cache.lists.open();
         }
@@ -928,14 +979,25 @@ pub(crate) unsafe fn open() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc;
 
     use super::*;
     use crate::class::Class;
+    use crate::span::tests::alone;
 
-    // The tests run side by side on one set of lists: each takes blocks of a
-    // class no other does.
+    // Those that are not `alone` run side by side on one set of lists: each
+    // takes blocks of a class no other does.
+
+    /// No cache has anything, and nothing is counted.
+    pub(crate) fn afresh() {
+        for cache in &CACHE {
+            let all = cache.lists.remote(|lists| cache.pop_all(lists)).unwrap();
+            uncount(all.warm);
+            cache.settle();
+        }
+        COUNTED.0.store(0, Relaxed);
+    }
 
     fn class(size: usize) -> usize {
         match Class::of(size, 8) {
@@ -983,19 +1045,6 @@ mod tests {
         }
     }
 
-    /// Requirement: after takes and gives on many threads at once the marks
-    /// of the parts say which lists have a block.
-    #[test]
-    fn the_marks_agree_with_the_lists_after_a_storm() {
-        const SIZE: usize = 5 << 20;
-        storm(SIZE, leave_cache, |_| {});
-        let c = class(SIZE);
-        for (k, part) in PART[..PARTS].iter().enumerate() {
-            let len = lock(&part.lists[c]).unwrap().len;
-            assert_eq!(has(c, k), len > 0, "part {k}: {len} blocks");
-        }
-    }
-
     /// Requirement: a cache with a block is marked, also after a storm, and
     /// none is when the threads have ended.
     #[test]
@@ -1005,80 +1054,105 @@ mod tests {
             SIZE,
             || {},
             |c| {
-                let (i, cache) = my_cache().expect("a cache");
+                let (_, cache) = my_cache().expect("a cache");
                 let len = cache.lists.remote(|lists| lists[c].len).unwrap();
-                assert!(len == 0 || CACHE_HAS[c].load(Relaxed) & 1 << i != 0);
+                assert!(len == 0 || cache.has(c));
             },
         );
-        assert_eq!(CACHE_HAS[class(SIZE)].load(Relaxed), 0);
+        assert!(!CACHE.iter().any(|cache| cache.has(class(SIZE))));
     }
 
     /// Requirement: a block freed and taken again on one thread stays in its
-    /// cache, and the parts never see it.
+    /// cache, and the regions never see it.
     #[test]
     fn a_thread_takes_its_freed_blocks_from_its_cache() {
-        const SIZE: usize = 2_000_000;
-        std::thread::spawn(|| {
-            let first = take(SIZE);
-            give(first, SIZE);
-            for _ in 0..if cfg!(miri) { 20 } else { 1000 } {
-                assert_eq!(take(SIZE), first, "not taken again");
+        alone(
+            "large::tests::a_thread_takes_its_freed_blocks_from_its_cache",
+            || {
+                const SIZE: usize = 2_000_000;
+                let first = take(SIZE);
                 give(first, SIZE);
-                assert_eq!(HAS[class(SIZE)].load(Relaxed), 0);
-            }
-        })
-        .join()
-        .unwrap();
+                for _ in 0..if cfg!(miri) { 20 } else { 1000 } {
+                    assert_eq!(
+                        held_large(),
+                        my_cache().unwrap().1.bytes.load(Relaxed) as u64
+                    );
+                    assert_eq!(take(SIZE), first, "not taken again");
+                    give(first, SIZE);
+                }
+            },
+        );
     }
 
     /// Requirement: when a thread ends, the blocks of its cache go to the
-    /// parts, where every thread finds them.
+    /// regions, where every thread finds their memory, for another size too.
     #[test]
-    fn an_ended_threads_cache_goes_to_the_parts() {
-        const SIZE: usize = 1_000_000;
-        let c = class(SIZE);
-        let at = std::thread::spawn(move || {
-            let at = take(SIZE);
-            give(at, SIZE);
-            let (i, _) = my_cache().expect("a cache");
-            assert_ne!(CACHE_HAS[c].load(Relaxed) & 1 << i, 0, "not in its cache");
-            at
-        })
-        .join()
-        .unwrap();
-        assert_eq!(CACHE_HAS[c].load(Relaxed), 0, "still in a cache");
-        assert_ne!(HAS[c].load(Relaxed), 0, "not in the parts");
-        let next = std::thread::spawn(|| {
-            leave_cache();
-            let at = take(SIZE);
-            give(at, SIZE);
-            at
-        });
-        assert_eq!(next.join().unwrap(), at);
+    fn an_ended_threads_cache_goes_to_the_regions() {
+        alone(
+            "large::tests::an_ended_threads_cache_goes_to_the_regions",
+            || {
+                const SIZE: usize = 1_000_000;
+                let c = class(SIZE);
+                let at = std::thread::spawn(move || {
+                    let at = take(SIZE);
+                    give(at, SIZE);
+                    let (_, cache) = my_cache().expect("a cache");
+                    assert!(cache.has(c), "not in its cache");
+                    at
+                })
+                .join()
+                .unwrap();
+                assert!(!CACHE.iter().any(|cache| cache.has(c)), "still in a cache");
+                let made = made_anew();
+                let next = take(SIZE / 2);
+                assert!(Block::of(next as *mut u8) == Block::of(at as *mut u8));
+                assert_eq!(made_anew(), made);
+            },
+        );
     }
 
     /// Requirement: a block in a live thread's cache is taken by another
     /// thread before the system is asked for one.
     #[test]
     fn another_threads_cached_block_is_taken_before_a_fresh_one() {
-        const SIZE: usize = 1_500_000;
-        let (done, wait) = mpsc::channel::<()>();
-        let (tell, told) = mpsc::channel::<usize>();
-        let holder = std::thread::spawn(move || {
-            let at = take(SIZE);
-            give(at, SIZE);
-            tell.send(at).unwrap();
-            wait.recv().unwrap();
+        alone(
+            "large::tests::another_threads_cached_block_is_taken_before_a_fresh_one",
+            || {
+                const SIZE: usize = 1_500_000;
+                let (done, wait) = mpsc::channel::<()>();
+                let (tell, told) = mpsc::channel::<usize>();
+                let holder = std::thread::spawn(move || {
+                    let at = take(SIZE);
+                    give(at, SIZE);
+                    tell.send(at).unwrap();
+                    wait.recv().unwrap();
+                });
+                let cached = told.recv().unwrap();
+                assert_eq!(take(SIZE), cached);
+                done.send(()).unwrap();
+                holder.join().unwrap();
+            },
+        );
+    }
+
+    /// Requirement: a cache that holds much and nothing of the class asked for
+    /// gives its memory to the take, before another thread's or the system's;
+    /// one that holds little keeps it.
+    #[test]
+    fn a_full_cache_serves_another_size() {
+        alone("large::tests::a_full_cache_serves_another_size", || {
+            let out = [(); 6].map(|()| take(1 << 20));
+            out.iter().for_each(|at| give(*at, 1 << 20));
+            let made = made_anew();
+            take(700_000);
+            assert_eq!(made_anew(), made, "the system was asked");
+            let (_, cache) = my_cache().unwrap();
+            assert_eq!(cache.bytes.load(Relaxed), 0);
+            let little = take(1 << 20);
+            give(little, 1 << 20);
+            take(3 << 20);
+            assert_ne!(cache.bytes.load(Relaxed), 0, "emptied for little");
         });
-        let cached = told.recv().unwrap();
-        let taken = std::thread::spawn(|| {
-            let at = take(SIZE);
-            give(at, SIZE);
-            at
-        });
-        assert_eq!(taken.join().unwrap(), cached);
-        done.send(()).unwrap();
-        holder.join().unwrap();
     }
 
     /// Requirement: a cache emptied by another while its thread is giving it
@@ -1097,8 +1171,8 @@ mod tests {
             });
             let cache = &CACHE[told.recv().unwrap()];
             while !thread.is_finished() {
-                while let Some(at) = take_cached(class(SIZE), 0) {
-                    at.release(class(SIZE));
+                while let Some(at) = take_cached(class(SIZE), None) {
+                    give_run(at.run());
                 }
                 let (bytes, credit) = cache
                     .lists
@@ -1138,7 +1212,7 @@ mod tests {
             .remote(|lists| {
                 end.send(()).unwrap();
                 thread.join().unwrap();
-                let marked = CACHE_HAS[c].load(Relaxed) & 1 << (CACHES - 1) != 0;
+                let marked = LAST.has(c);
                 (lists[c].len, marked)
             })
             .unwrap();
@@ -1167,7 +1241,7 @@ mod tests {
             wait.recv().unwrap();
         });
         let i = told.recv().unwrap();
-        condemn((PARTS + i) * LARGE + c, Step::All, &mut { usize::MAX });
+        condemn(PARTS + i * LARGE + c, Step::All, &mut { usize::MAX });
         let left = CACHE[i].lists.remote(|lists| lists[c].len).unwrap();
         assert_eq!(left, 0, "passed over");
         done.send(()).unwrap();
@@ -1178,10 +1252,11 @@ mod tests {
     /// and is counted with all of them; for a larger one it gets the others.
     #[test]
     fn a_block_counts_every_page_made() {
-        const BIG: usize = 7 << 20;
-        const SMALL: usize = (6 << 20) + 5000;
-        assert_eq!(class(BIG), class(SMALL));
-        std::thread::spawn(|| {
+        alone("large::tests::a_block_counts_every_page_made", || {
+            const BIG: usize = 7 << 20;
+            const SMALL: usize = (6 << 20) + 5000;
+            let c = class(BIG);
+            assert_eq!(c, class(SMALL));
             let at = take(SMALL);
             let block = Block::of(at as *mut u8);
             assert_eq!(block.made(), end_of(at - block.0, SMALL));
@@ -1194,12 +1269,51 @@ mod tests {
             assert_eq!(block.made(), all, "pages made and not counted");
             // Grown where it is, it keeps what it had and counts the same.
             // SAFETY: the block just taken, of `SMALL` bytes.
-            assert!(unsafe { resize(at as *mut u8, SMALL, BIG) });
+            assert!(unsafe { resize(at as *mut u8, (c, SMALL), (c, BIG)) });
             assert_eq!(block.made(), all);
             give(at, BIG);
-        })
-        .join()
-        .unwrap();
+            assert_eq!(held_large(), all as u64);
+        });
+    }
+
+    /// Requirement: a block grows where it is as long as what comes after is
+    /// free, keeps its bytes, and a shorter one gives back what it has past its
+    /// new class, to be taken by others.
+    #[test]
+    fn a_block_grows_and_shrinks_where_it_is() {
+        alone(
+            "large::tests::a_block_grows_and_shrinks_where_it_is",
+            || {
+                let sizes = [40_000, 70_000, 300_000, 1 << 20, 3_500_000];
+                let at = take(sizes[0]) as *mut u8;
+                let to = |old: usize, new: usize| {
+                    // SAFETY: the block is the test's, of `old` bytes.
+                    unsafe { resize(at, (class(old), old), (class(new), new)) }
+                };
+                for pair in sizes.windows(2) {
+                    // SAFETY: as above, and then of as many as the new size.
+                    unsafe {
+                        at.add(pair[0] - 1).write(pair[0] as u8);
+                        assert!(to(pair[0], pair[1]), "{pair:?}");
+                        assert_eq!(at.add(pair[0] - 1).read(), pair[0] as u8);
+                        at.add(pair[1] - 1).write(1);
+                    }
+                }
+                assert_eq!(held_large(), 0);
+                assert!(to(sizes[4], sizes[2]));
+                let after = take(sizes[2]);
+                assert!(
+                    after > at.addr() && after < at.addr() + sizes[3],
+                    "not given back"
+                );
+                // Now there is something after it.
+                assert!(!to(sizes[2], sizes[3]));
+                let held = held_large();
+                give(at.addr(), sizes[2]);
+                give(after, sizes[2]);
+                assert!(held_large() > held + 2 * sizes[2] as u64);
+            },
+        );
     }
 
     /// Requirement: blocks taken one after the other start at different
@@ -1231,74 +1345,21 @@ mod tests {
         }
     }
 
-    /// Requirement: a condemned block goes back to the system a piece at a
-    /// time, its end first, and one taken in between is whole again.
-    #[test]
-    #[cfg(not(miri))]
-    fn a_condemned_block_goes_a_piece_at_a_time() {
-        const SIZE: usize = 13 << 20;
-        let c = class(SIZE);
-        std::thread::spawn(move || {
-            leave_cache();
-            let at = take(SIZE);
-            // SAFETY: the block just taken, of `SIZE` bytes.
-            unsafe { (at as *mut u8).write_bytes(1, SIZE) };
-            let block = Block::of(at as *mut u8);
-            give(at, SIZE);
-            let all = block.made();
-            let list = my_part() + c * PARTS;
-            // The first only looks: just given back, it is not unused.
-            condemn(list, Step::Period, &mut { usize::MAX });
-            assert!(!has(c, CONDEMNED));
-            condemn(list, Step::Period, &mut { usize::MAX });
-            assert!(has(c, CONDEMNED) && !has(c, my_part()));
-            // Other tests' blocks may be there too: until this one's turn.
-            while block.made() == all {
-                release_condemned(&mut 1);
-            }
-            let left = block.made();
-            assert!(
-                (all - PIECE - os::GRAIN..all).contains(&left),
-                "{left} of {all}"
-            );
-            assert_eq!(take(SIZE), at, "a fresh block though one was left");
-            assert_eq!(block.made(), end_of(at - block.0, SIZE));
-            // SAFETY: the block just taken, of `SIZE` bytes.
-            unsafe { (at as *mut u8).write_bytes(2, SIZE) };
-            give(at, SIZE);
-        })
-        .join()
-        .unwrap();
-    }
-
-    /// Requirement: with the list of the condemned not to be had, what would go
-    /// there goes back to the system at once and is not counted any more.
+    /// Requirement: memory whose part is not to be had goes back to the system
+    /// at once and is not counted any more.
     #[test]
     #[cfg(all(windows, not(miri)))]
-    fn what_cannot_be_condemned_goes_at_once() {
-        const SIZE: usize = 60 << 20;
-        let c = class(SIZE);
-        std::thread::spawn(move || {
-            leave_cache();
+    fn what_cannot_be_given_goes_at_once() {
+        alone("large::tests::what_cannot_be_given_goes_at_once", || {
+            const SIZE: usize = 60 << 20;
             let at = take(SIZE);
-            let list = my_part() + c * PARTS;
+            let run = Block::of(at as *mut u8).run();
+            let _gone = span::tests::taken_away(my_part());
             give(at, SIZE);
-            assert!(condemn(list, Step::Period, &mut { usize::MAX }));
-            let _gone = lock(&PART[CONDEMNED].lists[c]).unwrap();
-            // Waited for here, so that little goes on between the two counts.
-            assert!(with_list(CONDEMNED, c, |_| {}).is_none());
-            let held = COUNTED.0.load(Relaxed);
-            assert!(condemn(list, Step::Period, &mut { usize::MAX }));
-            assert!(!has(c, my_part()));
-            // Its addresses are nobody's: no memory is to be had there. (Far
-            // from its start, where another test's block may be by now.)
-            // SAFETY: nothing is there to be touched.
-            assert!(!unsafe { os::commit((at + SIZE / 2) as *mut u8, 1) });
-            // The other tests hold less than this one gave up.
-            assert!(COUNTED.0.load(Relaxed) < held);
-        })
-        .join()
-        .unwrap();
+            assert_eq!((COUNTED.0.load(Relaxed), run.warm()), (0, 0));
+            // The others serve instead.
+            take(SIZE);
+        });
     }
 
     /// A list of `n` blocks with nothing made, and their headers.
@@ -1315,6 +1376,9 @@ mod tests {
             .map(|_| Header {
                 next: 0,
                 made: 0,
+                warm: 0,
+                region: 0,
+                grains: 1,
                 start: ALIGN,
             })
             .collect()
@@ -1360,7 +1424,7 @@ mod tests {
     #[test]
     fn a_step_cut_short_goes_on() {
         let mut blocks = headers(4);
-        blocks.iter_mut().for_each(|b| b.made = 100);
+        blocks.iter_mut().for_each(|b| b.warm = 100);
         let mut free = list_of(&mut blocks);
         free.take_unused(Step::Period, &mut { usize::MAX });
         assert_eq!(free.take_unused(Step::Period, &mut { 150 }).len, 2);

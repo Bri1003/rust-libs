@@ -17,8 +17,9 @@ const LIMIT: u64 = 32 << 20;
 fn one_block_does_not_empty_the_lists() {
     set_hold_limit(LIMIT);
     // The other phase: its blocks fill the limit and wait.
-    let other: Vec<Vec<u8>> = (0..64).map(|_| Vec::with_capacity(1 << 20)).collect();
-    drop(other);
+    // Between others that stay, so none of their memory is enough for 2 MiB.
+    let mut blocks: Vec<Vec<u8>> = (0..128).map(|_| Vec::with_capacity(1 << 20)).collect();
+    blocks.iter_mut().step_by(2).for_each(|b| *b = Vec::new());
     let held = held_large();
     assert!(held > LIMIT * 3 / 4, "the limit was not filled: {held}");
 

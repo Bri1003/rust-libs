@@ -20,18 +20,22 @@ fn take_and_give(size: usize) {
 #[test]
 fn a_full_limit_makes_room_for_the_block_in_use() {
     set_hold_limit(LIMIT);
-    // Blocks of one class, freed and never taken again: they fill the limit.
-    let cold: Vec<Vec<u8>> = (0..16).map(|_| Vec::with_capacity(1 << 20)).collect();
-    drop(cold);
+    // Every other of these is freed and never taken again: they fill the limit,
+    // a piece here and one there, too short for what comes next.
+    let mut blocks: Vec<Vec<u8>> = (0..32).map(|_| Vec::with_capacity(1 << 20)).collect();
+    blocks.iter_mut().step_by(2).for_each(|b| *b = Vec::new());
     let held = held_large();
     assert!(held > LIMIT / 2, "the limit was not filled");
 
-    // A block over the limit can never be held: the others stay.
+    // A block over the limit can never be held whole: the others stay.
     for _ in 0..3 {
         take_and_give(16 << 20);
         std::thread::sleep(Duration::from_millis(150));
     }
-    assert_eq!(held_large(), held, "given back for a block that cannot fit");
+    assert!(
+        held_large() >= held,
+        "given back for a block that cannot fit"
+    );
 
     // A block of another class, in use: for a while it finds no room.
     for _ in 0..10 {

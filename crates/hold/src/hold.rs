@@ -57,10 +57,10 @@ unsafe impl GlobalAlloc for Hold {
                     slab::note_rounding(old_size as i64 - new_size as i64);
                     return ptr;
                 }
-                (Class::Large(old), Class::Large(class)) if old == class => {
-                    // SAFETY: by the caller the block is its own, of this
-                    // class both ways.
-                    if unsafe { large::resize(ptr, old_size, new_size) } {
+                (Class::Large(old), Class::Large(class)) => {
+                    // SAFETY: by the caller the block is its own, of the first
+                    // class and size.
+                    if unsafe { large::resize(ptr, (old, old_size), (class, new_size)) } {
                         return ptr;
                     }
                 }
