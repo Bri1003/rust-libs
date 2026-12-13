@@ -10,6 +10,10 @@ pub(crate) const PAGE: usize = 4 << 10;
 /// page of every other system.
 pub(crate) const GRAIN: usize = 64 << 10;
 
+/// What is reserved has memory at once, and none of it can be taken back: see
+/// the last of the modules below.
+pub(crate) const RESERVED_IS_MADE: bool = cfg!(any(miri, not(any(windows, unix))));
+
 #[cfg(all(target_os = "linux", not(miri)))]
 pub(crate) use imp::remap;
 pub(crate) use imp::{commit, decommit, release, renew, reserve};
@@ -110,14 +114,19 @@ mod imp {
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     const NORESERVE: libc::c_int = 0;
 
-    fn map(bytes: usize) -> *mut u8 {
-        // SAFETY: a new mapping, nothing of the process is touched.
+    /// New memory of `bytes`, zeroed, at `at` if `how` is `MAP_FIXED`; null if
+    /// there is none.
+    ///
+    /// # Safety
+    /// What is there already in that case is the caller's, and not used.
+    unsafe fn map(at: *mut u8, bytes: usize, how: libc::c_int) -> *mut u8 {
+        // SAFETY: by the caller; else nothing of the process is touched.
         let at = unsafe {
             libc::mmap(
-                std::ptr::null_mut(),
+                at.cast(),
                 bytes,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | NORESERVE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | NORESERVE | how,
                 -1,
                 0,
             )
@@ -136,7 +145,8 @@ mod imp {
         let Some(bytes) = bytes.checked_next_multiple_of(GRAIN) else {
             return std::ptr::null_mut();
         };
-        let at = map(bytes);
+        // SAFETY: anywhere.
+        let at = unsafe { map(std::ptr::null_mut(), bytes, 0) };
         if at.is_null() || at.addr().is_multiple_of(align) {
             return at;
         }
@@ -148,7 +158,7 @@ mod imp {
             let Some(wide) = bytes.checked_add(align) else {
                 return std::ptr::null_mut();
             };
-            let at = map(wide);
+            let at = map(std::ptr::null_mut(), wide, 0);
             if at.is_null() {
                 return at;
             }
@@ -199,16 +209,7 @@ mod imp {
         // Linux refuses for memory locked in place, and the others may leave
         // what was there: a new mapping instead.
         // SAFETY: by the caller the range is its own, inside a mapping.
-        unsafe {
-            libc::mmap(
-                at.cast(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED | NORESERVE,
-                -1,
-                0,
-            ) == at.cast()
-        }
+        unsafe { map(at, bytes, libc::MAP_FIXED) == at }
     }
 
     /// Makes the reservation of `old` bytes at `at` one of `new`, with what is

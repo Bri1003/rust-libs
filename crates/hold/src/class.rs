@@ -47,7 +47,7 @@ const LARGE_LOW: u32 = (32usize << 10).trailing_zeros();
 pub(crate) const LARGE: usize = (MAX.trailing_zeros() - LARGE_LOW) as usize * STEPS;
 
 /// The largest alignment of a large block, and so the farthest from the start
-/// of its reservation ([`os::GRAIN`]) that one begins.
+/// of its run ([`os::GRAIN`]) that one begins.
 const LARGE_ALIGN: usize = os::GRAIN / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ impl Class {
         if size <= SLAB_MAX && align <= ALIGN {
             return Self::Slab(MEDIUM_OF[(size - SLACK).div_ceil(MEDIUM_STEP)] as usize);
         }
-        // More aligned, a block starts that far into its reservation.
+        // More aligned, a block starts that far into its run.
         let room = if align > ALIGN { align } else { 0 };
         if align > LARGE_ALIGN || size > MAX - room {
             return Self::Huge;

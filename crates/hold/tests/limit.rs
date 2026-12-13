@@ -16,7 +16,7 @@ const BLOCK: usize = 1 << 20;
 #[test]
 fn frees_at_the_same_moment_stay_under_the_limit() {
     set_decay(Duration::MAX);
-    // Without caches the blocks go to the shared lists; with them, each
+    // Without caches the blocks go to the regions; with them, each
     // thread's cache takes one (an eighth of the limit).
     for (cached, limit) in [(false, 2 << 20), (true, 9 << 20)] {
         set_hold_limit(limit);

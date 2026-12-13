@@ -190,7 +190,10 @@ was not measured there.
   each time and given back at each free.
 - What goes back from the pages of small blocks is their memory, not their
   addresses: with few of those (`RLIMIT_AS`, 32 bits) what a burst of small
-  blocks took is not there for large ones.
+  blocks took is not there for large ones. The addresses of large blocks go back
+  a region at a time, once nothing in it is in use. A region has 64 MiB of them
+  or more; with 32 bits, on the BSDs and illumos, and on Linux with `RLIMIT_AS`
+  or strict overcommit, the first ones have 4 MiB.
 - A thread's cache of large blocks is its own without locked instructions,
   by a barrier over the process that others pay (`FlushProcessWriteBuffers`,
   `membarrier`); elsewhere it takes a lock.

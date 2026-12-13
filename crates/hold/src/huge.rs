@@ -3,18 +3,12 @@
 
 use std::ptr::NonNull;
 
+use crate::memory::ROOMY;
 use crate::os;
 
-/// Addresses cost nothing: a block takes them up to the next power of two, so
-/// one that grows moves once per doubling. Elsewhere they may be limited
-/// (`RLIMIT_AS`) or counted as memory (strict overcommit), and Linux moves a
-/// block without copying it.
-const ROOMY: bool = cfg!(all(
-    any(windows, target_vendor = "apple"),
-    target_pointer_width = "64"
-));
-
-/// The addresses of a block of `size` bytes.
+/// The addresses of a block of `size` bytes: where they cost nothing up to the
+/// next power of two, so one that grows moves once per doubling. Elsewhere they
+/// may, and Linux moves a block without copying it.
 const fn reserved(size: usize) -> usize {
     let size = size.next_multiple_of(os::GRAIN);
     match size.checked_next_power_of_two() {

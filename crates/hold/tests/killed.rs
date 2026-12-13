@@ -63,7 +63,7 @@ fn busy_threads() -> Vec<JoinHandle<()>> {
                 black_box(hold::held());
             }
         }),
-        // The turn at the decay, the parts, the condemned and the free pages.
+        // The turn at the decay, the parts and the free pages.
         std::thread::spawn(|| {
             started();
             loop {

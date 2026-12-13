@@ -11,9 +11,15 @@ pub(crate) fn physical_bytes() -> Option<u64> {
     machine
 }
 
-/// Address space is worth saving: there is little of it, or the process may
-/// have so much (`RLIMIT_AS`), or the system counts it as memory (strict
-/// overcommit). A program may set its limit at any time: not to be kept.
+/// Address space costs nothing. Elsewhere there is little of it, or it may be
+/// limited (`RLIMIT_AS`) or counted as memory (strict overcommit).
+pub(crate) const ROOMY: bool = cfg!(all(
+    any(windows, target_vendor = "apple"),
+    target_pointer_width = "64"
+));
+
+/// Address space is worth saving now: not [`ROOMY`], and on Linux limited or
+/// counted indeed. A program may set its limit at any time: not to be kept.
 pub(crate) fn addresses_are_few() -> bool {
     #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
     if cfg!(target_pointer_width = "64") {
@@ -27,10 +33,7 @@ pub(crate) fn addresses_are_few() -> bool {
             || cgroup::read(b"/proc/sys/vm/overcommit_memory\0", &mut [0; 8])
                 .is_some_and(|mode| mode.starts_with(b"2"));
     }
-    !cfg!(all(
-        any(windows, target_vendor = "apple"),
-        target_pointer_width = "64"
-    ))
+    !ROOMY
 }
 
 #[cfg(all(windows, not(miri)))]

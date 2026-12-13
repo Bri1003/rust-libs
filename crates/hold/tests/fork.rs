@@ -23,12 +23,12 @@ static FORKING: AtomicBool = AtomicBool::new(false);
 /// Threads that are in hold most of the time, where it takes its locks.
 fn busy(thread: usize) {
     if thread.is_multiple_of(2) {
-        // By the shared lists.
+        // By the regions.
         hold::flush_thread();
     }
     while !DONE.load(Relaxed) {
         if thread < 4 {
-            // In the lists of the large ones.
+            // Where the large ones are.
             let blocks: Vec<Vec<u8>> = (0..4).map(|k| vec![1; 40_000 << k]).collect();
             black_box(blocks);
         } else {

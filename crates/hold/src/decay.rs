@@ -14,8 +14,9 @@ use std::sync::atomic::{
 };
 use std::time::{Duration, Instant};
 
-use crate::large::{self, LISTS, PIECE, Step};
+use crate::large::{self, LISTS, PIECE};
 use crate::lock::{STALL, Wait};
+use crate::marks::Step;
 use crate::slab;
 
 /// How often the held blocks decay when nobody reports ticks, or the one

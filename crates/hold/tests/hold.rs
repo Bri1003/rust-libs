@@ -1,8 +1,8 @@
 //! Requirements of `Hold`.
 //!
 //! Large blocks: a freed one stays in the process and the next take of its
-//! class gets it back, zeroed if asked; one that grows inside its class
-//! does not move; the ones held free stay under the limit, are counted in
+//! class gets it back, zeroed if asked; one that grows does not move while
+//! what follows it is free; the ones held free stay under the limit, are counted in
 //! `held` and go back to the system on `release`.
 //!
 //! Smaller blocks, in pages: taken again on the thread that freed them,
@@ -557,9 +557,9 @@ fn rounding_and_misses() {
     assert!(left <= 128 << 10, "{left} bytes of rounding with no block");
 }
 
-/// The lists are in parts, one per thread in turn: a block a thread freed
-/// is in its part, and a thread whose part has none of the class takes it
-/// from there.
+/// The regions are in parts, one per thread in turn: a block a thread freed is
+/// in the part it came from, and a thread whose part has no memory for it
+/// takes it from there.
 fn a_thread_takes_from_the_other_parts() {
     release();
     // 600 KiB: a class nothing else here takes.

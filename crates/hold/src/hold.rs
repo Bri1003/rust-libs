@@ -57,10 +57,10 @@ unsafe impl GlobalAlloc for Hold {
                     slab::note_rounding(old_size as i64 - new_size as i64);
                     return ptr;
                 }
-                (Class::Large(old), Class::Large(class)) => {
-                    // SAFETY: by the caller the block is its own, of the first
-                    // class and size.
-                    if unsafe { large::resize(ptr, (old, old_size), (class, new_size)) } {
+                (Class::Large(_), Class::Large(class)) => {
+                    // SAFETY: by the caller the block is its own, of the old
+                    // size.
+                    if unsafe { large::resize(ptr, old_size, (class, new_size)) } {
                         return ptr;
                     }
                 }
@@ -159,7 +159,8 @@ pub fn rounding() -> u64 {
 
 /// The calling thread gives up its pages of small blocks and its cache of
 /// large ones now, instead of when it ends: what is free in them becomes
-/// the other threads'. From then on its large blocks go by the shared lists.
+/// the other threads'. From then on its large blocks go by the regions the threads
+/// share.
 pub fn flush_thread() {
     if exit::exiting() {
         return;

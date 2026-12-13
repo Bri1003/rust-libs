@@ -27,6 +27,7 @@ use std::sync::atomic::{
 
 use crate::bias::Biased;
 use crate::class::{ALIGN, LARGE, large_size};
+use crate::marks::{Marks, Step};
 use crate::segment::bits;
 use crate::span::{self, PARTS, Run};
 use crate::sync::Padded;
@@ -114,7 +115,7 @@ impl Block {
     /// memory for it.
     fn new(run: Run, start: usize, end: usize, zeroed: bool) -> Option<Self> {
         let made = run.made();
-        if !fill(run, made, start, end, zeroed) {
+        if !run.fill(made, start, end, zeroed) {
             give_run(run);
             return None;
         }
@@ -141,7 +142,7 @@ impl Block {
             return true;
         }
         let run = self.run();
-        if !fill(run, made, start, end, zeroed) {
+        if !run.fill(made, start, end, zeroed) {
             return false;
         }
         if made < end {
@@ -201,27 +202,6 @@ impl Block {
     }
 }
 
-/// Makes the memory of `run`, the caller's, up to `end`, where `made` bytes
-/// have it already, and zeroes it from `start` if asked to; false if the system
-/// has none.
-fn fill(run: Run, made: usize, start: usize, end: usize, zeroed: bool) -> bool {
-    // SAFETY: inside the run, which is as long as its class.
-    unsafe {
-        if made < end && !os::commit((run.start() + made) as *mut u8, end - made) {
-            return false;
-        }
-        if zeroed {
-            let made = made.clamp(start, end);
-            ((run.start() + start) as *mut u8).write_bytes(0, made - start);
-            run.clear(made, end);
-        }
-    }
-    if made < end {
-        run.set_made(end);
-    }
-    true
-}
-
 /// How far in the run at `at` a block aligned to `align` starts: one of the
 /// lines of a page but the header's, unless the alignment says otherwise.
 fn start_of(at: usize, align: usize) -> usize {
@@ -253,26 +233,13 @@ fn end_of(start: usize, size: usize) -> usize {
 struct Free {
     head: usize,
     len: usize,
-    /// By [`Step`], but for the last: the fewest blocks in the list since the
-    /// last step of that kind, so that many nobody needed in the whole time.
-    low: [usize; 2],
-}
-
-/// What makes the unused blocks go, each kind with its low-water mark: a step
-/// that came just before another's does not make a block look unused.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Step {
-    /// Once per decay period.
-    Period,
-    /// The limit is full.
-    Room,
-    /// Everything goes, used or not.
-    All,
+    marks: Marks,
 }
 
 /// Blocks out of their list, linked.
 struct Chain {
     head: usize,
+    last: usize,
     len: usize,
     /// Their bytes with memory.
     warm: i64,
@@ -281,6 +248,24 @@ struct Chain {
 }
 
 impl Chain {
+    const EMPTY: Self = Self {
+        head: 0,
+        last: 0,
+        len: 0,
+        warm: 0,
+        whole: true,
+    };
+
+    /// Puts `other` before it.
+    fn join(&mut self, other: &Self) {
+        if other.len > 0 {
+            Block(other.last).set_next(self.head);
+            self.head = other.head;
+            self.len += other.len;
+            self.warm += other.warm;
+        }
+    }
+
     /// Their runs, each looked at before it is given to anybody.
     fn runs(&self) -> impl Iterator<Item = Run> {
         let mut at = self.head;
@@ -296,7 +281,7 @@ impl Free {
     const EMPTY: Self = Self {
         head: 0,
         len: 0,
-        low: [0; 2],
+        marks: Marks::EMPTY,
     };
 
     fn push(&mut self, block: Block) {
@@ -312,7 +297,7 @@ impl Free {
         let block = Block(self.head);
         self.head = block.next();
         self.len -= 1;
-        self.low = self.low.map(|low| low.min(self.len));
+        self.marks.see(self.len);
         Some(block)
     }
 
@@ -320,12 +305,10 @@ impl Free {
     /// of this kind, until their bytes have used up `most`. With all of them
     /// out the time starts again; else what is left is still unused.
     fn take_unused(&mut self, step: Step, most: &mut usize) -> Chain {
-        let unused = self.low.get(step as usize).copied().unwrap_or(self.len);
+        let unused = self.marks.unused(step, self.len);
         let mut chain = Chain {
             head: self.head,
-            len: 0,
-            warm: 0,
-            whole: true,
+            ..Chain::EMPTY
         };
         while chain.len < unused && *most > 0 {
             let block = Block(self.head);
@@ -333,17 +316,11 @@ impl Free {
             *most = most.saturating_sub(warm as usize);
             chain.warm += warm;
             chain.len += 1;
+            chain.last = block.0;
             self.head = block.next();
         }
         self.len -= chain.len;
-        // The other kind's mark counts those gone no more.
-        self.low = self.low.map(|low| low.saturating_sub(chain.len));
-        chain.whole = chain.len == unused;
-        if chain.whole
-            && let Some(low) = self.low.get_mut(step as usize)
-        {
-            *low = self.len;
-        }
+        chain.whole = self.marks.went(step, chain.len, self.len);
         chain
     }
 }
@@ -362,7 +339,10 @@ fn count(bytes: i64, limit: i64) -> bool {
 }
 
 fn uncount(bytes: i64) {
-    COUNTED.0.fetch_sub(bytes, Relaxed);
+    // With nothing to say, what all the threads read stays as it is.
+    if bytes != 0 {
+        COUNTED.0.fetch_sub(bytes, Relaxed);
+    }
 }
 
 /// Threads with a cache of their own; past them a thread goes by the parts.
@@ -458,20 +438,11 @@ impl Cache {
 
     /// Takes every block out, with its part of the credit.
     fn pop_all(&self, lists: &mut [Free; LARGE]) -> Chain {
-        let mut all = Chain {
-            head: 0,
-            len: 0,
-            warm: 0,
-            whole: true,
-        };
+        let mut all = Chain::EMPTY;
         for class in bits(self.classes.load(Relaxed)) {
             let chain = lists[class].take_unused(Step::All, &mut { usize::MAX });
-            let last = (1..chain.len).fold(Block(chain.head), |block, _| Block(block.next()));
-            last.set_next(all.head);
-            all.head = chain.head;
-            all.len += chain.len;
-            all.warm += chain.warm;
             self.take_out(class, lists, &chain);
+            all.join(&chain);
         }
         all
     }
@@ -612,11 +583,7 @@ fn empty_cache(cache: &Cache) {
 
 /// Gives blocks that are counted already to the regions.
 fn give_counted(chain: &Chain, condemned: bool) {
-    span::give_all(chain.runs(), condemned, |run| {
-        // The lock of its part is not to be had: its addresses stay taken.
-        uncount(run.warm() as i64);
-        run.cut(0);
-    });
+    uncount(span::give_all(chain.runs(), condemned) as i64);
 }
 
 /// The calling thread's part, given in turn.
@@ -659,7 +626,7 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
     let pages = end_of(if align > ALIGN { align } else { 0 }, size) / os::PAGE;
     let warm = |k| span::take(k, grains, pages, k == mine);
     let own = my_cache_if_any();
-    let run = warm(mine)
+    let found = warm(mine)
         .or_else(|| {
             let (_, cache) = own?;
             if cache.bytes.load(Relaxed) <= CACHE_KEPT {
@@ -669,16 +636,16 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
             warm(mine)
         })
         .or_else(|| others().find_map(warm));
-    if run.is_none()
-        && let Some(block) = take_cached(class, own.map(|(i, _)| i))
-    {
-        return made_good(block, size, align, zeroed);
-    }
-    let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
-    let run = run.or_else(|| {
+    let run = if let Some(run) = found {
+        run
+    } else {
+        if let Some(block) = take_cached(class, own.map(|(i, _)| i)) {
+            return made_good(block, size, align, zeroed);
+        }
         FRESH.fetch_add(1, Relaxed);
-        new(mine).or_else(|| others().find_map(new))
-    })?;
+        let new = |k| span::take(k, grains, 0, true).or_else(|| span::take_new(k, grains));
+        new(mine).or_else(|| others().find_map(new))?
+    };
     let bytes = run.warm() as i64;
     // SAFETY: the calling thread's cache; `keep` touches its counts only.
     let kept = own.and_then(|(_, cache)| unsafe { cache.lists.own(|_| cache.keep(bytes)) });
@@ -755,13 +722,13 @@ pub(crate) unsafe fn free(at: *mut u8, class: usize, size: usize) {
     give_run(block.run());
 }
 
-/// Makes the block at `at`, whose class and size are `old`, one of `new` where
-/// it is; false, and nothing has changed, if what is after it is not free or the
+/// Makes the block at `at`, of `old_size` bytes, one of the class and size `new`
+/// where it is; false, and nothing has changed, if what is after it is not free or the
 /// system has no memory.
 ///
 /// # Safety
 /// As [`free`], but the block is the caller's and stays so.
-pub(crate) unsafe fn resize(at: *mut u8, old: (usize, usize), new: (usize, usize)) -> bool {
+pub(crate) unsafe fn resize(at: *mut u8, old_size: usize, new: (usize, usize)) -> bool {
     decay::turn();
     let block = Block::of(at);
     let start = at.addr() - block.0;
@@ -787,7 +754,7 @@ pub(crate) unsafe fn resize(at: *mut u8, old: (usize, usize), new: (usize, usize
         give_run(rest);
     }
     let rounding = |size| (end_of(start, size) - size) as i64;
-    slab::note_rounding(rounding(new.1) - rounding(old.1));
+    slab::note_rounding(rounding(new.1) - rounding(old_size));
     true
 }
 
@@ -795,7 +762,7 @@ pub(crate) unsafe fn resize(at: *mut u8, old: (usize, usize), new: (usize, usize
 /// to make room, as much of its memory as does not fit goes back to the system.
 fn give_run(run: Run) {
     let limit = limit_bytes();
-    let mut bytes = run.warm() as i64;
+    let bytes = run.warm() as i64;
     if !count_with_room(bytes, limit) {
         // Counted before it is there: others may give at the same moment.
         let mut counted = COUNTED.0.load(Relaxed);
@@ -810,15 +777,9 @@ fn give_run(run: Run) {
                 Err(now) => counted = now,
             }
         };
-        run.cut(room as usize);
-        bytes = run.warm() as i64;
-        uncount(room - bytes);
+        uncount(room - run.cut(room as usize) as i64);
     }
-    if !run.give() {
-        // The lock of its part is not to be had: its addresses stay taken.
-        uncount(bytes);
-        run.cut(0);
-    }
+    uncount(run.give() as i64);
 }
 
 /// [`count`], once what is the least use has made room, if need be.
@@ -1279,7 +1240,7 @@ pub(crate) mod tests {
             assert_eq!(block.made(), all, "pages made and not counted");
             // Grown where it is, it keeps what it had and counts the same.
             // SAFETY: the block just taken, of `SMALL` bytes.
-            assert!(unsafe { resize(at as *mut u8, (c, SMALL), (c, BIG)) });
+            assert!(unsafe { resize(at as *mut u8, SMALL, (c, BIG)) });
             assert_eq!(block.made(), all);
             give(at, BIG);
             assert_eq!(held_large(), all as u64);
@@ -1298,7 +1259,7 @@ pub(crate) mod tests {
                 let at = take(sizes[0]) as *mut u8;
                 let to = |old: usize, new: usize| {
                     // SAFETY: the block is the test's, of `old` bytes.
-                    unsafe { resize(at, (class(old), old), (class(new), new)) }
+                    unsafe { resize(at, old, (class(new), new)) }
                 };
                 for pair in sizes.windows(2) {
                     // SAFETY: as above, and then of as many as the new size.
