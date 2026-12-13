@@ -18,19 +18,13 @@ pub struct Hold;
 // large block starts at a multiple of 64, or of its alignment; a huge one at
 // the start of a reservation as aligned as asked.
 unsafe impl GlobalAlloc for Hold {
-    // Not `inline`: in another crate a thread-local of this one takes a call.
+    // Where a thread-local takes a call in a library and none in a program, it
+    // is to be compiled in the program. On Windows it is the other way round.
+    #[cfg_attr(not(windows), inline)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if exit::exiting() {
-            return exit::block(layout);
-        }
-        let size = layout.size();
-        if let Some(class) = plain(size, layout.align()) {
-            return slab::alloc(class, size);
-        }
-        match Class::of(size, layout.align()) {
-            Class::Slab(class) => slab::alloc(class, size),
-            Class::Large(class) => large::alloc(class, size, layout.align(), false),
-            Class::Huge => huge::alloc(size, layout.align()),
+        match plain(layout.size(), layout.align()) {
+            Some(class) if !exit::exiting() => slab::alloc(class, layout.size()),
+            _ => alloc_other(layout),
         }
     }
 
@@ -54,21 +48,14 @@ unsafe impl GlobalAlloc for Hold {
         }
     }
 
+    #[cfg_attr(not(windows), inline)]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if exit::exiting() {
-            return;
-        }
-        let size = layout.size();
         // SAFETY: by the caller, `ptr` came from `alloc` (or `realloc`) with
         // `layout`, and so from the module of its class; nothing uses it.
         unsafe {
-            if let Some(class) = plain(size, layout.align()) {
-                return slab::free(ptr, class, size);
-            }
-            match Class::of(size, layout.align()) {
-                Class::Slab(class) => slab::free(ptr, class, size),
-                Class::Large(class) => large::free(ptr, class, size),
-                Class::Huge => huge::free(ptr, size, layout.align()),
+            match plain(layout.size(), layout.align()) {
+                Some(class) if !exit::exiting() => slab::free(ptr, class, layout.size()),
+                _ => dealloc_other(ptr, layout),
             }
         }
     }
@@ -115,6 +102,41 @@ unsafe impl GlobalAlloc for Hold {
             }
         }
         moved
+    }
+}
+
+/// [`Hold::alloc`] of what is not plain. Apart, so that what is plain saves no
+/// register for it.
+#[inline(never)]
+fn alloc_other(layout: Layout) -> *mut u8 {
+    if exit::exiting() {
+        return exit::block(layout);
+    }
+    let size = layout.size();
+    match Class::of(size, layout.align()) {
+        Class::Slab(class) => slab::alloc(class, size),
+        Class::Large(class) => large::alloc(class, size, layout.align(), false),
+        Class::Huge => huge::alloc(size, layout.align()),
+    }
+}
+
+/// [`Hold::dealloc`] of what is not plain.
+///
+/// # Safety
+/// As `dealloc`.
+#[inline(never)]
+unsafe fn dealloc_other(ptr: *mut u8, layout: Layout) {
+    if exit::exiting() {
+        return;
+    }
+    let size = layout.size();
+    // SAFETY: by the caller.
+    unsafe {
+        match Class::of(size, layout.align()) {
+            Class::Slab(class) => slab::free(ptr, class, size),
+            Class::Large(class) => large::free(ptr, class, size),
+            Class::Huge => huge::free(ptr, size, layout.align()),
+        }
     }
 }
 
