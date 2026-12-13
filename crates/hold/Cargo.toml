@@ -10,19 +10,20 @@ publish.workspace = true
 repository.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# madvise for the free pages, sysconf for the machine's memory.
+# mmap and madvise, sysconf and the control group's files for the machine's memory.
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# VirtualAlloc for segments and reserved classes, GlobalMemoryStatusEx for the machine's memory.
+# VirtualAlloc, GlobalMemoryStatusEx for the machine's memory.
 windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 mimalloc = { workspace = true }
+loom = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
-# GetProcessMemoryInfo, for the memory the benchmark reports.
-windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus"] }
+# GetProcessMemoryInfo, for the memory the benchmark reports; a job, for a test with little memory.
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus"] }
 
 [[bench]]
 name = "compare"

@@ -18,7 +18,8 @@
 
 use crate::sync::{
     AtomicU64,
-    Ordering::{AcqRel, Acquire, Relaxed, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    fence,
 };
 
 /// The word: the state (2 bits), the first block of the list (16 bits: its
@@ -70,7 +71,9 @@ pub(crate) enum Given {
 pub(crate) struct Remote(AtomicU64);
 
 impl Remote {
+    // A page's is a zero of the system's: only `tests/loom.rs` makes one.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn new() -> Self {
         Self(AtomicU64::new(0))
     }
@@ -127,9 +130,8 @@ impl Remote {
         }
         let state = if listed { LISTED } else { FULL };
         let next = w.next_time().with(state, 0, live);
-        // `SeqCst`: see `mark`.
         self.0
-            .compare_exchange(w.0, next.0, SeqCst, Relaxed)
+            .compare_exchange(w.0, next.0, Release, Relaxed)
             .is_ok()
     }
 
@@ -150,7 +152,7 @@ impl Remote {
 
     /// Whether the page is listed now.
     pub(crate) fn is_listed(&self) -> bool {
-        Word(self.0.load(SeqCst)).state() == LISTED
+        Word(self.0.load(Relaxed)).state() == LISTED
     }
 
     /// The blocks out of a page that is nobody's; `None` of an owned one.
@@ -164,100 +166,22 @@ impl Remote {
 /// place, after that something was put there. Written only when clear: every
 /// thread reads this word.
 ///
-/// Each side writes and then reads what the other writes ([`prune`]), all in
-/// one order (`SeqCst`): either the mark is seen clear here and set again, or
-/// the thing is seen there.
+/// Each side writes, and after a full fence reads what the other writes
+/// ([`prune`]): either the mark is seen clear here and set again, or the thing
+/// is seen there.
 pub(crate) fn mark(sum: &AtomicU64, bit: u64) {
-    if sum.load(SeqCst) & bit == 0 {
-        sum.fetch_or(bit, SeqCst);
+    fence(SeqCst);
+    if sum.load(Relaxed) & bit == 0 {
+        sum.fetch_or(bit, Relaxed);
     }
 }
 
 /// Clears `bit` of `sum` after a look that found nothing in its place, unless
 /// something is `still` to be found there.
 pub(crate) fn prune(sum: &AtomicU64, bit: u64, still: impl Fn() -> bool) {
-    sum.fetch_and(!bit, SeqCst);
+    sum.fetch_and(!bit, Relaxed);
+    fence(SeqCst);
     if still() {
-        sum.fetch_or(bit, SeqCst);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A full page of `n` blocks, let go.
-    fn full(n: u32) -> Remote {
-        let r = Remote::new();
-        assert!(r.let_go(n, false));
-        r
-    }
-
-    fn give(r: &Remote, block: u32, mine: bool, enough: u32) -> (Given, u32) {
-        let link = std::cell::Cell::new(u32::MAX);
-        let given = r.give(block, || mine, || enough, |next| link.set(next));
-        (given, link.get())
-    }
-
-    /// Requirement: what comes back to an owned page waits for its owner, in
-    /// a list, last in first out.
-    #[test]
-    fn an_owned_page_gathers_what_comes_back() {
-        let r = Remote::new();
-        assert_eq!(r.collect(), None);
-        assert_eq!(give(&r, 5, true, 99), (Given::Left, 0));
-        assert_eq!(give(&r, 9, true, 99), (Given::Left, 5));
-        // Not let go over them.
-        assert!(!r.let_go(3, false));
-        assert_eq!(r.collect(), Some((9, 2)));
-        assert_eq!(r.collect(), None);
-    }
-
-    /// Requirement: a full page is taken on by its last owner at the first
-    /// block, by the others once enough are back, by anybody at the last.
-    #[test]
-    fn a_full_page_is_taken_on_when_it_is_worth_it() {
-        let r = full(10);
-        let taken = |live| Given::Taken {
-            live,
-            listed: false,
-        };
-        assert_eq!(give(&r, 1, false, 8), (Given::Left, 0));
-        assert_eq!(r.live(), Some(9));
-        assert_eq!(give(&r, 2, false, 8), (taken(8), 1));
-        assert_eq!(r.live(), None);
-
-        assert_eq!(give(&full(10), 1, true, 0), (taken(9), 0));
-        assert_eq!(give(&full(1), 1, false, 0), (taken(0), 0));
-    }
-
-    /// Requirement: a listed page is taken once, by who wants it, with the
-    /// blocks that came back to it; with the last one it is the giver's.
-    #[test]
-    fn a_listed_page_is_taken_once() {
-        let r = Remote::new();
-        assert!(r.let_go(3, true) && r.is_listed());
-        assert_eq!(give(&r, 4, true, 99), (Given::Left, 0));
-        assert_eq!(r.take(|| false), None);
-        assert_eq!(r.take(|| true), Some((4, 2)));
-        assert_eq!(r.take(|| true), None);
-
-        assert!(r.let_go(1, true));
-        let last = Given::Taken {
-            live: 0,
-            listed: true,
-        };
-        assert_eq!(give(&r, 7, false, 0), (last, 0));
-    }
-
-    /// Requirement: a mark stays while there is something to find.
-    #[test]
-    fn a_mark_goes_only_with_nothing_left() {
-        let sum = AtomicU64::new(0);
-        mark(&sum, 4);
-        prune(&sum, 4, || true);
-        assert_eq!(sum.load(Relaxed), 4);
-        prune(&sum, 4, || false);
-        assert_eq!(sum.load(Relaxed), 0);
+        sum.fetch_or(bit, Relaxed);
     }
 }

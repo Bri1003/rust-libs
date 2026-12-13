@@ -39,6 +39,7 @@
 //!
 //! `unsafe` stays inside the crate; the API is safe.
 
+mod barrier;
 mod bias;
 mod class;
 mod decay;

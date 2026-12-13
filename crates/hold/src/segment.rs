@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{
     AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use crate::class;
@@ -253,7 +253,7 @@ impl Place {
 
     fn put_back(&self) {
         let warm = self.page().made.load(Relaxed) != 0;
-        self.segment.free.fetch_or(1 << self.i, SeqCst);
+        self.segment.free.fetch_or(1 << self.i, Release);
         let (group, bit) = self.pool.sum(self.segment);
         mark(&group.free, bit);
         if warm {
@@ -264,7 +264,7 @@ impl Place {
     /// Lists the page, the caller's and with `live` blocks out, for who needs
     /// its class; false if blocks came back meanwhile.
     pub(crate) fn list(&self, class: usize, live: u32) -> bool {
-        self.segment.listed.fetch_or(1 << self.i, SeqCst);
+        self.segment.listed.fetch_or(1 << self.i, Relaxed);
         if !self.page().remote.let_go(live, true) {
             return false;
         }
@@ -364,7 +364,7 @@ impl Pool {
                 })
             },
             |segment| {
-                bits(segment.listed.load(SeqCst))
+                bits(segment.listed.load(Relaxed))
                     .map(|i| segment.page(i))
                     .any(|p| p.remote.is_listed() && of_class(p))
             },
@@ -389,7 +389,7 @@ impl Pool {
         if let Some(place) = self.search(
             |group| &group.warm,
             |segment| Some(here(segment, segment.claim(&segment.warm)?)),
-            |segment| segment.free.load(SeqCst) & segment.warm.load(SeqCst) != 0,
+            |segment| segment.free.load(Relaxed) & segment.warm.load(Relaxed) != 0,
         ) {
             return Some(place);
         }
@@ -400,7 +400,7 @@ impl Pool {
             segment.home.store(0, Relaxed);
             *home = 0;
         }
-        let left = |segment: &Segment| segment.free.load(SeqCst) != 0;
+        let left = |segment: &Segment| segment.free.load(Relaxed) != 0;
         let mine = |segment: &'static Segment| {
             let free = segment.home.compare_exchange(0, heap, AcqRel, Relaxed);
             let found = free.is_ok().then(|| segment.claim(&segment.free))?;
@@ -552,7 +552,7 @@ impl Pool {
                     }
                 }
                 prune(&group.warm, 1 << s, || {
-                    segment.free.load(SeqCst) & segment.warm.load(SeqCst) != 0
+                    segment.free.load(Relaxed) & segment.warm.load(Relaxed) != 0
                 });
             }
         }
@@ -634,17 +634,17 @@ impl Pool {
     pub(crate) fn agrees(&'static self) -> bool {
         self.segments(0).all(|(n, segment)| {
             let group = &self.groups()[n / 64];
-            let says = |sum: &AtomicU64| sum.load(SeqCst) & 1 << (n % 64) != 0;
-            let free = segment.free.load(SeqCst);
+            let says = |sum: &AtomicU64| sum.load(Relaxed) & 1 << (n % 64) != 0;
+            let free = segment.free.load(Relaxed);
             let listed = (1..SEGMENT / self.page).all(|i| {
                 let p = segment.page(i);
                 let class = usize::from(p.class.load(Relaxed));
                 !p.remote.is_listed()
-                    || segment.listed.load(SeqCst) & 1 << i != 0
+                    || segment.listed.load(Relaxed) & 1 << i != 0
                         && says(&group.listed[class - self.first])
             });
             (free == 0 || says(&group.free))
-                && (free & segment.warm.load(SeqCst) == 0 || says(&group.warm))
+                && (free & segment.warm.load(Relaxed) == 0 || says(&group.warm))
                 && listed
         })
     }
@@ -658,10 +658,13 @@ mod tests {
     /// twice, also with threads asking at the same moment.
     #[test]
     fn a_segments_addresses_are_one_threads() {
-        let asked = if cfg!(miri) { 2 } else { 40 };
+        let asked = if cfg!(miri) { 2 } else { 1000 };
+        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
         let threads: Vec<_> = (0..4)
             .map(|_| {
+                let start = start.clone();
                 std::thread::spawn(move || -> Vec<usize> {
+                    start.wait();
                     (0..asked).map(|_| space().expect("room")).collect()
                 })
             })

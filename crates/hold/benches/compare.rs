@@ -6,12 +6,13 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::sync_channel;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 13] = [
+const CASES: [&str; 20] = [
     "small-pair",
     "small-churn",
     "medium-churn",
@@ -25,6 +26,13 @@ const CASES: [&str; 13] = [
     "thread-turnover",
     "realloc-grow",
     "burst",
+    "mt-burst",
+    "mt-large-pair",
+    "mt-large-churn",
+    "cross-large",
+    "arrays",
+    "tail-phases",
+    "tail-event",
 ];
 
 #[derive(Clone, Copy)]
@@ -105,6 +113,27 @@ fn churn<A: GlobalAlloc>(
         give(a, set[i]);
         set[i] = take(a, rng.size(lo, hi));
     }
+}
+
+/// `f` on every thread, each told its number.
+fn on_all(threads: usize, f: impl Fn(usize) + Sync) {
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            let f = &f;
+            s.spawn(move || f(t));
+        }
+    });
+}
+
+/// The longest take or give so far, in nanoseconds: of the cases that time
+/// each of them.
+static WORST: AtomicU64 = AtomicU64::new(0);
+
+fn timed<R>(f: impl FnOnce() -> R) -> R {
+    let start = Instant::now();
+    let out = f();
+    WORST.fetch_max(start.elapsed().as_nanos() as u64, Relaxed);
+    out
 }
 
 /// Runs the case and says how many operations it did.
@@ -295,6 +324,130 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             }
             rounds * 5000
         }
+        "mt-burst" => {
+            // Every thread fills pages and empties them again.
+            on_all(threads, |_| {
+                let mut set = Vec::with_capacity(1000);
+                for _ in 0..1000 {
+                    set.extend((0..1000).map(|_| take(a, 3000)));
+                    set.drain(..).for_each(|b| give(a, b));
+                }
+            });
+            1_000_000 * threads
+        }
+        "mt-large-pair" => {
+            on_all(threads, |_| {
+                for _ in 0..100_000 {
+                    // SAFETY: a non-zero size; the block is given back once.
+                    unsafe {
+                        let at = black_box(a.alloc(layout(1 << 20)));
+                        assert!(!at.is_null());
+                        at.write(1);
+                        a.dealloc(at, layout(1 << 20));
+                    }
+                }
+            });
+            100_000 * threads
+        }
+        "mt-large-churn" => {
+            on_all(threads, |t| {
+                let mut rng = Rng(t as u64 * 7919 + 1);
+                let mut set = vec![NONE; 4];
+                churn(a, &mut set, 50_000, 64 << 10, 2 << 20, &mut rng);
+                set.into_iter().for_each(|b| give(a, b));
+            });
+            50_000 * threads
+        }
+        "cross-large" => {
+            // A thread fills blocks, another gives them back.
+            let n = 20_000;
+            let (tx, rx) = sync_channel::<Block>(8);
+            std::thread::scope(|s| {
+                s.spawn(|| rx.into_iter().for_each(|b| give(a, b)));
+                for _ in 0..n {
+                    tx.send(take(a, 1 << 20)).unwrap();
+                }
+                drop(tx);
+            });
+            n
+        }
+        "arrays" => {
+            // Reads of the same index of 32 arrays, one after the other, all
+            // of them in the second cache: what each read costs is up to where
+            // the arrays begin.
+            let arrays: Vec<Block> = (0..32).map(|_| take(a, 300 << 10)).collect();
+            for b in &arrays {
+                // SAFETY: the block has `b.size` bytes.
+                unsafe { (b.at as *mut u8).write_bytes(1, b.size) };
+            }
+            let words = (16 << 10) / 8;
+            let rounds = 2000;
+            let mut sum = 0u64;
+            for _ in 0..rounds {
+                for i in 0..words {
+                    for b in &arrays {
+                        // SAFETY: inside the block, whose bytes have all been
+                        // given a value.
+                        sum = sum.wrapping_add(unsafe { (b.at as *const u64).add(i).read() });
+                    }
+                }
+            }
+            black_box(sum);
+            arrays.into_iter().for_each(|b| give(a, b));
+            rounds * words * 32
+        }
+        "tail-phases" => {
+            // Phases that take turns, each with 100 MiB of blocks of its own
+            // sizes.
+            let mut ops = 0;
+            for phase in 0..24 {
+                let lo = (64 << 10) << (phase % 3);
+                let mut set = Vec::new();
+                let mut total = 0;
+                while total < 100 << 20 {
+                    set.push(NONE);
+                    total += rng.size(lo, lo * 16);
+                }
+                for _ in 0..20_000 {
+                    let i = rng.next() % set.len();
+                    let size = rng.size(lo, lo * 16);
+                    timed(|| give(a, set[i]));
+                    // SAFETY: a non-zero size.
+                    let at = timed(|| unsafe { a.alloc(layout(size)) });
+                    assert!(!at.is_null());
+                    // SAFETY: the block has `size` bytes.
+                    unsafe { touch(at, 0, size) };
+                    let at = at as usize;
+                    set[i] = Block { at, size };
+                    ops += 1;
+                }
+                set.into_iter().for_each(|b| timed(|| give(a, b)));
+            }
+            ops
+        }
+        "tail-event" => {
+            // 600 MB of small blocks of something that is over, then light
+            // work while their memory goes back to the system.
+            hold::set_decay(Duration::from_millis(300));
+            let event: Vec<Block> = (0..600_000).map(|_| take(a, 1000)).collect();
+            event.into_iter().for_each(|b| give(a, b));
+            let mut set = vec![NONE; 3000];
+            let start = Instant::now();
+            let mut ops = 0;
+            while start.elapsed() < Duration::from_secs(4) {
+                let i = rng.next() % set.len();
+                let size = rng.size(16, 64 << 10);
+                timed(|| give(a, set[i]));
+                // SAFETY: a non-zero size.
+                let at = timed(|| unsafe { a.alloc(layout(size)) });
+                assert!(!at.is_null());
+                let at = at as usize;
+                set[i] = Block { at, size };
+                ops += 1;
+            }
+            set.into_iter().for_each(|b| give(a, b));
+            ops
+        }
         _ => panic!("no case {case}"),
     }
 }
@@ -343,7 +496,7 @@ fn child(allocator: &str, case: &str) {
     };
     let ns = start.elapsed().as_secs_f64() * 1e9 / ops as f64;
     let (peak, kept) = memory();
-    println!("{ns} {peak} {kept}");
+    println!("{ns} {peak} {kept} {}", WORST.load(Relaxed) / 1000);
 }
 
 fn main() {
@@ -361,8 +514,8 @@ fn main() {
         .unwrap_or(3);
     let exe = std::env::current_exe().unwrap();
     println!(
-        "{:16} {:9} {:>10} {:>9} {:>9}",
-        "case", "allocator", "ns/op", "peak MiB", "kept MiB"
+        "{:16} {:9} {:>10} {:>9} {:>9} {:>9}",
+        "case", "allocator", "ns/op", "peak MiB", "kept MiB", "worst us"
     );
     for case in CASES {
         if !args.is_empty() && !args.iter().any(|f| case.contains(f.as_str())) {
@@ -383,13 +536,16 @@ fn main() {
                     .split_whitespace()
                     .map(|x| x.parse().unwrap())
                     .collect();
-                results[i].push((v[0], v[1], v[2]));
+                results[i].push((v[0], v[1], v[2], v[3]));
             }
         }
         for (allocator, mut r) in ALLOCATORS.iter().zip(results) {
             r.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (ns, peak, kept) = r[r.len() / 2];
-            println!("{case:16} {allocator:9} {ns:10.1} {peak:9} {kept:9}");
+            let (ns, peak, kept, _) = r[r.len() / 2];
+            // The longest of a run says less than the rest: its median too.
+            r.sort_by(|a, b| a.3.total_cmp(&b.3));
+            let worst = r[r.len() / 2].3;
+            println!("{case:16} {allocator:9} {ns:10.1} {peak:9} {kept:9} {worst:9}");
         }
     }
 }

@@ -12,6 +12,7 @@ repository = "https://github.com/Bri1003/rust-libs"
 
 [workspace.dependencies]
 mimalloc = "0.1"
+loom = "0.7"
 libc = { version = "0.2.191", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false }
 fast-bcpack = "=0.2.0"

@@ -38,6 +38,7 @@ fn blocks_are_held_and_taken_again() {
     a_full_page_comes_back_with_room();
     a_page_with_room_is_found();
     free_pages_go_back_to_the_system();
+    a_step_goes_a_piece_at_a_time();
     an_ended_thread_leaves_its_segment();
     against_the_reference();
     many_threads_against_the_reference();
@@ -45,9 +46,38 @@ fn blocks_are_held_and_taken_again() {
     the_limit_and_the_decay_follow_the_machine_and_the_ticks();
 }
 
+/// The allocator gives back by itself a piece at a time, so no thread stops
+/// for as long as the whole of it takes: however much there is, what is held
+/// goes down by little at each slow path.
+fn a_step_goes_a_piece_at_a_time() {
+    set_decay(Duration::MAX);
+    release();
+    set_hold_limit(64 << 20);
+    let small: Vec<Vec<u8>> = (0..64 << 10).map(|_| vec![1u8; 1000]).collect();
+    let large: Vec<Vec<u8>> = (0..16).map(|_| vec![1u8; 3 << 20]).collect();
+    drop((small, large));
+    let before = held();
+    assert!(before >= 100 << 20);
+    set_decay(Duration::from_millis(1));
+    let mut last = before;
+    let mut most = 0;
+    assert!(
+        go_on_until(|| {
+            let now = held();
+            most = most.max(last.saturating_sub(now));
+            last = now;
+            now < before / 4
+        }),
+        "{last} of {before} bytes still held"
+    );
+    assert!(most <= 1 << 20, "{most} bytes given back at once");
+    set_hold_limit(0);
+    set_decay(Duration::from_secs(10));
+}
+
 /// Takes and gives nothing but slow paths until `done`: a step of decay goes
 /// on there, a piece at a time.
-fn go_on_until(done: impl Fn() -> bool) -> bool {
+fn go_on_until(mut done: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while !done() {
         if start.elapsed() > Duration::from_secs(10) {

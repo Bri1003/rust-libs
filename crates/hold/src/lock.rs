@@ -279,4 +279,35 @@ mod tests {
         }
         assert_eq!(*lock(&M).unwrap(), if cfg!(miri) { 160 } else { 160_000 });
     }
+
+    #[test]
+    #[cfg(any(windows, miri))]
+    fn an_owner_that_never_comes_out_is_not_waited_for_for_ever() {
+        use crate::bias::Biased;
+        use std::sync::mpsc::channel;
+
+        static B: Biased<u32> = Biased::new(0);
+        let (inside, in_it) = channel();
+        let (go, gone) = channel::<()>();
+        let owner = std::thread::spawn(move || {
+            // SAFETY: the one owner.
+            unsafe {
+                B.own(|_| {
+                    inside.send(()).unwrap();
+                    gone.recv().unwrap();
+                })
+            }
+        });
+        in_it.recv().unwrap();
+        let first = Instant::now();
+        assert!(B.remote(|v| *v).is_none());
+        assert!(first.elapsed() >= STALL);
+        // Known to be stuck: no second wait.
+        let second = Instant::now();
+        assert!(B.remote(|v| *v).is_none());
+        assert!(second.elapsed() < STALL / 2);
+        go.send(()).unwrap();
+        owner.join().unwrap();
+        assert_eq!(B.remote(|v| *v), Some(0));
+    }
 }
