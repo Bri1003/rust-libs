@@ -151,19 +151,23 @@ mod barrier {
     #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
     pub(super) fn available() -> bool {
         use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-        const REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
         static STATE: AtomicU8 = AtomicU8::new(0);
         match STATE.load(Relaxed) {
             0 => {
-                // SAFETY: registers the process for the expedited barrier.
-                let ok =
-                    unsafe { libc::syscall(libc::SYS_membarrier, REGISTER_PRIVATE_EXPEDITED, 0) }
-                        == 0;
+                let ok = register();
                 STATE.store(if ok { 1 } else { 2 }, Relaxed);
                 ok
             }
             state => state == 1,
         }
+    }
+
+    /// Registers the process for the expedited barrier.
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+    fn register() -> bool {
+        const REGISTER_PRIVATE_EXPEDITED: libc::c_int = 1 << 4;
+        // SAFETY: it changes nothing but what the kernel notes of the process.
+        unsafe { libc::syscall(libc::SYS_membarrier, REGISTER_PRIVATE_EXPEDITED, 0) == 0 }
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
@@ -176,9 +180,10 @@ mod barrier {
         }
         // SAFETY: a barrier on the process's threads, registered before any
         // owner went without the mutex (`available`).
-        let failed = unsafe { libc::syscall(libc::SYS_membarrier, PRIVATE_EXPEDITED, 0) };
-        // Without the barrier the owner may be in unseen: nothing is safe.
-        if failed != 0 {
+        let done = || unsafe { libc::syscall(libc::SYS_membarrier, PRIVATE_EXPEDITED, 0) == 0 };
+        // The child of a `fork` may have to register again. Without the
+        // barrier the owner may be in unseen: nothing is safe.
+        if !(done() || register() && done()) {
             std::process::abort();
         }
     }

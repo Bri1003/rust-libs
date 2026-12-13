@@ -5,9 +5,9 @@
 //! does not move; the ones held free stay under the limit, are counted in
 //! `held` and go back to the system on `release`.
 //!
-//! Small blocks, in pages: taken again on the thread that freed them,
+//! Smaller blocks, in pages: taken again on the thread that freed them,
 //! carved one after the other from a page, sent back to the page's owner
-//! when another thread frees them, and handed with its segment to the next
+//! when another thread frees them, and left with their page to the next
 //! thread when their owner ends.
 //!
 //! And against a safe reference: long runs of takes, grows, shrinks and
@@ -17,13 +17,12 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
-
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hold::{
-    DECAY_TICKS, HOLD_FLOOR, HOLD_LIMIT, Hold, STOPPED_PERIODS, advance_ticks, decay, flush_thread,
-    held, held_large, hold_limit, misses, release, rounding, set_decay, set_hold_limit, tick,
-    walks,
+    DECAY_TICKS, HOLD_FLOOR, HOLD_LIMIT, Hold, PAGE, STOPPED_PERIODS, advance_ticks, decay,
+    flush_thread, held, held_large, hold_limit, misses, release, rounding, set_decay,
+    set_hold_limit, tick,
 };
 
 #[global_allocator]
@@ -36,31 +35,28 @@ fn blocks_are_held_and_taken_again() {
     a_thread_takes_from_the_other_parts();
     small_blocks_in_pages();
     a_freed_block_goes_back_to_its_owner();
-    a_full_page_comes_back_by_the_delayed_list();
+    a_full_page_comes_back_with_room();
+    a_page_with_room_is_found();
     free_pages_go_back_to_the_system();
     an_ended_thread_leaves_its_segment();
     against_the_reference();
     many_threads_against_the_reference();
-    growing_does_not_walk_the_world();
     // Last: once ticks are reported the clock is not looked at.
     the_limit_and_the_decay_follow_the_machine_and_the_ticks();
 }
 
-/// A heap that grows by many pages does not walk every segment for each
-/// new page. A walk that finds a page (left free or orphaned by the parts
-/// of this test before: how many depends on their timing) pays for what it
-/// touches; a walk that finds nothing stops the next ones. So the walks
-/// that find nothing stay at most two however many pages are made, and the
-/// count does not depend on what the parts before left. Without the hints
-/// each of the 200 pages would walk, most finding nothing.
-fn growing_does_not_walk_the_world() {
-    // 1040 bytes a block, 63 a page.
-    let first: Vec<Vec<u8>> = (0..50 * 63).map(|_| vec![1u8; 1000]).collect();
-    let (_, empty, _) = walks();
-    let more: Vec<Vec<u8>> = (0..200 * 63).map(|_| vec![2u8; 1000]).collect();
-    let wasted = walks().1 - empty;
-    assert!(wasted <= 2, "{wasted} walks found nothing in 200 new pages");
-    drop((first, more));
+/// Takes and gives nothing but slow paths until `done`: a step of decay goes
+/// on there, a piece at a time.
+fn go_on_until(done: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while !done() {
+        if start.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        tick();
+        std::thread::yield_now();
+    }
+    true
 }
 
 /// The limit is within its bounds; the decay, once the caller reports its
@@ -85,8 +81,10 @@ fn the_limit_and_the_decay_follow_the_machine_and_the_ticks() {
     // The last tick of the period: owed, and run by the next slow path.
     advance_ticks(1);
     assert_eq!(held_large(), three, "the tick paid for the decay");
-    tick();
-    assert_eq!(held_large(), 0, "the owed decay did not run");
+    assert!(
+        go_on_until(|| held_large() == 0),
+        "the owed decay did not run"
+    );
     // The clock no longer counts while ticks come: a period of the clock
     // shorter than the loop, fewer ticks than a period of ticks, nothing.
     drop((0..3).map(|_| vec![1u8; 192 << 10]).collect::<Vec<_>>());
@@ -105,10 +103,10 @@ fn the_limit_and_the_decay_follow_the_machine_and_the_ticks() {
     // clock decays again (the first look may only start it).
     set_decay(Duration::from_millis(10));
     std::thread::sleep(Duration::from_millis(10 * STOPPED_PERIODS + 20));
-    tick();
-    std::thread::sleep(Duration::from_millis(20));
-    tick();
-    assert_eq!(held_large(), 0, "a stopped clock kept its blocks");
+    assert!(
+        go_on_until(|| held_large() == 0),
+        "a stopped clock kept its blocks"
+    );
     // Any count of ticks is taken, however large.
     advance_ticks(1);
     advance_ticks(u64::MAX);
@@ -223,8 +221,8 @@ fn large_blocks() {
     // them; two taken and freed again leave one never needed, which the
     // next decay gives back; the one after, the other two.
     decay();
-    // The class of 192 KiB: 192 KiB and the classes' slack.
-    let class = |n: u64| n * ((192 << 10) + 64);
+    // 192 KiB, which start inside a page: one page more.
+    let class = |n: u64| n * (196 << 10);
     drop((0..3).map(|_| vec![1u8; 192 << 10]).collect::<Vec<_>>());
     assert_eq!(held_large(), class(3));
     decay();
@@ -243,12 +241,13 @@ fn large_blocks() {
     // class run them, and the three blocks nobody takes go.
     drop((0..3).map(|_| vec![1u8; 192 << 10]).collect::<Vec<_>>());
     set_decay(Duration::ZERO);
-    for _ in 0..1000 {
+    let start = Instant::now();
+    while held_large() > 112 << 10 && start.elapsed() < Duration::from_secs(10) {
         drop(vec![0u8; 100_000]);
     }
     set_decay(Duration::MAX);
     assert!(
-        held_large() <= (112 << 10) + 64,
+        held_large() <= 112 << 10,
         "held {} after the decays",
         held_large()
     );
@@ -256,17 +255,12 @@ fn large_blocks() {
     set_decay(Duration::from_secs(10));
 }
 
-/// What the classes add to the live blocks is counted (`rounding`): a
-/// block of 1.1 MiB lives in a class of 1.25 MiB, or, where the large
-/// blocks are made to their size (Windows), in its pages. And a large take
-/// that recurs is served from what is held: no miss.
+/// What the live blocks have past what was asked for is counted
+/// (`rounding`): the pages of a block of 1.1 MiB. And a large take that
+/// recurs is served from what is held: no miss.
 fn rounding_and_misses() {
     let size: usize = 1_153_434;
-    let expected: i64 = if cfg!(windows) {
-        size.next_multiple_of(4096) as i64 - size as i64
-    } else {
-        (1_310_720 + 64) - size as i64
-    };
+    let expected = size.next_multiple_of(4096) as i64 - size as i64;
     let before = rounding() as i64;
     let v = vec![0u8; size];
     let added = rounding() as i64 - before;
@@ -360,22 +354,48 @@ fn a_freed_block_goes_back_to_its_owner() {
     assert!(back, "the freed block never came back to its owner");
 }
 
-fn a_full_page_comes_back_by_the_delayed_list() {
-    // Three pages and more of the class of 2048 (2000 bytes):
-    // the first page is full, marked delayed, in the class's full list.
+fn a_full_page_comes_back_with_room() {
+    // Three pages and more of the class of 2048 (2000 bytes): the first page
+    // is full, and nobody's.
     let mut kept: Vec<Vec<u8>> = (0..100).map(|_| vec![5u8; 2000]).collect();
-    let x = kept.swap_remove(0);
-    let at = x.as_ptr() as usize;
-    std::thread::spawn(move || drop(x)).join().unwrap();
-    // The page with room runs dry within a page of takes; then the owner
-    // reads its delayed list, and the full page has room again.
+    // An eighth of its blocks and more come back.
+    let some: Vec<Vec<u8>> = kept.drain(..8).collect();
+    let at: Vec<usize> = some.iter().map(|v| v.as_ptr() as usize).collect();
+    std::thread::spawn(move || drop(some)).join().unwrap();
+    // The page with room runs dry within a page of takes; then the other is
+    // found.
     let mut back = false;
     for _ in 0..2 * (64 << 10) / 2064 {
         let v = vec![0u8; 2000];
-        back |= v.as_ptr() as usize == at;
+        back |= at.contains(&(v.as_ptr() as usize));
         kept.push(v);
     }
     assert!(back, "the full page never came back");
+}
+
+/// The page of an ended thread serves the next that takes its class, though
+/// its blocks are still out; so does a free page of a live thread's segment.
+/// Neither makes a page.
+fn a_page_with_room_is_found() {
+    // The class of 1552 (1500 bytes), which nothing else here takes: ten
+    // blocks of a page of 42.
+    let out: Vec<Vec<u8>> = std::thread::spawn(|| (0..10).map(|_| vec![4u8; 1500]).collect())
+        .join()
+        .unwrap();
+    let page = |v: &Vec<u8>| v.as_ptr() as usize & !(PAGE - 1);
+    let made = misses().1;
+    let next = std::thread::spawn(|| vec![5u8; 1500]).join().unwrap();
+    assert_eq!(misses().1, made, "a page was made though one had room");
+    assert_eq!(page(&next), page(&out[0]), "another page was used");
+    drop(out);
+
+    // Two pages of the class of 3584, the first emptied by its owner, which
+    // goes on living.
+    let mut mine: Vec<Vec<u8>> = (0..2 * 18).map(|_| vec![1u8; 3500]).collect();
+    mine.drain(..18);
+    let made = misses().1;
+    drop(std::thread::spawn(|| vec![5u8; 2400]).join().unwrap());
+    assert_eq!(misses().1, made, "a page was made though one was free");
 }
 
 /// Resident bytes of the process (Linux), `None` elsewhere.

@@ -1,0 +1,234 @@
+//! Memory from the system: address space reserved, memory made in it, taken
+//! back and the whole given up. Nothing here goes by a heap of the process,
+//! whose locks a thread ended where it is would leave taken.
+
+/// The page the memory is counted and made by.
+pub(crate) const PAGE: usize = 4 << 10;
+
+/// Every reservation starts at a multiple of this and is as long as one, and
+/// so is the memory taken back: the granularity of Windows, and at least a
+/// page of every other system.
+pub(crate) const GRAIN: usize = 64 << 10;
+
+pub(crate) use imp::{commit, decommit, release, reserve};
+
+#[cfg(all(windows, not(miri)))]
+mod imp {
+    use super::GRAIN;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
+        PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    /// Address space of `bytes` at a multiple of `align`, zeroed where it is
+    /// made ([`commit`]); null if there is none.
+    pub(crate) fn reserve(bytes: usize, align: usize) -> *mut u8 {
+        let room = if align > GRAIN { align } else { 0 };
+        let Some(bytes) = bytes.checked_add(room) else {
+            return std::ptr::null_mut();
+        };
+        // SAFETY: fresh address space, nothing of the process is touched.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_READWRITE) };
+        at.cast::<u8>()
+            .map_addr(|a| a.next_multiple_of(align.max(1)))
+    }
+
+    /// Makes the memory of `at .. at + bytes`; what is made already stays as
+    /// it is. False if the system has none.
+    ///
+    /// # Safety
+    /// The range is inside a reservation.
+    pub(crate) unsafe fn commit(at: *mut u8, bytes: usize) -> bool {
+        // SAFETY: by the caller.
+        !unsafe { VirtualAlloc(at.cast(), bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+    }
+
+    /// Takes the memory back, the addresses kept; false if the system cannot.
+    ///
+    /// # Safety
+    /// The range is inside a reservation, of whole [`GRAIN`]s, and nothing in
+    /// it is used any more.
+    pub(crate) unsafe fn decommit(at: *mut u8, bytes: usize) -> bool {
+        // SAFETY: by the caller.
+        unsafe { VirtualFree(at.cast(), bytes, MEM_DECOMMIT) != 0 }
+    }
+
+    /// Gives a reservation up, with its memory.
+    ///
+    /// # Safety
+    /// `at` came from [`reserve`] with these numbers, and nothing uses it.
+    pub(crate) unsafe fn release(at: *mut u8, _bytes: usize, align: usize) {
+        let mut base = at.cast();
+        if align > GRAIN {
+            // Aligned inside a wider reservation: the system knows its start.
+            // SAFETY: a struct of integers and pointers, filled by the call.
+            unsafe {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if VirtualQuery(base, &raw mut info, size_of_val(&info)) != 0 {
+                    base = info.AllocationBase;
+                }
+            }
+        }
+        // SAFETY: by the caller.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(all(unix, not(miri)))]
+mod imp {
+    use super::GRAIN;
+
+    fn map(bytes: usize) -> *mut u8 {
+        // SAFETY: a new mapping, nothing of the process is touched.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            std::ptr::null_mut()
+        } else {
+            at.cast()
+        }
+    }
+
+    /// Address space of `bytes` at a multiple of `align`, zeroed, whose
+    /// memory the system makes as it is touched; null if there is none.
+    pub(crate) fn reserve(bytes: usize, align: usize) -> *mut u8 {
+        let align = align.max(GRAIN);
+        let Some(bytes) = bytes.checked_next_multiple_of(GRAIN) else {
+            return std::ptr::null_mut();
+        };
+        let at = map(bytes);
+        if at.is_null() || at.addr().is_multiple_of(align) {
+            return at;
+        }
+        // Not aligned by luck: a wider one, its ends given back.
+        // SAFETY: the mapping just made; then the parts of the wider one
+        // before and after what is handed out.
+        unsafe {
+            libc::munmap(at.cast(), bytes);
+            let Some(wide) = bytes.checked_add(align) else {
+                return std::ptr::null_mut();
+            };
+            let at = map(wide);
+            if at.is_null() {
+                return at;
+            }
+            let before = at.addr().next_multiple_of(align) - at.addr();
+            let start = at.add(before);
+            if before > 0 {
+                libc::munmap(at.cast(), before);
+            }
+            if before < align {
+                libc::munmap(start.add(bytes).cast(), align - before);
+            }
+            start
+        }
+    }
+
+    /// The system makes memory as it is touched: nothing to do.
+    ///
+    /// # Safety
+    /// None of its own: as on Windows.
+    pub(crate) unsafe fn commit(_at: *mut u8, _bytes: usize) -> bool {
+        true
+    }
+
+    /// Takes the memory back, the addresses kept; false if the system cannot.
+    ///
+    /// # Safety
+    /// The range is inside a reservation, of whole [`GRAIN`]s, and nothing in
+    /// it is used any more.
+    pub(crate) unsafe fn decommit(at: *mut u8, bytes: usize) -> bool {
+        // Linux frees at once; the others take the pages when they need them.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let advice = libc::MADV_DONTNEED;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let advice = libc::MADV_FREE;
+        // SAFETY: by the caller.
+        unsafe { libc::madvise(at.cast(), bytes, advice) == 0 }
+    }
+
+    /// Gives a reservation up, with its memory.
+    ///
+    /// # Safety
+    /// `at` came from [`reserve`] with these numbers, and nothing uses it.
+    pub(crate) unsafe fn release(at: *mut u8, bytes: usize, _align: usize) {
+        // SAFETY: by the caller.
+        unsafe { libc::munmap(at.cast(), bytes.next_multiple_of(GRAIN)) };
+    }
+}
+
+// Miri, and the systems with neither: the system's allocator, which cannot
+// take back a part.
+#[cfg(any(miri, not(any(windows, unix))))]
+mod imp {
+    use super::GRAIN;
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    fn layout(bytes: usize, align: usize) -> Option<Layout> {
+        Layout::from_size_align(bytes, align.max(GRAIN)).ok()
+    }
+
+    /// `bytes` zeroed at a multiple of `align`; null if there are none.
+    pub(crate) fn reserve(bytes: usize, align: usize) -> *mut u8 {
+        // SAFETY: nobody reserves nothing.
+        layout(bytes, align).map_or(std::ptr::null_mut(), |l| unsafe { System.alloc_zeroed(l) })
+    }
+
+    /// # Safety
+    /// None of its own: as on Windows.
+    pub(crate) unsafe fn commit(_at: *mut u8, _bytes: usize) -> bool {
+        true
+    }
+
+    /// # Safety
+    /// None of its own: as on Windows.
+    pub(crate) unsafe fn decommit(_at: *mut u8, _bytes: usize) -> bool {
+        false
+    }
+
+    /// # Safety
+    /// `at` came from [`reserve`] with these numbers, and nothing uses it.
+    pub(crate) unsafe fn release(at: *mut u8, bytes: usize, align: usize) {
+        if let Some(l) = layout(bytes, align) {
+            // SAFETY: by the caller, the layout `reserve` asked for.
+            unsafe { System.dealloc(at, l) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requirement: what is reserved is aligned as asked, zeroed and good to
+    /// write to its last byte, also past the alignment of the system.
+    #[test]
+    fn a_reservation_is_aligned_zeroed_and_writable() {
+        for align in [GRAIN, 4 * GRAIN, 4 << 20] {
+            for bytes in [GRAIN, 3 * GRAIN] {
+                let at = reserve(bytes, align);
+                assert!(!at.is_null() && at.addr().is_multiple_of(align));
+                // SAFETY: the range just reserved, used only here.
+                unsafe {
+                    assert!(commit(at, bytes));
+                    assert_eq!((at.read(), at.add(bytes - 1).read()), (0, 0));
+                    at.write(1);
+                    at.add(bytes - 1).write(1);
+                    if decommit(at, bytes) {
+                        assert!(commit(at, bytes));
+                        at.write(2);
+                    }
+                    release(at, bytes, align);
+                }
+            }
+        }
+    }
+}
