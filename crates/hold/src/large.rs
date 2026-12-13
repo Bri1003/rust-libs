@@ -541,7 +541,11 @@ pub(crate) fn leave_cache() {
             unsafe { cache.lists.own(|_| cache.settle()) };
             give_shared(block, class);
         }
-        caches.fetch_and(!(1 << i), Relaxed);
+        // Not if another stayed in there: the mark is how what is left is found.
+        // SAFETY: as above.
+        if unsafe { cache.lists.own(|lists| lists[class].len == 0) } == Some(true) {
+            caches.fetch_and(!(1 << i), Relaxed);
+        }
     }
     // SAFETY: as above.
     unsafe { cache.lists.own(|_| cache.settle()) };
@@ -725,7 +729,7 @@ fn count_with_room(bytes: i64, limit: i64) -> bool {
         return true;
     }
     if decay::credit_is_due() {
-        settle_caches(limit - bytes);
+        settle_caches();
         if count() {
             return true;
         }
@@ -738,14 +742,11 @@ fn count_with_room(bytes: i64, limit: i64) -> bool {
     count()
 }
 
-/// The caches give up the credit they do not use, until no more than `enough`
-/// bytes are counted: it may be of threads that wait.
+/// The caches give up the credit they do not use: it may be of threads that
+/// wait. All of them, also if less would do now: the next time is far.
 #[cold]
-fn settle_caches(enough: i64) {
+fn settle_caches() {
     for cache in &CACHE {
-        if COUNTED.0.load(Relaxed) <= enough {
-            return;
-        }
         if cache.credit.load(Relaxed) != cache.bytes.load(Relaxed) {
             // Skipped this time if its thread is in it.
             cache.lists.try_remote(|_| cache.settle());
@@ -1071,6 +1072,43 @@ mod tests {
             }
             thread.join().unwrap();
         }
+    }
+
+    /// Requirement: a block that a thread could not take out of its cache at its
+    /// end, with another in there for long, is still found.
+    #[test]
+    #[cfg(not(miri))]
+    fn a_block_left_in_a_cache_is_found() {
+        const SIZE: usize = 3_000_000;
+        // Not the first one free, which the threads of other tests go to.
+        const LAST: &Cache = &CACHE[CACHES - 1];
+        let (tell, told) = mpsc::channel::<()>();
+        let (end, wait) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            assert!(!LAST.taken.swap(true, Acquire) && LAST.lists.adopt());
+            MINE.with(|m| m.cache.set(CACHES - 1));
+            // More than the other tests' threads take meanwhile.
+            let out = [(); 8].map(|()| take(SIZE));
+            out.into_iter().for_each(|at| give(at, SIZE));
+            tell.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        told.recv().unwrap();
+        let (inside, is_in) = mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            LAST.lists.remote(|_| {
+                inside.send(()).unwrap();
+                std::thread::sleep(crate::lock::STALL * 2);
+            });
+        });
+        is_in.recv().unwrap();
+        end.send(()).unwrap();
+        thread.join().unwrap();
+        other.join().unwrap();
+        let c = class(SIZE);
+        let left = LAST.lists.remote(|lists| lists[c].len).unwrap();
+        let marked = CACHE_HAS[c].load(Relaxed) & 1 << (CACHES - 1) != 0;
+        assert!(left > 0 && marked, "{left} blocks lost");
     }
 
     /// Requirement: to give everything back waits for a thread that is in its

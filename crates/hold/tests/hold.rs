@@ -197,14 +197,16 @@ fn room_nobody_fills_is_given_up() {
     gate.wait();
     gate.wait();
     gate.wait();
-    let used = || drop(Vec::<u8>::with_capacity(3 << 20));
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(50) {
+    // Most of the limit, in several blocks: all the room at once, not some for
+    // each of them.
+    let used = || drop([(); 6].map(|()| Vec::<u8>::with_capacity(1_200_000)));
+    for _ in 0..2 {
         used();
+        std::thread::sleep(Duration::from_millis(15));
     }
     let made = misses().0;
-    (0..100).for_each(|_| used());
-    assert_eq!(misses().0, made, "the block in use was made anew");
+    used();
+    assert_eq!(misses().0, made, "blocks in use were made anew");
     gate.wait();
     threads.into_iter().for_each(|t| t.join().unwrap());
     set_hold_limit(0);
