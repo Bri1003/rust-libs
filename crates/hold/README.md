@@ -72,26 +72,26 @@ same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
 
 | Case | Hold ns/op | mimalloc ns/op | system ns/op | MiB kept (Hold / mimalloc / system) |
 | --- | --- | --- | --- | --- |
-| `small-pair` | 3.1 | 4.2 | 20.0 | 1 / 3 / 1 |
-| `small-churn` | 13.2 | 13.2 | 42.8 | 5 / 6 / 1 |
-| `medium-churn` | 44.9 | 62.3 | 716.4 | 40 / 57 / 6 |
-| `large-reuse` | 291.8 | 216.2 | 265.9 | 1 / 7 / 1 |
-| `large-staggered` | 19.4 | 22.4 | 79.6 | 1 / 7 / 1 |
-| `large-vary` | 1825.8 | 1911.6 | 113006.7 | 3 / 4 / 1 |
-| `realloc-large` | 18634.7 | 30840.1 | 132517.1 | 29 / 30 / 3 |
-| `realloc-grow` | 818.7 | 1004.3 | 8087.8 | 3 / 18 / 1 |
-| `burst` | 11.5 | 15.6 | 180.7 | 15 / 61 / 14 |
+| `small-pair` | 3.3 | 4.1 | 20.7 | 1 / 3 / 1 |
+| `small-churn` | 13.4 | 13.2 | 43.6 | 4 / 6 / 1 |
+| `medium-churn` | 49.8 | 64.7 | 796.6 | 39 / 57 / 6 |
+| `large-reuse` | 285.4 | 220.4 | 270.3 | 1 / 7 / 1 |
+| `large-staggered` | 20.7 | 23.5 | 79.8 | 1 / 7 / 1 |
+| `large-vary` | 1818.5 | 1989.5 | 119686.8 | 3 / 4 / 1 |
+| `realloc-large` | 852.4 | 33143.1 | 146122.3 | 9 / 30 / 2 |
+| `realloc-grow` | 314.1 | 1047.5 | 7734.0 | 7 / 18 / 2 |
+| `burst` | 12.3 | 17.2 | 195.6 | 15 / 61 / 1 |
 | `arrays` | 0.2 | 0.6 | 0.2 | 10 / 15 / 1 |
-| `thread-turnover` | 687.5 | 699.8 | 722.5 | 1 / 3 / 1 |
-| `mt-churn` | 1.3 | 1.5 | 5.0 | 36 / 47 / 5 |
-| `mt-burst` | 1.8 | 5.2 | 17.1 | 42 / 64 / 4 |
-| `larson` | 1.6 | 1.9 | 5.2 | 29 / 32 / 10 |
-| `cross-thread` | 3.0 | 3.3 | 7.9 | 19 / 16 / 4 |
-| `cross-large` | 1915.2 | 2098.6 | 88967.3 | 9 / 13 / 1 |
-| `mt-large-pair` | 2.9 | 122.5 | 6058.8 | 16 / 24 / 1 |
-| `mt-large-churn` | 84.8 | 186.0 | 7302.0 | 177 / 802 / 18 |
-| `tail-phases` | 1780.8 | 1696.4 | 51118.9 | 385 / 257 / 3 |
-| `tail-event` | 146.7 | 149.4 | 249.9 | 47 / 44 / 3 |
+| `thread-turnover` | 906.4 | 950.0 | 959.8 | 2 / 3 / 1 |
+| `mt-churn` | 1.4 | 1.6 | 5.3 | 36 / 47 / 4 |
+| `mt-burst` | 2.1 | 5.5 | 18.4 | 39 / 65 / 5 |
+| `larson` | 1.7 | 2.0 | 5.6 | 30 / 32 / 10 |
+| `cross-thread` | 3.0 | 3.2 | 8.4 | 19 / 16 / 5 |
+| `cross-large` | 1992.4 | 2164.7 | 107125.0 | 11 / 14 / 1 |
+| `mt-large-pair` | 3.1 | 122.6 | 7275.5 | 17 / 25 / 1 |
+| `mt-large-churn` | 87.2 | 182.2 | 7588.2 | 192 / 844 / 20 |
+| `tail-phases` | 1625.1 | 1716.2 | 53050.9 | 239 / 257 / 3 |
+| `tail-event` | 148.2 | 150.2 | 249.4 | 48 / 44 / 3 |
 
 `large-reuse` is the case where Hold is well behind. It writes a byte of each
 block every 4 KiB exactly, so all its writes fall in one set of the first cache,
@@ -107,42 +107,42 @@ blocks of its own sizes; 600 MB of small blocks freed at once, then light work):
 
 | Case | Hold ms | mimalloc ms | system ms |
 | --- | --- | --- | --- |
-| `tail-phases` | 0.2 | 0.04 | 5.2 |
-| `tail-event` | 0.3 | 26.0 | 0.4 |
+| `tail-phases` | 0.2 | 0.1 | 5.3 |
+| `tail-event` | 0.2 | 26.7 | 1.1 |
 
 ### Linux and macOS
 
 The same cases, in ns/op, on the machines GitHub gives to CI, virtual and less
-steady: Ubuntu on an EPYC 9V45, macOS on an M2 Pro.
+steady: Ubuntu on a Xeon 8573C, macOS on an M1.
 
 | Case | Linux: Hold | mimalloc | system | macOS: Hold | mimalloc | system |
 | --- | --- | --- | --- | --- | --- | --- |
-| `small-pair` | 3.6 | 4.2 | 3.5 | 6.6 | 6.2 | 14.8 |
-| `small-churn` | 14.2 | 12.9 | 17.9 | 9.1 | 11.2 | 57.5 |
-| `medium-churn` | 57.6 | 69.2 | 178.8 | 48.2 | 59.6 | 139.2 |
-| `large-reuse` | 333.1 | 234.7 | 401.8 | 119.9 | 150.2 | 301.1 |
-| `large-staggered` | 20.1 | 23.5 | 9.8 | 26.1 | 18.4 | 171.0 |
-| `large-vary` | 2113 | 2426 | 2049 | 863.0 | 1341 | 1013 |
-| `realloc-large` | 17031 | 20239 | 512.4 | 27494 | 46069 | 13733 |
-| `realloc-grow` | 956.4 | 1143 | 137.6 | 1735 | 1953 | 203.0 |
-| `burst` | 15.7 | 16.6 | 530.4 | 15.6 | 17.7 | 46.9 |
-| `arrays` | 0.2 | 0.7 | 0.7 | 0.3 | 0.6 | 0.9 |
-| `thread-turnover` | 269.9 | 294.9 | 286.9 | 385.9 | 454.8 | 508.3 |
-| `mt-churn` | 5.4 | 6.1 | 9.4 | 2.5 | 4.5 | 19.0 |
-| `mt-burst` | 6.4 | 17.3 | 301.0 | 5.8 | 34.1 | 173.8 |
-| `larson` | 5.8 | 6.7 | 10.2 | 3.5 | 5.3 | 35.0 |
-| `cross-thread` | 10.9 | 15.1 | 65.2 | 14.4 | 31.8 | 28.9 |
-| `cross-large` | 3094 | 3350 | 109383 | 2239 | 2733 | 2536 |
-| `mt-large-pair` | 18.8 | 130.7 | 9.1 | 8.1 | 702.8 | 1382 |
-| `mt-large-churn` | 353.9 | 569.7 | 11258 | 184.4 | 481.8 | 1704 |
-| `tail-phases` | 2649 | 2236 | 8434 | 1261 | 1512 | 1405 |
-| `tail-event` | 134.3 | 135.8 | 182.0 | 164.7 | 164.0 | 211.4 |
+| `small-pair` | 6.7 | 7.2 | 7.1 | 7.5 | 6.7 | 18.8 |
+| `small-churn` | 24.4 | 19.2 | 25.3 | 10.3 | 12.1 | 63.6 |
+| `medium-churn` | 94.2 | 114.2 | 303.8 | 57.8 | 75.4 | 160.8 |
+| `large-reuse` | 183.7 | 210.3 | 186.9 | 124.8 | 160.0 | 342.6 |
+| `large-staggered` | 44.6 | 46.4 | 17.9 | 33.2 | 25.1 | 190.6 |
+| `large-vary` | 1121 | 1488 | 1178 | 1060 | 1608 | 1284 |
+| `realloc-large` | 681.7 | 90404 | 537.3 | 242.5 | 45349 | 12737 |
+| `realloc-grow` | 255.4 | 2091 | 84.7 | 169.0 | 2115 | 234.9 |
+| `burst` | 23.0 | 31.4 | 562.3 | 16.9 | 20.9 | 53.5 |
+| `arrays` | 0.4 | 0.5 | 0.6 | 0.6 | 1.3 | 1.3 |
+| `thread-turnover` | 433.6 | 469.5 | 448.2 | 361.5 | 397.6 | 387.2 |
+| `mt-churn` | 8.6 | 9.9 | 15.1 | 3.2 | 5.0 | 30.2 |
+| `mt-burst` | 10.8 | 37.5 | 318.0 | 9.4 | 45.8 | 116.0 |
+| `larson` | 10.2 | 10.4 | 17.2 | 3.7 | 5.2 | 34.0 |
+| `cross-thread` | 30.3 | 42.4 | 119.0 | 12.4 | 21.5 | 32.0 |
+| `cross-large` | 2435 | 3252 | 125354 | 3311 | 3856 | 3461 |
+| `mt-large-pair` | 25.2 | 305.4 | 17.2 | 26.0 | 783.3 | 639.8 |
+| `mt-large-churn` | 488.6 | 573.5 | 12829 | 431.8 | 861.4 | 1316 |
+| `tail-phases` | 2371 | 3331 | 11385 | 2184 | 3798 | 2660 |
+| `tail-event` | 202.9 | 210.9 | 317.8 | 303.3 | 266.3 | 318.9 |
 
-Where Hold is behind: the system grows a large block without copying it
-(`realloc-large`, `realloc-grow`), and that of Linux is quicker with one large
-block at a time (`large-staggered`, `mt-large-pair`). `small-churn` depends on
-the processor: on an EPYC of the two generations before (7763, 9V74) it takes
-Hold 30 to 39 ns, and mimalloc 20 to 27.
+Where Hold is behind: the system of Linux is quicker with one large block at a
+time (`large-staggered`, `mt-large-pair`), and grows one by moving its pages
+(`realloc-large`, `realloc-grow`). `small-churn` depends on the processor: on
+an EPYC 7763 it takes Hold 38 ns and mimalloc 27. There mimalloc is ahead in
+`tail-phases` too, 2.0 µs against 2.3, and on macOS in `large-staggered`.
 
 ### A whole program
 
