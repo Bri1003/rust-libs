@@ -6,10 +6,12 @@
 //! - up to 32 KiB, from per-thread heaps of pages of blocks of one size, in
 //!   4 MiB segments, on the plan of mimalloc. There are no locks there: a
 //!   block freed by another thread goes back by one atomic operation.
-//! - up to 256 MiB, from free lists per size class: a per-thread cache first,
-//!   then 16 shared parts, and only then the system, so the pages of a block
+//! - up to 256 MiB, from a per-thread cache of free blocks, then from regions
+//!   the threads share, and only then from the system, so the pages of a block
 //!   freed and taken again are not given back and made again (zeroed) each
-//!   time.
+//!   time. In the regions a free block is one with the free memory next to it,
+//!   and serves blocks of any size; there a block also grows and shrinks where
+//!   it is.
 //! - past that, from the system each time.
 //!
 //! No block comes from a heap of the system.
@@ -33,7 +35,7 @@
 //!
 //! fn main() {
 //!     let scratch = vec![0u8; 1 << 20];
-//!     drop(scratch); // held: the next take of its class gets it back
+//!     drop(scratch); // held: the next take of that size gets it back
 //! }
 //! ```
 //!

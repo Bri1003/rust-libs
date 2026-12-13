@@ -12,8 +12,10 @@ what is freed:
   per thread, on the plan of mimalloc. There are no locks there: a block freed
   by another thread goes back by one atomic operation, and a page whose blocks
   are all out belongs to nobody until some come back.
-- **Up to 256 MiB**, blocks of their own, held in free lists per size class: a
-  cache per thread, then 16 shared parts.
+- **Up to 256 MiB**, a block is a run of 64 KiB grains in regions the threads
+  share, in 16 parts with a lock each. A free one stays first in its thread's
+  cache; past that it is one with the free memory next to it, and serves blocks
+  of any size. A block grows and shrinks where it is when what follows is free.
 - **Past that**, the system, each time.
 
 What it holds is bounded (the large blocks by a 32nd of the memory the process

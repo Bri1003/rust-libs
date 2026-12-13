@@ -243,9 +243,10 @@ const fn grains(class: usize) -> usize {
     (large_size(class) + os::PAGE).div_ceil(os::GRAIN)
 }
 
-/// Where the memory of a block ends: `size` bytes from `start`.
+/// Where the memory of a block of `size` bytes at `start` ends: as far as it may
+/// need wherever it starts, so that a run one has left is enough for another.
 fn end_of(start: usize, size: usize) -> usize {
-    (start + size).next_multiple_of(os::PAGE)
+    (start.max(FARTHEST) + size).next_multiple_of(os::PAGE)
 }
 
 /// The free blocks of a class: a list through their headers.
@@ -655,7 +656,7 @@ fn take_shared(class: usize, size: usize, align: usize, zeroed: bool) -> Option<
     let grains = grains(class);
     let mine = my_part();
     let others = || (1..PARTS).map(|k| (mine + k) % PARTS);
-    let pages = end_of(if align > ALIGN { align } else { FARTHEST }, size) / os::PAGE;
+    let pages = end_of(if align > ALIGN { align } else { 0 }, size) / os::PAGE;
     let warm = |k| span::take(k, grains, pages, k == mine);
     let own = my_cache_if_any();
     let run = warm(mine)
@@ -796,11 +797,18 @@ fn give_run(run: Run) {
     let mut bytes = run.warm() as i64;
     if !count_with_room(bytes, limit) {
         // Counted before it is there: others may give at the same moment.
-        let some = |counted: i64| (limit - counted).clamp(0, bytes);
-        let counted = COUNTED
-            .0
-            .fetch_update(Relaxed, Relaxed, |counted| Some(counted + some(counted)));
-        let room = counted.map_or(0, some);
+        let mut counted = COUNTED.0.load(Relaxed);
+        let room = loop {
+            let room = (limit - counted).clamp(0, bytes);
+            let next = counted + room;
+            match COUNTED
+                .0
+                .compare_exchange_weak(counted, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break room,
+                Err(now) => counted = now,
+            }
+        };
         run.cut(room as usize);
         bytes = run.warm() as i64;
         uncount(room - bytes);
@@ -944,6 +952,7 @@ pub fn release() {
         condemn(list, Step::All, &mut { usize::MAX });
     }
     release_condemned(&mut { usize::MAX });
+    span::release_empty();
 }
 
 /// Takes every lock of the large blocks, for the time of a `fork`.

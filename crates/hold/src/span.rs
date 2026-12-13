@@ -23,15 +23,18 @@ const PAGES: usize = GRAIN / PAGE;
 const _: () = assert!(PAGES == u16::BITS as usize);
 
 /// The first region of a part has these bytes of addresses, and each other as
-/// many as the part has already, up to [`REGION_MAX`].
-const REGION: usize = if cfg!(miri) {
+/// many as the part has already, up to [`REGION_MAX`]. With neither Windows nor
+/// unix they are memory at once.
+const REGION: usize = if cfg!(any(miri, not(any(windows, unix)))) {
     4 << 20
 } else if cfg!(target_pointer_width = "64") {
     64 << 20
 } else {
     16 << 20
 };
-const REGION_MAX: usize = if cfg!(target_pointer_width = "64") {
+const REGION_MAX: usize = if cfg!(any(miri, not(any(windows, unix)))) {
+    REGION
+} else if cfg!(target_pointer_width = "64") {
     1 << 30
 } else {
     64 << 20
@@ -111,8 +114,22 @@ impl Region {
         Some(region)
     }
 
+    /// Gives its addresses back to the system.
+    ///
+    /// # Safety
+    /// Nobody else knows it.
+    unsafe fn release(&self) {
+        // SAFETY: by the caller; of `Region::new` with these numbers.
+        unsafe { os::release(self.start() as *mut u8, self.grains * GRAIN, GRAIN) };
+    }
+
     fn start(&self) -> usize {
         std::ptr::from_ref(self).addr()
+    }
+
+    /// It has no run out, and no memory but for its start.
+    fn is_empty(&self) -> bool {
+        self.used.get() == 1 && self.warm.get() == 0
     }
 
     /// Per grain a bit: it is somebody's. And, good for the free ones, another:
@@ -392,19 +409,14 @@ impl Regions {
         self.bytes += region.grains * GRAIN;
     }
 
-    /// Takes `region` out, unless it is the only one.
-    fn unlink(&mut self, region: &Region) -> bool {
+    fn unlink(&mut self, region: &Region) {
         let (at, next) = (region.start(), region.next.get());
         if self.first == at {
-            if next == 0 {
-                return false;
-            }
             self.first = next;
         } else if let Some(before) = self.each().find(|r| r.next.get() == at) {
             before.next.set(next);
         }
         self.bytes -= region.grains * GRAIN;
-        true
     }
 }
 
@@ -556,8 +568,9 @@ impl Run {
         Some(run)
     }
 
-    /// Gives the run back to its part; false if the lock is not to be had. A region left with nothing goes back to the system,
-    /// unless it is the only one of the part.
+    /// Gives the run back to its part; false if the lock is not to be had. A
+    /// region left with nothing goes back to the system, unless it is the only
+    /// one of the part.
     pub(crate) fn give(self) -> bool {
         let region = self.its_region();
         let part = &PART[region.part];
@@ -565,12 +578,14 @@ impl Run {
             return false;
         };
         regions.put(region, self, false);
-        let over = region.used.get() == 1 && region.warm.get() == 0 && regions.unlink(region);
+        let over = region.is_empty() && regions.bytes > region.grains * GRAIN;
+        if over {
+            regions.unlink(region);
+        }
         part.leave(regions);
         if over {
-            // SAFETY: of `Region::new` with these numbers; out of the list and
-            // with no run out, nobody else knows it.
-            unsafe { os::release(self.region as *mut u8, region.grains * GRAIN, GRAIN) };
+            // SAFETY: out of the list and with no run out.
+            unsafe { region.release() };
         }
         true
     }
@@ -634,8 +649,8 @@ pub(crate) fn take_new(k: usize, grains: usize) -> Option<Run> {
         .into_iter()
         .find_map(|bytes| Region::new(k, bytes.max(least)))?;
     let Some(mut regions) = lock(&part.regions) else {
-        // SAFETY: just made, and nobody else knows it.
-        unsafe { os::release(region.start() as *mut u8, region.grains * GRAIN, GRAIN) };
+        // SAFETY: just made.
+        unsafe { region.release() };
         return None;
     };
     regions.link(region);
@@ -702,6 +717,21 @@ pub(crate) fn release_condemned(most: usize) -> Option<usize> {
             }
             None
         })
+}
+
+/// Gives the regions with nothing in them back to the system, the last ones too.
+pub(crate) fn release_empty() {
+    for part in &PART {
+        while let Some(mut regions) = lock(&part.regions) {
+            let Some(region) = regions.each().find(|r| r.is_empty()) else {
+                break;
+            };
+            regions.unlink(region);
+            part.leave(regions);
+            // SAFETY: out of the list and with no run out.
+            unsafe { region.release() };
+        }
+    }
 }
 
 /// Takes every lock, for the time of a `fork`.
@@ -988,6 +1018,12 @@ pub(crate) mod tests {
             PART[0].leave(regions);
             while release_condemned(usize::MAX).is_some() {}
             assert_eq!(check(0), 1, "the last one went too");
+            let used = take_new(0, 8).unwrap();
+            release_empty();
+            assert_eq!(check(0), 1, "not the one that is empty");
+            assert!(used.give());
+            release_empty();
+            assert_eq!(check(0), 0);
         });
     }
 

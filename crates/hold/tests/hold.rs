@@ -43,6 +43,7 @@ fn blocks_are_held_and_taken_again() {
     a_step_asked_for_ends_the_one_that_goes_on();
     threads_that_last_little_decay();
     room_nobody_fills_is_given_up();
+    a_block_finds_what_one_of_its_size_left();
     a_block_given_back_during_a_release_is_found();
     an_ended_thread_leaves_its_segment();
     against_the_reference();
@@ -210,6 +211,24 @@ fn room_nobody_fills_is_given_up() {
     gate.wait();
     threads.into_iter().for_each(|t| t.join().unwrap());
     set_hold_limit(0);
+    release();
+}
+
+/// Wherever the blocks of a size started, the next ones need no more memory
+/// than they left.
+fn a_block_finds_what_one_of_its_size_left() {
+    release();
+    // Without a cache, and more of them than there are places to start at.
+    std::thread::spawn(|| {
+        flush_thread();
+        let used = || drop([(); 100].map(|()| Vec::<u8>::with_capacity(40_000)));
+        used();
+        let made = misses().0;
+        used();
+        assert_eq!(misses().0, made, "blocks in use were made anew");
+    })
+    .join()
+    .unwrap();
     release();
 }
 
