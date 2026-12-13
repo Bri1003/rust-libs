@@ -114,6 +114,10 @@ mod imp {
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     const NORESERVE: libc::c_int = 0;
 
+    /// As `MADV_DONTNEED`, of memory locked in place too (Linux 5.18).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const MADV_DONTNEED_LOCKED: libc::c_int = 24;
+
     /// New memory of `bytes`, zeroed, at `at` if `how` is `MAP_FIXED`; null if
     /// there is none.
     ///
@@ -188,13 +192,13 @@ mod imp {
     /// The range is inside a reservation, of whole [`GRAIN`]s, and nothing in
     /// it is used any more.
     pub(crate) unsafe fn decommit(at: *mut u8, bytes: usize) -> bool {
+        // SAFETY: by the caller.
+        let takes = |advice| unsafe { libc::madvise(at.cast(), bytes, advice) == 0 };
         // Linux frees at once; the others take the pages when they need them.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let advice = libc::MADV_DONTNEED;
+        return takes(libc::MADV_DONTNEED) || takes(MADV_DONTNEED_LOCKED);
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let advice = libc::MADV_FREE;
-        // SAFETY: by the caller.
-        unsafe { libc::madvise(at.cast(), bytes, advice) == 0 }
+        takes(libc::MADV_FREE)
     }
 
     /// [`decommit`], and what is made there again is zeroed.
@@ -203,13 +207,17 @@ mod imp {
     /// As [`decommit`].
     pub(crate) unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
         // SAFETY: by the caller.
-        if cfg!(any(target_os = "linux", target_os = "android")) && unsafe { decommit(at, bytes) } {
-            return true;
-        }
-        // Linux refuses for memory locked in place, and the others may leave
-        // what was there: a new mapping instead.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        return unsafe { decommit(at, bytes) };
+        // The others may leave what was there: a new mapping in its place.
         // SAFETY: by the caller the range is its own, inside a mapping.
-        unsafe { map(at, bytes, libc::MAP_FIXED) == at }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if unsafe { map(at, bytes, libc::MAP_FIXED) } == at {
+            true
+        } else {
+            // The old one may be gone: to go on would be to hand out a hole.
+            std::process::abort()
+        }
     }
 
     /// Makes the reservation of `old` bytes at `at` one of `new`, with what is
@@ -334,9 +342,10 @@ mod tests {
         unsafe {
             at.write(1);
             assert_eq!(libc::mlock(at.cast(), GRAIN), 0);
-            assert!(!decommit(at, GRAIN), "the system takes it as it is");
             assert!(renew(at, GRAIN));
-            assert_eq!(at.read(), 0);
+            let mut there = 1;
+            assert_eq!(libc::mincore(at.cast(), PAGE, &raw mut there), 0);
+            assert_eq!((there & 1, at.read()), (0, 0));
             release(at, GRAIN, GRAIN);
         }
     }

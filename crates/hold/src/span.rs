@@ -27,7 +27,8 @@ const _: () = assert!(PAGES == u16::BITS as usize);
 /// many as the part has already, up to [`REGION_MAX`]: a block in a large one has
 /// room to grow.
 const REGION: usize = 64 << 20;
-/// [`REGION`] where addresses are few: a part takes about twice what it needs.
+/// [`REGION`] where addresses are few; and each other a quarter of what the part
+/// has, to leave some to whatever else wants them.
 const REGION_FEW: usize = 4 << 20;
 const REGION_MAX: usize = if os::RESERVED_IS_MADE {
     REGION_FEW
@@ -697,13 +698,13 @@ pub(crate) fn take_new(k: usize, grains: usize) -> Option<Run> {
 fn take_new_of(k: usize, grains: usize, few: impl FnOnce() -> bool) -> Option<Run> {
     let part = &PART[k];
     let has = part.lock()?.bytes;
-    let first = if has < REGION && few() {
-        REGION_FEW
+    let bytes = if few() {
+        REGION_FEW.max(has / 4)
     } else {
-        REGION
+        REGION.max(has)
     };
     let least = grains + 1;
-    let mut size = (has.max(first).min(REGION_MAX) / GRAIN).max(least);
+    let mut size = (bytes.min(REGION_MAX) / GRAIN).max(least);
     let region = loop {
         if let Some(region) = Region::new(k, size) {
             break region;
@@ -1070,9 +1071,9 @@ pub(crate) mod tests {
                         .or_else(|| take_new_of(0, RUN, || true))
                         .expect("addresses");
                     let (bytes, needed) = (PART[0].lock().unwrap().bytes, n * RUN * GRAIN);
-                    assert!(bytes <= 2 * needed + REGION_FEW, "{bytes} for {needed}");
+                    assert!(bytes <= needed * 3 / 2 + REGION_FEW, "{bytes} for {needed}");
                 }
-                assert!(check(0) < 10, "too many regions");
+                assert!(check(0) < 20, "too many regions");
             },
         );
     }

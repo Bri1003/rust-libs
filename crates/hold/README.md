@@ -194,6 +194,10 @@ was not measured there.
   a region at a time, once nothing in it is in use. A region has 64 MiB of them
   or more; with 32 bits, on the BSDs and illumos, and on Linux with `RLIMIT_AS`
   or strict overcommit, the first ones have 4 MiB.
+- On Linux, `mlockall(MCL_FUTURE)` has the system fill at once what hold only
+  reserves: 4 MiB at a time for small blocks, 64 MiB or more for large ones;
+  with `MCL_ONFAULT` it does not. Memory locked in place goes back from Linux
+  5.18 on; before, it stays.
 - A thread's cache of large blocks is its own without locked instructions,
   by a barrier over the process that others pay (`FlushProcessWriteBuffers`,
   `membarrier`); elsewhere it takes a lock.

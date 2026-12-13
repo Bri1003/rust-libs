@@ -29,11 +29,24 @@ pub(crate) fn addresses_are_few() -> bool {
         };
         // SAFETY: a struct of integers, filled by the call.
         let known = unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut limit) } == 0;
-        return known && limit.rlim_cur != libc::RLIM_INFINITY
-            || cgroup::read(b"/proc/sys/vm/overcommit_memory\0", &mut [0; 8])
-                .is_some_and(|mode| mode.starts_with(b"2"));
+        return known && limit.rlim_cur != libc::RLIM_INFINITY || strict_overcommit();
     }
     !ROOMY
+}
+
+/// The system counts as memory all that is reserved. Looked at once: later the
+/// program may have given up opening files.
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(miri)))]
+fn strict_overcommit() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    /// The first character of the file, 0 until it is read.
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    if MODE.load(Relaxed) == 0 {
+        let mut mode = [b'0'; 8];
+        cgroup::read(b"/proc/sys/vm/overcommit_memory\0", &mut mode);
+        MODE.store(mode[0], Relaxed);
+    }
+    MODE.load(Relaxed) == b'2'
 }
 
 #[cfg(all(windows, not(miri)))]

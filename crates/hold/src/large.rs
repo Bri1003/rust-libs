@@ -1325,9 +1325,19 @@ pub(crate) mod tests {
             const SIZE: usize = 60 << 20;
             let at = take(SIZE);
             let run = Block::of(at as *mut u8).run();
+            let kept = take(1 << 20);
+            give(kept, 1 << 20);
+            let kept = Block::of(kept as *mut u8).run();
             let _gone = span::tests::taken_away(my_part());
             give(at, SIZE);
-            assert_eq!((COUNTED.0.load(Relaxed), run.warm()), (0, 0));
+            let (_, cache) = my_cache().unwrap();
+            empty_cache(cache);
+            // SAFETY: the calling thread's cache.
+            unsafe { cache.lists.own(|_| cache.settle()) };
+            assert_eq!(
+                (COUNTED.0.load(Relaxed), run.warm(), kept.warm()),
+                (0, 0, 0)
+            );
             // The others serve instead.
             take(SIZE);
         });

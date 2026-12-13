@@ -20,11 +20,11 @@ const CHILD: &str = "HOLD_OUT_OF_MEMORY_CHILD";
 /// and one huge. Where it is the addresses that are limited a child ends with
 /// the first in pages: hold gives back their memory, not their addresses.
 const RUNS: &[&[usize]] = if cfg!(windows) {
-    &[&[1 << 20, 3 << 20, 1000, 12_000, ENOUGH, 200_000]]
+    &[&[1 << 20, 3 << 20, 1000, 12_000, ENOUGH, 225_000]]
 } else {
     &[
         &[1 << 20, 3 << 20, 1000],
-        &[200_000, ENOUGH, 1 << 20, 12_000],
+        &[225_000, ENOUGH, 1 << 20, 12_000],
     ]
 };
 
@@ -72,6 +72,8 @@ fn what_is_held_is_not_missing() {
     if let Ok(run) = std::env::var(CHILD) {
         // As much as the process may have: only a refusal makes it give back.
         set_hold_limit(ROOM as u64);
+        // What the system takes for threads it takes now, once.
+        std::thread::spawn(|| ()).join().unwrap();
         limit_memory();
         let _kept: Vec<Vec<u8>> = (0..KEEPERS)
             .map(|_| std::thread::spawn(|| vec![1; 40_000]).join().unwrap())
