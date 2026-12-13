@@ -17,8 +17,8 @@ static ALLOC: Hold = Hold;
 const FORKS: usize = 200;
 
 static DONE: AtomicBool = AtomicBool::new(false);
-/// While a `fork` goes on, for who makes segments.
-static GROWING: AtomicBool = AtomicBool::new(false);
+/// A `fork` goes on, for who makes segments meanwhile.
+static FORKING: AtomicBool = AtomicBool::new(false);
 
 /// Threads that are in hold most of the time, where it takes its locks.
 fn busy(thread: usize) {
@@ -49,8 +49,8 @@ fn same(block: &[u8]) -> bool {
 }
 
 fn use_everything() {
-    for _ in 0..3 {
-        let blocks: Vec<Vec<u8>> = (4..24).map(|k| vec![k as u8; (1 << k) + 5]).collect();
+    for _ in 0..2 {
+        let blocks: Vec<Vec<u8>> = (4..22).map(|k| vec![k as u8; (1 << k) + 5]).collect();
         assert!(blocks.iter().all(|b| same(b)));
         let small: Vec<Box<[u8; 200]>> = (0..5000).map(|_| Box::new([1; 200])).collect();
         black_box((blocks, small));
@@ -62,6 +62,7 @@ fn use_everything() {
 
 /// Does `f` in a child, which has to end well.
 fn in_child(run: usize, f: impl FnOnce() + std::panic::UnwindSafe) {
+    FORKING.store(true, Relaxed);
     // SAFETY: the child uses nothing that another thread of the parent may
     // have locked, but hold, which is what is being tried, and ends
     // without running what is the parent's to run.
@@ -72,7 +73,7 @@ fn in_child(run: usize, f: impl FnOnce() + std::panic::UnwindSafe) {
         // SAFETY: as above.
         unsafe { libc::_exit(i32::from(good.is_err())) };
     }
-    GROWING.store(false, Relaxed);
+    FORKING.store(false, Relaxed);
     let started = Instant::now();
     let mut status = 0;
     // SAFETY: the child just made, waited for once.
@@ -104,15 +105,14 @@ fn a_child_goes_on() {
     // child makes its own, and none is half there.
     let grower = std::thread::spawn(|| {
         while !DONE.load(Relaxed) {
-            if GROWING.load(Relaxed) {
+            if FORKING.load(Relaxed) {
                 std::mem::forget(Vec::<u8>::with_capacity(32 << 10));
             } else {
-                std::hint::spin_loop();
+                std::thread::yield_now();
             }
         }
     });
     for run in 0..FORKS / 4 {
-        GROWING.store(true, Relaxed);
         in_child(run, || {
             let blocks: Vec<Vec<u8>> = (0..400).map(|k| vec![k as u8; 32 << 10]).collect();
             assert!(

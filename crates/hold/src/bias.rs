@@ -8,6 +8,7 @@
 //! thread stands for both, so the owner's costs nothing.
 
 use std::cell::UnsafeCell;
+use std::ops::DerefMut;
 
 use crate::barrier;
 use crate::lock::{Mutex, Wait, lock, try_lock};
@@ -105,9 +106,9 @@ impl<T> Biased<T> {
         }
     }
 
-    /// `f` on the value, by any thread, waiting for it; `None` if whoever
-    /// is in does not come out.
-    pub(crate) fn remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    /// The mutex, with the owner out; `None` if whoever is in does not come
+    /// out.
+    fn enter(&self) -> Option<impl DerefMut<Target = Seen>> {
         let mut seen = lock(&self.mutex)?;
         self.share(&mut seen);
         let mut wait = Wait::new();
@@ -118,6 +119,13 @@ impl<T> Biased<T> {
             }
         }
         seen.stuck = false;
+        Some(seen)
+    }
+
+    /// `f` on the value, by any thread, waiting for it; `None` if whoever
+    /// is in does not come out.
+    pub(crate) fn remote<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let _seen = self.enter()?;
         // SAFETY: the mutex is held and the owner is not in without it.
         Some(f(unsafe { &mut *self.value.get() }))
     }
@@ -137,14 +145,7 @@ impl<T> Biased<T> {
     /// Waits for whoever is in and keeps everybody out, until
     /// [`Biased::open`].
     pub(crate) fn shut(&self) {
-        if let Some(mut seen) = lock(&self.mutex) {
-            self.share(&mut seen);
-            let mut wait = Wait::new();
-            while self.busy.load(Acquire) {
-                wait.pause();
-            }
-            std::mem::forget(seen);
-        }
+        std::mem::forget(self.enter());
     }
 
     /// The owner, gone, may have been looking whether it could go in.

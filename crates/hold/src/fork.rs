@@ -24,6 +24,7 @@ use crate::{decay, large, segment};
 #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
 static WATCH: extern "C" fn() = {
     extern "C" fn watch() {
+        decay::start_clock();
         // SAFETY: the three are functions for it. If they cannot be
         // registered, the child may wait for ever for a lock that was taken.
         unsafe { libc::pthread_atfork(Some(before), Some(after), Some(in_child)) };
@@ -32,7 +33,6 @@ static WATCH: extern "C" fn() = {
 };
 
 extern "C" fn before() {
-    decay::start_clock();
     large::shut();
     segment::GROWING.shut();
 }

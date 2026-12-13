@@ -168,7 +168,7 @@ impl<T> Mutex<T> {
     /// by [`Mutex::shut`] (or a guard it forgot).
     pub(crate) unsafe fn open(&self) {
         let number = self.state.load(Relaxed) & !FLAGS;
-        self.state.store(number, Release);
+        drop(MutexGuard { lock: self, number });
     }
 }
 

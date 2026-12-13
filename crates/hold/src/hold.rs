@@ -24,28 +24,12 @@ unsafe impl GlobalAlloc for Hold {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match plain(layout.size(), layout.align()) {
             Some(class) if !exit::exiting() => slab::alloc(class, layout.size()),
-            _ => alloc_other(layout),
+            _ => alloc_any(layout, false),
         }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // Blocks of the system are zeroed already.
-        if exit::exiting() {
-            return exit::block(layout);
-        }
-        let size = layout.size();
-        match Class::of(size, layout.align()) {
-            Class::Slab(class) => {
-                let block = slab::alloc(class, size);
-                if !block.is_null() {
-                    // SAFETY: a block just taken, of `size` bytes at least.
-                    unsafe { block.write_bytes(0, size) };
-                }
-                block
-            }
-            Class::Large(class) => large::alloc(class, size, layout.align(), true),
-            Class::Huge => huge::alloc(size, layout.align()),
-        }
+        alloc_any(layout, true)
     }
 
     #[cfg_attr(not(windows), inline)]
@@ -55,7 +39,7 @@ unsafe impl GlobalAlloc for Hold {
         unsafe {
             match plain(layout.size(), layout.align()) {
                 Some(class) if !exit::exiting() => slab::free(ptr, class, layout.size()),
-                _ => dealloc_other(ptr, layout),
+                _ => dealloc_any(ptr, layout),
             }
         }
     }
@@ -105,27 +89,35 @@ unsafe impl GlobalAlloc for Hold {
     }
 }
 
-/// [`Hold::alloc`] of what is not plain. Apart, so that what is plain saves no
-/// register for it.
+/// A block of any layout. Apart from [`Hold::alloc`], so that what is plain
+/// saves no register for the rest.
 #[inline(never)]
-fn alloc_other(layout: Layout) -> *mut u8 {
+fn alloc_any(layout: Layout, zeroed: bool) -> *mut u8 {
+    // Blocks of the system are zeroed already.
     if exit::exiting() {
         return exit::block(layout);
     }
     let size = layout.size();
     match Class::of(size, layout.align()) {
-        Class::Slab(class) => slab::alloc(class, size),
-        Class::Large(class) => large::alloc(class, size, layout.align(), false),
+        Class::Slab(class) => {
+            let block = slab::alloc(class, size);
+            if zeroed && !block.is_null() {
+                // SAFETY: a block just taken, of `size` bytes at least.
+                unsafe { block.write_bytes(0, size) };
+            }
+            block
+        }
+        Class::Large(class) => large::alloc(class, size, layout.align(), zeroed),
         Class::Huge => huge::alloc(size, layout.align()),
     }
 }
 
-/// [`Hold::dealloc`] of what is not plain.
+/// Gives back a block of any layout, as [`alloc_any`] makes it.
 ///
 /// # Safety
 /// As `dealloc`.
 #[inline(never)]
-unsafe fn dealloc_other(ptr: *mut u8, layout: Layout) {
+unsafe fn dealloc_any(ptr: *mut u8, layout: Layout) {
     if exit::exiting() {
         return;
     }
