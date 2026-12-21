@@ -1,0 +1,21 @@
+[package]
+name = "ulp"
+description = "Fast mathematics that gives the same bits on every machine: the transcendentals in place of libm's, curves read from tables, functions of physics."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The functions not written again here.
+libm = { workspace = true }
+
+[[bench]]
+name = "compare"
+harness = false
+
+[lints]
+workspace = true

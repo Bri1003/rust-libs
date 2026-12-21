@@ -30,6 +30,19 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The same bits with the fused multiply and add of the processor, which
+      # the tests above have on ARM only, and with a C library whose own does
+      # not round once.
+      - name: ulp with FMA
+        if: runner.arch == 'X64'
+        run: cargo test -p ulp
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+      - name: ulp on windows-gnu
+        if: runner.os == 'Windows'
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          cargo +stable-x86_64-pc-windows-gnu test -p ulp
       - name: Fuzz bcrans
         run: cargo test -p bcrans --test fuzz -- --nocapture
         env:
@@ -60,6 +73,10 @@ jobs:
             does: test
           - crate: bcrans
             rust: "1.89"
+            os: ubuntu-latest
+            does: check
+          - crate: ulp
+            rust: "1.93"
             os: ubuntu-latest
             does: check
     runs-on: ${{ matrix.os }}
