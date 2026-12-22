@@ -60,19 +60,6 @@ struct Region {
     top: Cell<usize>,
 }
 
-/// Where memory made up to `end` had better end: with the grain, if most of it
-/// is in there. Windows makes the 16 pages of a whole grain when the first is
-/// written, and those of one with less memory one by one, at twice the cost.
-const fn whole_grain(end: usize) -> usize {
-    if cfg!(windows) && end % GRAIN >= WHOLE_FROM {
-        end.next_multiple_of(GRAIN)
-    } else {
-        end
-    }
-}
-
-const WHOLE_FROM: usize = GRAIN / 2;
-
 /// The bits of a grain's pages that the first `pages` pages of a run take of
 /// its grain `k`.
 fn need(k: usize, pages: usize) -> u16 {
@@ -621,7 +608,11 @@ impl Run {
         zeroed: bool,
     ) -> Option<usize> {
         let at = self.start() + made;
-        let all = if made < end { whole_grain(end) } else { made };
+        let all = if made < end {
+            os::whole_grain(end)
+        } else {
+            made
+        };
         // SAFETY: inside the run, the caller's; then all with memory.
         unsafe {
             if made < end && !os::commit(at as *mut u8, all - made) {
@@ -987,7 +978,7 @@ pub(crate) mod tests {
     #[cfg(windows)]
     fn a_grain_mostly_needed_is_made_whole() {
         let run = take_new(9, 4).unwrap();
-        let little = GRAIN + WHOLE_FROM - PAGE;
+        let little = GRAIN + os::WHOLE_FROM - PAGE;
         assert_eq!(run.fill(0, 0, little, false), Some(little));
         assert_eq!(run.warm(), little);
         assert_eq!(run.fill(little, 0, little + PAGE, false), Some(2 * GRAIN));

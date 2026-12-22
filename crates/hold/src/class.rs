@@ -153,9 +153,9 @@ const POWER_OF: [u8; POWER_MAX.ilog2() as usize] = {
     while i < table.len() {
         // Up to 64 bytes a plain class is as aligned as it is large.
         table[i] = match 2usize << i {
-            n if n <= 64 => n / 16 - (n >= 16) as usize,
-            _ => PLAIN + i - 6,
-        } as u8;
+            n if n <= 64 => PLAIN_OF[n.div_ceil(16)],
+            _ => (PLAIN + i - 6) as u8,
+        };
         assert!((table[i] as usize) < MEDIUM);
         i += 1;
     }

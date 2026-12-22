@@ -18,6 +18,19 @@ pub(crate) const RESERVED_IS_MADE: bool = cfg!(any(miri, not(any(windows, unix))
 pub(crate) use imp::remap;
 pub(crate) use imp::{commit, decommit, release, renew, reserve};
 
+/// Where memory made up to `end` had better end: with the grain, if most of it
+/// is in there. Windows makes the 16 pages of a whole grain when the first is
+/// written, and those of one with less memory one by one, at twice the cost.
+pub(crate) const fn whole_grain(end: usize) -> usize {
+    if cfg!(windows) && end % GRAIN >= WHOLE_FROM {
+        end.next_multiple_of(GRAIN)
+    } else {
+        end
+    }
+}
+
+pub(crate) const WHOLE_FROM: usize = GRAIN / 2;
+
 /// A reservation ([`reserve`]) whose first `made` bytes have memory; null if
 /// the system has not so much.
 pub(crate) fn reserve_made(bytes: usize, made: usize, align: usize) -> *mut u8 {
