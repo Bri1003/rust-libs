@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 24] = [
+const CASES: [&str; 29] = [
     "small-pair",
     "small-churn",
+    "aligned-small",
     "medium-churn",
     "large-reuse",
     "large-staggered",
@@ -33,7 +34,11 @@ const CASES: [&str; 24] = [
     "mt-large-churn",
     "mt-large-grow",
     "cross-large",
+    "mt-cross-medium",
     "mt-cross-large",
+    "first-large",
+    "live-medium",
+    "live-large",
     "arrays",
     "tail-phases",
     "tail-event",
@@ -133,6 +138,9 @@ fn on_all(threads: usize, f: impl Fn(usize) + Sync) {
 /// each of them.
 static WORST: AtomicU64 = AtomicU64::new(0);
 
+/// The time of the part of a case that counts, if not all of it does.
+static CHURN: AtomicU64 = AtomicU64::new(0);
+
 fn timed<R>(f: impl FnOnce() -> R) -> R {
     let start = Instant::now();
     let out = f();
@@ -170,6 +178,30 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             churn(a, &mut set, 10_000_000, 16, 1024, &mut rng);
             set.into_iter().for_each(|b| give(a, b));
             10_000_000
+        }
+        "aligned-small" => {
+            // Blocks of 128 bytes aligned to a line of the cache.
+            let layout = Layout::from_size_align(128, 64).unwrap();
+            let mut set = vec![0usize; 300];
+            let n = 10_000_000;
+            for _ in 0..n {
+                let i = rng.next() % set.len();
+                // SAFETY: a non-zero size; each block is given back once.
+                unsafe {
+                    if set[i] != 0 {
+                        a.dealloc(set[i] as *mut u8, layout);
+                    }
+                    let at = a.alloc(layout);
+                    assert!(!at.is_null());
+                    at.write(1);
+                    set[i] = at as usize;
+                }
+            }
+            for at in set.into_iter().filter(|at| *at != 0) {
+                // SAFETY: as above.
+                unsafe { a.dealloc(at as *mut u8, layout) };
+            }
+            n
         }
         "medium-churn" => {
             let mut set = vec![NONE; 500];
@@ -449,25 +481,51 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             });
             n
         }
-        "mt-cross-large" => {
+        "mt-cross-medium" | "mt-cross-large" => {
             // As cross-large, of many sizes and with eight pairs side by side:
             // half of the threads have all they gave back in hand, and the others
             // need it.
             const ROUNDS: usize = 3000;
             const BATCH: usize = 20;
+            let (lo, hi) = if case == "mt-cross-large" {
+                (64 << 10, 512 << 10)
+            } else {
+                (32 << 10, 64 << 10)
+            };
             on_all(8, |t| {
                 let (tx, rx) = sync_channel::<Vec<Block>>(4);
                 std::thread::scope(|s| {
                     s.spawn(|| rx.into_iter().flatten().for_each(|b| give(a, b)));
                     let mut rng = Rng(t as u64 * 7919 + 1);
                     for _ in 0..ROUNDS {
-                        let batch = (0..BATCH).map(|_| take(a, rng.size(64 << 10, 512 << 10)));
+                        let batch = (0..BATCH).map(|_| take(a, rng.size(lo, hi)));
                         tx.send(batch.collect()).unwrap();
                     }
                     drop(tx);
                 });
             });
             8 * ROUNDS * BATCH
+        }
+        "first-large" => {
+            // Memory never used before: a gigabyte of blocks nobody gives back.
+            let set: Vec<Block> = (0..4000)
+                .map(|_| take(a, rng.size(64 << 10, 512 << 10)))
+                .collect();
+            set.len()
+        }
+        "live-medium" | "live-large" => {
+            // Half a gigabyte or more of live blocks, replaced at random.
+            let (live, lo, hi) = if case == "live-large" {
+                (6000, 64 << 10, 256 << 10)
+            } else {
+                (11_000, 32 << 10, 64 << 10)
+            };
+            let mut set: Vec<Block> = (0..live).map(|_| take(a, rng.size(lo, hi))).collect();
+            let start = Instant::now();
+            churn(a, &mut set, 500_000, lo, hi, &mut rng);
+            CHURN.store(start.elapsed().as_nanos() as u64, Relaxed);
+            set.into_iter().for_each(|b| give(a, b));
+            500_000
         }
         "arrays" => {
             // Reads of the same index of 32 arrays, one after the other, all
@@ -580,7 +638,10 @@ fn child(allocator: &str, case: &str) {
         "system" => run(&System, case),
         _ => panic!("no allocator {allocator}"),
     };
-    let ns = start.elapsed().as_secs_f64() * 1e9 / ops as f64;
+    let ns = match CHURN.load(Relaxed) {
+        0 => start.elapsed().as_nanos() as f64,
+        part => part as f64,
+    } / ops as f64;
     let (peak, kept) = memory();
     println!("{ns} {peak} {kept} {}", WORST.load(Relaxed) / 1000);
 }
