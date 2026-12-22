@@ -1490,6 +1490,23 @@ pub(crate) mod tests {
         });
     }
 
+    /// Requirement: a last grain made whole is counted whole, for a block taken
+    /// again too.
+    #[test]
+    #[cfg(all(windows, not(miri)))]
+    fn a_last_grain_made_whole_is_counted() {
+        alone("large::tests::a_last_grain_made_whole_is_counted", || {
+            const SMALL: usize = (6 << 20) + 5000;
+            const MOST: usize = (7 << 20) - 10_000;
+            let at = take(SMALL);
+            give(at, SMALL);
+            assert_eq!(take(MOST), at, "not taken again");
+            assert_eq!(Block::of(at as *mut u8).made(), 7 << 20);
+            give(at, MOST);
+            assert_eq!(held_large(), 7 << 20);
+        });
+    }
+
     /// Requirement: a block grows where it is as long as what comes after is
     /// free, keeps its bytes, and a shorter one gives back what it has past its
     /// new class, to be taken by others.
