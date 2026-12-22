@@ -1,4 +1,4 @@
-//! Blocks from 32 KiB to 256 MiB, held when free: taking one again costs no
+//! Blocks from 64 KiB to 256 MiB, held when free: taking one again costs no
 //! page made anew.
 //!
 //! - A free block goes first to its thread's cache (a list per class that only
@@ -1375,7 +1375,7 @@ pub(crate) mod tests {
     /// its credit.
     #[test]
     fn a_cache_emptied_at_its_threads_end_counts_each_block_once() {
-        const SIZE: usize = 40_000;
+        const SIZE: usize = 70_000;
         for _ in 0..if cfg!(miri) { 3 } else { 500 } {
             let (tell, told) = mpsc::channel::<usize>();
             let thread = std::thread::spawn(move || {
@@ -1439,7 +1439,7 @@ pub(crate) mod tests {
     /// cache, and does not pass it over.
     #[test]
     fn a_release_waits_for_a_thread_in_its_cache() {
-        const SIZE: usize = 45_000;
+        const SIZE: usize = 90_000;
         let c = class(SIZE);
         let (tell, told) = mpsc::channel::<usize>();
         let (done, wait) = mpsc::channel::<()>();
@@ -1499,7 +1499,7 @@ pub(crate) mod tests {
         alone(
             "large::tests::a_block_grows_and_shrinks_where_it_is",
             || {
-                let sizes = [40_000, 70_000, 300_000, 1 << 20, 3_500_000];
+                let sizes = [70_000, 140_000, 300_000, 1 << 20, 3_500_000];
                 let at = take(sizes[0]) as *mut u8;
                 let to = |old: usize, new: usize| {
                     // SAFETY: the block is the test's, of `old` bytes.

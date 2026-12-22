@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
-use crate::class::{Class, plain};
+use crate::class::{Class, small};
 use crate::{exit, huge, large, slab};
 
 /// The allocator: `#[global_allocator] static ALLOC: Hold = Hold;`.
@@ -22,7 +22,7 @@ unsafe impl GlobalAlloc for Hold {
     // is to be compiled in the program. On Windows it is the other way round.
     #[cfg_attr(not(windows), inline)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        match plain(layout.size(), layout.align()) {
+        match small(layout.size(), layout.align()) {
             Some(class) if !exit::exiting() => slab::alloc(class, layout.size()),
             _ => alloc_any::<false>(layout),
         }
@@ -37,7 +37,7 @@ unsafe impl GlobalAlloc for Hold {
         // SAFETY: by the caller, `ptr` came from `alloc` (or `realloc`) with
         // `layout`, and so from the module of its class; nothing uses it.
         unsafe {
-            match plain(layout.size(), layout.align()) {
+            match small(layout.size(), layout.align()) {
                 Some(class) if !exit::exiting() => slab::free(ptr, class, layout.size()),
                 _ => dealloc_any(ptr, layout),
             }
@@ -89,7 +89,7 @@ unsafe impl GlobalAlloc for Hold {
     }
 }
 
-/// A block of any layout. Apart from [`Hold::alloc`], so that what is plain
+/// A block of any layout. Apart from [`Hold::alloc`], so that what is small
 /// saves no register for the rest.
 #[inline(never)]
 fn alloc_any<const ZEROED: bool>(layout: Layout) -> *mut u8 {
@@ -188,9 +188,9 @@ mod tests {
             4112,
             4113,
             20_000,
-            32_832,
-            32_833,
-            70_000,
+            50_000,
+            65_600,
+            65_601,
             600_000,
             3 << 20,
             17 << 20,

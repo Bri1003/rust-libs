@@ -3,7 +3,7 @@
 //!
 //! [`Hold`] serves a block by its size:
 //!
-//! - up to 32 KiB, from per-thread heaps of pages of blocks of one size, in
+//! - up to 64 KiB, from per-thread heaps of pages of blocks of one size, in
 //!   4 MiB segments, on the plan of mimalloc. There are no locks there: a
 //!   block freed by another thread goes back by one atomic operation.
 //! - up to 256 MiB, from a per-thread cache of free blocks, then from regions

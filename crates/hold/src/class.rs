@@ -9,8 +9,8 @@ const STEPS: usize = 4;
 /// The classes of the slab: [`PLAIN`] of 16, 32, 48 and 64 bytes and then
 /// four per doubling up to 4 KiB, for the blocks aligned to 16 at most; six of
 /// the powers of two from 128, for those aligned up to a page; and the
-/// medium ones, four per doubling up to 32 KiB, aligned to 64.
-pub(crate) const SLAB: usize = MEDIUM + 3 * STEPS;
+/// medium ones, four per doubling up to 64 KiB, aligned to 64.
+pub(crate) const SLAB: usize = MEDIUM + 4 * STEPS;
 
 const PLAIN: usize = 28;
 
@@ -34,13 +34,14 @@ pub const ALIGN: usize = 64;
 const SMALL_MAX: usize = (4 << 10) + SMALL_SLACK;
 
 /// The largest block of the slab: past it a block is *large*.
-pub const SLAB_MAX: usize = (32 << 10) + SLACK;
+pub const SLAB_MAX: usize = (64 << 10) + SLACK;
 
 /// The largest large block: past it a block is rare enough that the system
 /// can make it each time.
 pub const MAX: usize = 256 << 20;
 
-/// `log2` of the power of two over which the large classes start.
+/// `log2` of the power of two over which the large classes start: the first
+/// four are of blocks aligned to more than those of the slab.
 const LARGE_LOW: u32 = (32usize << 10).trailing_zeros();
 
 /// The classes of the large blocks.
@@ -63,17 +64,8 @@ pub(crate) enum Class {
 impl Class {
     #[inline(always)]
     pub(crate) const fn of(size: usize, align: usize) -> Self {
-        if let Some(class) = plain(size, align) {
+        if let Some(class) = small(size, align) {
             return Self::Slab(class);
-        }
-        if size <= 4 << 10 && align <= 4 << 10 {
-            // Blocks of a power of two start at its multiples in their page.
-            let size = if size > align { size } else { align };
-            return Self::Slab(match size.next_power_of_two() {
-                32 => 1,
-                64 => 3,
-                n => PLAIN + n.trailing_zeros() as usize - 7,
-            });
         }
         if size <= SLAB_MAX && align <= ALIGN {
             return Self::Slab(MEDIUM_OF[(size - SLACK).div_ceil(MEDIUM_STEP)] as usize);
@@ -84,7 +76,7 @@ impl Class {
             return Self::Huge;
         }
         let size = size + room;
-        Self::Large(if size <= SLAB_MAX {
+        Self::Large(if size <= (1 << LARGE_LOW) + SLACK {
             0
         } else {
             step_of(size - SLACK, LARGE_LOW)
@@ -92,16 +84,26 @@ impl Class {
     }
 }
 
-/// The plain class of a block, if it has one: what most are.
+/// The class of a block of up to 4 KiB aligned to as many at most: what most
+/// are.
 #[inline(always)]
-pub(crate) const fn plain(size: usize, align: usize) -> Option<usize> {
-    if size > SMALL_MAX || align > SMALL_ALIGN {
-        return None;
-    }
-    // Every plain class is a multiple of 16.
-    let class = PLAIN_OF[size.div_ceil(16)] as usize;
-    // SAFETY: the table has no other (checked below).
-    unsafe { std::hint::assert_unchecked(class < PLAIN) };
+pub(crate) const fn small(size: usize, align: usize) -> Option<usize> {
+    let class = if align <= SMALL_ALIGN {
+        if size > SMALL_MAX {
+            return None;
+        }
+        // Every plain class is a multiple of 16.
+        PLAIN_OF[size.div_ceil(16)]
+    } else {
+        // Blocks of a power of two start at its multiples in their page.
+        let size = if size > align { size } else { align };
+        if size > POWER_MAX {
+            return None;
+        }
+        POWER_OF[(size - 1).ilog2() as usize]
+    } as usize;
+    // SAFETY: the tables have no other (checked below).
+    unsafe { std::hint::assert_unchecked(class < MEDIUM) };
     Some(class)
 }
 
@@ -140,6 +142,26 @@ const PLAIN_OF: [u8; SMALL_MAX / 16 + 1] = {
     table
 };
 
+/// The largest block of a power of two.
+const POWER_MAX: usize = 4 << 10;
+
+/// The class of the blocks of 2^(i + 1) bytes, for alignments over
+/// [`SMALL_ALIGN`].
+const POWER_OF: [u8; POWER_MAX.ilog2() as usize] = {
+    let mut table = [0; POWER_MAX.ilog2() as usize];
+    let mut i = 0;
+    while i < table.len() {
+        // Up to 64 bytes a plain class is as aligned as it is large.
+        table[i] = match 2usize << i {
+            n if n <= 64 => n / 16 - (n >= 16) as usize,
+            _ => PLAIN + i - 6,
+        } as u8;
+        assert!((table[i] as usize) < MEDIUM);
+        i += 1;
+    }
+    table
+};
+
 /// What every medium class is a multiple of, but for the slack.
 const MEDIUM_STEP: usize = 1 << 10;
 
@@ -160,7 +182,7 @@ const MEDIUM_OF: [u8; SLAB_MAX / MEDIUM_STEP + 1] = {
     table
 };
 
-const SLAB_SIZES: [u16; SLAB] = {
+const SLAB_SIZES: [u32; SLAB] = {
     let mut table = [0; SLAB];
     let mut class = 0;
     while class < SLAB {
@@ -172,7 +194,7 @@ const SLAB_SIZES: [u16; SLAB] = {
             128 << (class - PLAIN)
         } else {
             step_size(class - MEDIUM, 12) + SLACK
-        } as u16;
+        } as u32;
         class += 1;
     }
     table
@@ -241,7 +263,7 @@ mod tests {
         for n in MEDIUM..SLAB {
             assert_eq!(Class::of(slab_size(n), 64), Class::Slab(n));
         }
-        for n in 1..LARGE {
+        for n in STEPS..LARGE {
             assert_eq!(Class::of(large_size(n) - SLACK, 8), Class::Large(n));
             assert_eq!(Class::of(large_size(n - 1) + 1, 8), Class::Large(n));
         }
@@ -276,6 +298,8 @@ mod tests {
             }
         }
         assert_eq!(Class::of(1, 8192), Class::Large(0));
+        assert_eq!(Class::of(32 << 10, 4096), Class::Large(0));
+        assert_eq!(Class::of(40 << 10, 4096), Class::Large(1));
         assert_eq!(Class::of(MAX, 4096), Class::Huge);
     }
 }

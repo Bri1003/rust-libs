@@ -1,4 +1,4 @@
-//! Blocks up to 32 KiB, from pages of blocks of one class, on the plan of
+//! Blocks up to 64 KiB, from pages of blocks of one class, on the plan of
 //! mimalloc (Leijen, Zorn, de Moura 2019, «free list sharding»; the pages
 //! that nobody owns, as its version 3).
 //!
@@ -650,7 +650,7 @@ mod tests {
     use std::sync::{Arc, Barrier, mpsc};
 
     use super::*;
-    use crate::class::plain;
+    use crate::class::small;
 
     // The tests run side by side on one set of segments: each takes classes
     // no other does, and looks only at its own blocks.
@@ -680,7 +680,7 @@ mod tests {
 
     /// The blocks a page of the class of `size` has.
     fn per_page(size: usize) -> usize {
-        let page = if plain(size, 8).is_some() {
+        let page = if small(size, 8).is_some() {
             PAGE
         } else {
             8 * PAGE

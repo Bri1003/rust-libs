@@ -8,7 +8,7 @@ at the next take: on Windows, taking 1 MiB and writing to each of its pages cost
 about 116 µs every time, against about 2 µs with a block used again. `Hold` keeps
 what is freed:
 
-- **Up to 32 KiB**, blocks come from pages of blocks of one size, a heap of them
+- **Up to 64 KiB**, blocks come from pages of blocks of one size, a heap of them
   per thread, on the plan of mimalloc. There are no locks there: a block freed
   by another thread goes back by one atomic operation, and a page whose blocks
   are all out belongs to nobody until some come back.
@@ -54,7 +54,11 @@ stacks of threads that are gone. And it takes no memory from a heap of the
 process, whose locks such a thread may have left taken too. What it does not
 cover is the rest of the process: whatever waits with `WaitOnAddress`, the
 standard library's `Mutex` included, can still hang or crash a program whose
-threads were ended.
+threads were ended. Nor does it cover the system: a thread ended half way through its own
+start or end leaves the loader's work undone, and `ExitProcess` then waits for it
+for ever, whichever the allocator (end only threads that are past their start).
+`tests/stepped.rs` tries what hold answers for: it runs a thread an instruction at
+a time and ends it at each, inside what happens once in a process too.
 
 The child of a `fork`, where only one thread is left, goes on using hold as the
 parent does: the thread that forks waits for the others to come out of what they
@@ -228,7 +232,7 @@ was asked for a whole block anew.
   for the owner: it takes them back when it runs out of room there, and looks
   at a few pages of each class when it needs a new one. Until then their memory
   stays.
-- A block of up to 32 KiB is rounded up to its class, about a quarter more at
+- A block of up to 64 KiB is rounded up to its class, about a quarter more at
   most past 96 bytes, and aligned over 16 (over 64 from 4 KiB) it may be twice
   as large. A large one takes addresses for its class, and memory for what was
   asked and up to two pages of 4 KiB more. Used again for a smaller size it
