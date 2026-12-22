@@ -7,12 +7,15 @@
 //! piece and the next.
 
 use std::cell::Cell;
+#[cfg(any(not(windows), miri))]
 use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(test, not(windows), miri))]
+use std::time::Instant;
 
 use crate::large::{self, LISTS, PIECE};
 use crate::lock::{STALL, Wait};
@@ -53,6 +56,33 @@ pub fn advance_ticks(n: u64) {
 /// it goes on, a stopped one does not keep what it no longer uses.
 pub const STOPPED_PERIODS: u64 = 3;
 
+/// The time since the first reading. No `OnceLock` here: a thread may be gone
+/// while it fills one, and the others would wait for it for ever.
+#[cfg(all(windows, not(miri)))]
+fn clock_ns() -> u64 {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    let (mut count, mut per_second) = (0, 0);
+    // SAFETY: each writes one number where it is told, and cannot fail.
+    unsafe {
+        QueryPerformanceCounter(&raw mut count);
+        QueryPerformanceFrequency(&raw mut per_second);
+    }
+    let count = count as u64;
+    let first = match FIRST.load(Relaxed) {
+        0 => FIRST
+            .compare_exchange(0, count, Relaxed, Relaxed)
+            .map_or_else(|first| first, |_| count),
+        first => first,
+    };
+    let ns = u128::from(count.saturating_sub(first)) * 1_000_000_000 / per_second as u128;
+    u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// The time since the first reading.
+#[cfg(any(not(windows), miri))]
 fn clock_ns() -> u64 {
     static FIRST: OnceLock<Instant> = OnceLock::new();
     u64::try_from(FIRST.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)

@@ -14,8 +14,8 @@ repository.workspace = true
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# VirtualAlloc, GlobalMemoryStatusEx for the machine's memory.
-windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+# VirtualAlloc, GlobalMemoryStatusEx for the machine's memory, the clock.
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_Performance", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 mimalloc = { workspace = true }
@@ -23,7 +23,7 @@ loom = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 # GetProcessMemoryInfo, for the memory the benchmark reports; a job, for a test with little memory.
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_ProcessStatus"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_ProcessStatus"] }
 
 [[bench]]
 name = "compare"
