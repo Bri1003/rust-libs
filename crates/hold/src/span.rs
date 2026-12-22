@@ -60,6 +60,19 @@ struct Region {
     top: Cell<usize>,
 }
 
+/// Where memory made up to `end` had better end: with the grain, if most of it
+/// is in there. Windows makes the 16 pages of a whole grain when the first is
+/// written, and those of one with less memory one by one, at twice the cost.
+const fn whole_grain(end: usize) -> usize {
+    if cfg!(windows) && end % GRAIN >= WHOLE_FROM {
+        end.next_multiple_of(GRAIN)
+    } else {
+        end
+    }
+}
+
+const WHOLE_FROM: usize = GRAIN / 2;
+
 /// The bits of a grain's pages that the first `pages` pages of a run take of
 /// its grain `k`.
 fn need(k: usize, pages: usize) -> u16 {
@@ -597,24 +610,31 @@ impl Run {
         self.its_region().pages(self.first, self.grains) * PAGE
     }
 
-    /// Makes its memory up to `end`, where the first `made` bytes have it
-    /// already, and zeroes it from `start` if asked to; false if the system has
-    /// none.
-    pub(crate) fn fill(&self, made: usize, start: usize, end: usize, zeroed: bool) -> bool {
+    /// Makes its memory up to `end` at least, where the first `made` bytes have
+    /// it already, and zeroes it from `start` to there if asked to. How many have
+    /// it then; `None` if the system has none.
+    pub(crate) fn fill(
+        &self,
+        made: usize,
+        start: usize,
+        end: usize,
+        zeroed: bool,
+    ) -> Option<usize> {
         let at = self.start() + made;
+        let all = if made < end { whole_grain(end) } else { made };
         // SAFETY: inside the run, the caller's; then all with memory.
         unsafe {
-            if made < end && !os::commit(at as *mut u8, end - made) {
-                return false;
+            if made < end && !os::commit(at as *mut u8, all - made) {
+                return None;
             }
             if zeroed {
                 self.clear(start, end);
             }
         }
         if made < end {
-            self.set_made(end);
+            self.set_made(all);
         }
-        true
+        Some(all)
     }
 
     /// Its first `bytes`, or all it has, have memory.
@@ -959,6 +979,23 @@ pub(crate) mod tests {
         assert!(unsafe { os::commit(run.start() as *mut u8, pages * PAGE) });
         run.set_made(pages * PAGE);
         run
+    }
+
+    /// Requirement: the last grain of a block that needs most of it is made
+    /// whole, so that the system makes its pages together, and no other is.
+    #[test]
+    #[cfg(windows)]
+    fn a_grain_mostly_needed_is_made_whole() {
+        let run = take_new(9, 4).unwrap();
+        let little = GRAIN + WHOLE_FROM - PAGE;
+        assert_eq!(run.fill(0, 0, little, false), Some(little));
+        assert_eq!(run.warm(), little);
+        assert_eq!(run.fill(little, 0, little + PAGE, false), Some(2 * GRAIN));
+        assert_eq!((run.made(), run.warm()), (2 * GRAIN, 2 * GRAIN));
+        // What is made already is not made more of.
+        assert_eq!(run.fill(2 * GRAIN, 0, PAGE, false), Some(2 * GRAIN));
+        assert_eq!(run.warm(), 2 * GRAIN);
+        assert_eq!(run.give(), 0);
     }
 
     /// Requirement: runs given back are one with their neighbours, whichever

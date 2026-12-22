@@ -136,17 +136,16 @@ impl Block {
     /// zeroed or not; `None`, and the run given back, if the system has no
     /// memory for it.
     fn new(run: Run, start: usize, end: usize, zeroed: bool) -> Option<Self> {
-        let made = run.made();
-        if !run.fill(made, start, end, zeroed) {
+        let Some(made) = run.fill(run.made(), start, end, zeroed) else {
             give_run(run);
             return None;
-        }
+        };
         let block = Self(run.start());
         // SAFETY: the start of the run, with memory.
         unsafe {
             block.header().write(Header {
                 next: 0,
-                made: made.max(end),
+                made,
                 warm: run.warm(),
                 region: run.region(),
                 grains: run.grains(),
@@ -166,11 +165,11 @@ impl Block {
             return true;
         }
         let run = self.run();
-        if !run.fill(made, start, end, zeroed) {
+        let Some(all) = run.fill(made, start, end, zeroed) else {
             return false;
-        }
+        };
         if made < end {
-            self.set(end, run);
+            self.set(all, run);
         }
         true
     }
