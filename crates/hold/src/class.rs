@@ -48,7 +48,7 @@ pub(crate) const LARGE: usize = (MAX.trailing_zeros() - LARGE_LOW) as usize * ST
 
 /// The largest alignment of a large block, and so the farthest from the start
 /// of its run ([`os::GRAIN`]) that one begins.
-const LARGE_ALIGN: usize = os::GRAIN / 2;
+const LARGE_ALIGN: usize = os::GRAIN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {

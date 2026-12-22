@@ -127,9 +127,9 @@ struct Block(usize);
 
 impl Block {
     /// The run of the block at `at`: they are aligned to a grain, and a block
-    /// starts in the first one.
+    /// starts in the first one, past its first byte, or at the end of it.
     fn of(at: *mut u8) -> Self {
-        Self(at.addr() & !(os::GRAIN - 1))
+        Self((at.addr() - 1) & !(os::GRAIN - 1))
     }
 
     /// A block in `run`, the caller's, good for the bytes `start .. end`,
@@ -1502,7 +1502,7 @@ pub(crate) mod tests {
         assert!(cfg!(miri) || starts.len() >= 6, "{starts:?}");
         out.into_iter().for_each(|at| give(at, SIZE));
 
-        for align in [128, 4096, os::GRAIN / 2] {
+        for align in [128, 4096, os::GRAIN / 2, os::GRAIN] {
             let Class::Large(c) = Class::of(SIZE, align) else {
                 panic!("not a large block");
             };

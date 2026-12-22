@@ -208,7 +208,7 @@ was asked for a whole block anew.
   asked and up to two pages of 4 KiB more. Used again for a smaller size it
   keeps the pages it has made: `held` counts them while it is free, and
   `rounding` does not while it is in use.
-- Blocks over 256 MiB, and those aligned over 32 KiB, are made by the system
+- Blocks over 256 MiB, and those aligned over 64 KiB, are made by the system
   each time and given back at each free.
 - What goes back from the pages of small blocks is their memory, not their
   addresses: with few of those (`RLIMIT_AS`, 32 bits) what a burst of small
