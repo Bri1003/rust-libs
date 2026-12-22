@@ -1282,6 +1282,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// Requirement: large blocks of different sizes, one at a time, use the memory
+    /// of the largest and little more.
+    #[test]
+    #[cfg(not(miri))]
+    fn blocks_of_many_sizes_share_their_memory() {
+        alone(
+            "large::tests::blocks_of_many_sizes_share_their_memory",
+            || {
+                if !crate::memory::ROOMY {
+                    return;
+                }
+                for mib in [35, 50, 62, 70, 80, 40, 75] {
+                    let at = take(mib << 20);
+                    give(at, mib << 20);
+                }
+                let held = held_large() >> 20;
+                assert!(held <= 90, "{held} MiB for blocks of up to 80");
+            },
+        );
+    }
+
     /// Requirement: a block in a live thread's cache is taken by another
     /// thread before the system is asked for one.
     #[test]

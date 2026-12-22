@@ -12,13 +12,15 @@ use std::time::{Duration, Instant};
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 22] = [
+const CASES: [&str; 24] = [
     "small-pair",
     "small-churn",
     "medium-churn",
     "large-reuse",
     "large-staggered",
     "large-vary",
+    "big-vary",
+    "aligned",
     "realloc-large",
     "mt-churn",
     "cross-thread",
@@ -206,6 +208,38 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
             let n = 20_000;
             for i in 0..n {
                 give(a, take(a, (1 << 20) + (i % 5) * 40_000));
+            }
+            n
+        }
+        "big-vary" => {
+            // Blocks of 32 to 68 MiB, one at a time.
+            let n = 300;
+            for i in 0..n {
+                give(a, take(a, (32 << 20) + (i % 13) * (3 << 20)));
+            }
+            n
+        }
+        "aligned" => {
+            // Blocks of 128 KiB aligned to 64, as a graphics card asks for.
+            let layout = Layout::from_size_align(128 << 10, 64 << 10).unwrap();
+            let mut set = vec![0usize; 300];
+            let n = 100_000;
+            for _ in 0..n {
+                let i = rng.next() % set.len();
+                // SAFETY: a non-zero size; each block is given back once.
+                unsafe {
+                    if set[i] != 0 {
+                        a.dealloc(set[i] as *mut u8, layout);
+                    }
+                    let at = a.alloc(layout);
+                    assert!(!at.is_null());
+                    at.write(1);
+                    set[i] = at as usize;
+                }
+            }
+            for at in set.into_iter().filter(|at| *at != 0) {
+                // SAFETY: as above.
+                unsafe { a.dealloc(at as *mut u8, layout) };
             }
             n
         }

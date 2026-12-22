@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 use crate::lock::{Mutex, MutexGuard, lock, try_lock};
 use crate::marks::{Marks, Step};
-use crate::memory::addresses_are_few;
+use crate::memory::{ROOMY, addresses_are_few};
 use crate::os::{self, GRAIN, PAGE};
 
 /// Pages of a grain: a bit each in [`Region::made`].
@@ -26,8 +26,10 @@ const _: () = assert!(PAGES == u16::BITS as usize);
 
 /// The first region of a part has these bytes of addresses, and each other as
 /// many as the part has already, up to [`REGION_MAX`]: a block in a large one has
-/// room to grow.
-const REGION: usize = 64 << 20;
+/// room to grow. Where they cost nothing it is long enough for the largest blocks
+/// a cache keeps, side by side: one that only the next region has room for finds
+/// none of the memory of this one.
+const REGION: usize = if ROOMY { 256 << 20 } else { 64 << 20 };
 /// [`REGION`] where addresses are few; and each other a quarter of what the part
 /// has, to leave some to whatever else wants them.
 const REGION_FEW: usize = 4 << 20;
