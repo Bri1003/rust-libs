@@ -10,8 +10,8 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,42 +22,74 @@ static ALLOC: Hold = Hold;
 
 static DONE: AtomicBool = AtomicBool::new(false);
 
+/// Busy threads past their start.
+static STARTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The thread that ends after the others may.
+static GO: AtomicBool = AtomicBool::new(false);
+
+fn started() {
+    STARTED.fetch_add(1, SeqCst);
+}
+
+/// Where one thread leaves blocks for another to free. Not a channel: the
+/// standard library's waits with `WaitOnAddress`, whose queue is on the
+/// stacks of the waiters, so waking one that was ended writes into freed
+/// memory.
+// Each a block of its own: they are what the other thread frees.
+#[expect(clippy::vec_box)]
+struct Batch {
+    _blocks: Vec<Box<[u8; 64]>>,
+}
+
+static BATCH: AtomicPtr<Batch> = AtomicPtr::new(std::ptr::null_mut());
+
+fn free_batch(batch: *mut Batch) {
+    if !batch.is_null() {
+        // SAFETY: from `Box::into_raw`, and swapped out of `BATCH` once.
+        drop(unsafe { Box::from_raw(batch) });
+    }
+}
+
 /// Threads that spend their time where hold takes its locks and passes pages
 /// and blocks from one thread to another.
 fn busy_threads() -> Vec<JoinHandle<()>> {
-    let (tx, rx) = sync_channel::<Vec<Box<[u8; 64]>>>(2);
     vec![
         // A walk of every segment.
         std::thread::spawn(|| {
+            started();
             loop {
                 black_box(hold::held());
             }
         }),
         // Its cache of large blocks.
         std::thread::spawn(|| {
+            started();
             loop {
                 black_box(vec![1u8; 1 << 20]);
             }
         }),
         // The locks of the parts: no cache.
         std::thread::spawn(|| {
+            started();
             hold::flush_thread();
             loop {
                 black_box(vec![1u8; 2 << 20]);
             }
         }),
         // Small blocks freed by another thread: full pages taken on.
-        std::thread::spawn(move || {
+        std::thread::spawn(|| {
+            started();
             loop {
-                let batch = (0..400).map(|_| Box::new([1u8; 64])).collect();
-                if tx.send(batch).is_err() {
-                    break;
-                }
+                let _blocks = (0..400).map(|_| Box::new([1u8; 64])).collect();
+                let old = BATCH.swap(Box::into_raw(Box::new(Batch { _blocks })), SeqCst);
+                free_batch(old);
             }
         }),
-        std::thread::spawn(move || {
-            for batch in rx {
-                drop(batch);
+        std::thread::spawn(|| {
+            started();
+            loop {
+                free_batch(BATCH.swap(std::ptr::null_mut(), SeqCst));
             }
         }),
     ]
@@ -103,17 +135,23 @@ fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
 
     // A thread that ends after the call, with a heap and a cache of its own.
     let (ready_tx, ready) = channel::<()>();
-    let (go, go_rx) = channel::<()>();
     let ending = std::thread::spawn(move || {
         let small = Box::new([1u8; 17]);
         black_box(vec![1u8; 3 << 20]);
         ready_tx.send(()).unwrap();
-        go_rx.recv().unwrap();
+        while !GO.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(small);
     });
     ready.recv().unwrap();
 
     let threads = busy_threads();
+    // Ended only past their start, where a thread has locks of the system's
+    // that hold cannot answer for.
+    while STARTED.load(SeqCst) < threads.len() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(200));
     // A block held in this thread's cache, of a class nobody else takes.
     black_box(vec![1u8; 5 << 20]);
@@ -127,7 +165,7 @@ fn a_process_ending_with_dead_threads_does_not_wait_for_them() {
     // A cache given up past the limit goes back to the system: with room
     // for nothing, the ending thread's would show.
     hold::set_hold_limit(1);
-    go.send(()).unwrap();
+    GO.store(true, SeqCst);
     ending.join().unwrap();
     // Nothing is given back from here: a few turns only.
     for _ in 0..3 {
