@@ -499,12 +499,14 @@ fn large_blocks() {
     drop((0..3).map(|_| vec![1u8; 192 << 10]).collect::<Vec<_>>());
     set_decay(Duration::ZERO);
     let start = Instant::now();
-    while held_large() > 112 << 10 && start.elapsed() < Duration::from_secs(10) {
+    // One of the others stays: two grains, whole on Windows.
+    let one = 128 << 10;
+    while held_large() > one && start.elapsed() < Duration::from_secs(10) {
         drop(vec![0u8; 100_000]);
     }
     set_decay(Duration::MAX);
     assert!(
-        held_large() <= 112 << 10,
+        held_large() <= one,
         "held {} after the decays",
         held_large()
     );
