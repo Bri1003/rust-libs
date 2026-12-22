@@ -76,7 +76,7 @@ fn what_is_held_is_not_missing() {
         std::thread::spawn(|| ()).join().unwrap();
         limit_memory();
         let _kept: Vec<Vec<u8>> = (0..KEEPERS)
-            .map(|_| std::thread::spawn(|| vec![1; 40_000]).join().unwrap())
+            .map(|_| std::thread::spawn(|| vec![1; 70_000]).join().unwrap())
             .collect();
         for &size in RUNS[run.parse::<usize>().unwrap()] {
             let got = fill(size);

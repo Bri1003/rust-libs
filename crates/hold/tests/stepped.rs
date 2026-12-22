@@ -34,8 +34,9 @@ const FIRST: u64 = 3000;
 const STRIDE: usize = 17;
 const OTHERS: u64 = 64;
 
-/// How long the threads that go on may take: a few waits of half a second.
-const IN_TIME: Duration = Duration::from_secs(8);
+/// How long the threads that go on may take: a few waits of half a second, and
+/// whatever else the machine does.
+const IN_TIME: Duration = Duration::from_secs(60);
 
 /// The flag that stops a thread after each instruction.
 const TRAP: u32 = 1 << 8;

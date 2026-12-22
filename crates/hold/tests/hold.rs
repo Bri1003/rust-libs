@@ -252,7 +252,7 @@ fn a_block_finds_what_one_of_its_size_left() {
     // Without a cache, and more of them than there are places to start at.
     std::thread::spawn(|| {
         flush_thread();
-        let used = || drop([(); 100].map(|()| Vec::<u8>::with_capacity(40_000)));
+        let used = || drop([(); 100].map(|()| Vec::<u8>::with_capacity(70_000)));
         used();
         let made = misses().0;
         used();

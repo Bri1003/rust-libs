@@ -465,11 +465,13 @@ fn sweep(h: &Heap) {
 
 /// Whether `p`, in its heap's list with no block out, is one too many there.
 /// The only page of a class stays: a take and a free in turn would free it
-/// and start it over and over. Not if it was used past its first [`PAGE`]
-/// bytes (a medium one): a thread that then does nothing would keep them.
+/// and start it over and over. Not if it was used past its first bytes, as many
+/// as the largest block has (a medium one): a thread that then does nothing
+/// would keep them.
 #[inline(always)]
 fn spare(p: &Page) -> bool {
-    p.prev.load(Relaxed) | p.next.load(Relaxed) != 0 || p.bump.load(Relaxed) as usize > PAGE
+    p.prev.load(Relaxed) | p.next.load(Relaxed) != 0
+        || p.bump.load(Relaxed) as usize > class::SLAB_MAX
 }
 
 /// Frees a page of the caller's, in no list and with no block out.
@@ -866,18 +868,20 @@ mod tests {
     /// empty, if it was used past the first steps; used little, it is.
     #[test]
     fn an_idle_thread_keeps_little() {
-        const SIZE: usize = 19_000;
         on_a_thread(|| {
             let id = HEAP.with(|h| {
                 h.start();
                 h.id.get()
             });
-            for (blocks, kept) in [(2, true), (per_page(SIZE), false)] {
-                let out: Vec<usize> = (0..blocks).map(|_| take(SIZE)).collect();
-                let p = page_at(out[0], SIZE);
-                assert!(out.iter().all(|at| std::ptr::eq(page_at(*at, SIZE), p)));
-                out.iter().for_each(|at| give(*at, SIZE));
-                assert_eq!(p.owner.load(Relaxed) == id, kept, "{blocks} blocks");
+            // Of the largest class one block is past the first steps of others.
+            for (size, few) in [(19_000, 2), (class::SLAB_MAX, 1)] {
+                for (blocks, kept) in [(few, true), (per_page(size), false)] {
+                    let out: Vec<usize> = (0..blocks).map(|_| take(size)).collect();
+                    let p = page_at(out[0], size);
+                    assert!(out.iter().all(|at| std::ptr::eq(page_at(*at, size), p)));
+                    out.iter().for_each(|at| give(*at, size));
+                    assert_eq!(p.owner.load(Relaxed) == id, kept, "{blocks} of {size}");
+                }
             }
         });
     }
