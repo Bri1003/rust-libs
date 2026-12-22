@@ -10,6 +10,8 @@
 //!   other threads' caches, for a block from [`GATHER`] up all that the full ones
 //!   hold, and only then the system, which adds what is missing to the free run
 //!   that has the most memory.
+//! - A block taken from another thread's part goes back there soon: a cache keeps
+//!   [`FOREIGN_KEPT`] of them.
 //! - The memory held is at most [`hold_limit`] bytes. A cache has a credit:
 //!   bytes of the limit that are its own, full or not, so that a thread that
 //!   takes and gives in turn writes nothing that others read.
@@ -82,6 +84,11 @@ fn limit_bytes() -> i64 {
 /// past them what it holds goes to the regions, to serve the other sizes.
 const CACHE_KEPT: i64 = 6 << 20;
 
+/// Bytes of blocks of other threads' parts a cache keeps: past them all it
+/// holds goes to the regions. A thread that only gives back what another takes
+/// would keep from it all the memory a cache may hold.
+const FOREIGN_KEPT: i64 = 1 << 20;
+
 /// From this many grains on (1 MiB), a block for which no free run has the memory
 /// has the full caches of all threads emptied before the system makes any: that
 /// costs microseconds, and the pages of such a block hundreds.
@@ -105,6 +112,10 @@ struct Header {
     grains: usize,
     /// How far in its block starts, unless an alignment says otherwise.
     start: usize,
+    /// The part of its region.
+    part: usize,
+    /// In a cache: it is of the part of another thread than the cache's.
+    foreign: bool,
 }
 
 const _: () = assert!(size_of::<Header>() <= ALIGN);
@@ -140,6 +151,8 @@ impl Block {
                 region: run.region(),
                 grains: run.grains(),
                 start: start_of(run.start(), ALIGN),
+                part: run.part(),
+                foreign: false,
             });
         }
         Some(block)
@@ -191,6 +204,26 @@ impl Block {
     fn warm(self) -> i64 {
         // SAFETY: as in `made`.
         unsafe { (*self.header()).warm as i64 }
+    }
+
+    /// Its bytes with memory if it is of another thread's part, else 0.
+    fn foreign(self) -> i64 {
+        // SAFETY: as in `made`.
+        if unsafe { (*self.header()).foreign } {
+            self.warm()
+        } else {
+            0
+        }
+    }
+
+    /// Says whether it is of another part than `mine`.
+    fn mark_foreign(self, mine: usize) -> bool {
+        // SAFETY: as in `made`.
+        unsafe {
+            let foreign = (*self.header()).part != mine;
+            (*self.header()).foreign = foreign;
+            foreign
+        }
     }
 
     fn next(self) -> usize {
@@ -254,6 +287,8 @@ struct Chain {
     len: usize,
     /// Their bytes with memory.
     warm: i64,
+    /// Those of other threads' parts.
+    foreign: i64,
     /// All there were to take.
     whole: bool,
 }
@@ -264,6 +299,7 @@ impl Chain {
         last: 0,
         len: 0,
         warm: 0,
+        foreign: 0,
         whole: true,
     };
 
@@ -274,6 +310,7 @@ impl Chain {
             self.head = other.head;
             self.len += other.len;
             self.warm += other.warm;
+            self.foreign += other.foreign;
         }
     }
 
@@ -326,6 +363,7 @@ impl Free {
             let warm = block.warm();
             *most = most.saturating_sub(warm as usize);
             chain.warm += warm;
+            chain.foreign += block.foreign();
             chain.len += 1;
             chain.last = block.0;
             self.head = block.next();
@@ -373,6 +411,8 @@ struct Cache {
     bytes: AtomicI64,
     /// Its part of [`COUNTED`], at least `bytes`.
     credit: AtomicI64,
+    /// Bytes of the blocks in it that are of other threads' parts.
+    foreign: AtomicI64,
 }
 
 static CACHE: [Cache; CACHES] = [const {
@@ -382,6 +422,7 @@ static CACHE: [Cache; CACHES] = [const {
         classes: AtomicU64::new(0),
         bytes: AtomicI64::new(0),
         credit: AtomicI64::new(0),
+        foreign: AtomicI64::new(0),
     }
 }; CACHES];
 
@@ -429,6 +470,10 @@ impl Cache {
         if more > 0 && !self.ask(more.max(credit_step(limit)), limit) && !self.ask(more, limit) {
             return false;
         }
+        if block.mark_foreign(my_part()) {
+            self.foreign
+                .store(self.foreign.load(Relaxed) + block.warm(), Relaxed);
+        }
         lists[class].push(block);
         self.bytes.store(bytes, Relaxed);
         self.mark(class, true);
@@ -448,6 +493,11 @@ impl Cache {
         let block = lists[class].pop()?;
         let bytes = self.bytes.load(Relaxed) - block.warm();
         self.bytes.store(bytes, Relaxed);
+        let foreign = block.foreign();
+        if foreign != 0 {
+            self.foreign
+                .store(self.foreign.load(Relaxed) - foreign, Relaxed);
+        }
         self.mark(class, lists[class].len > 0);
         Some(block)
     }
@@ -468,6 +518,8 @@ impl Cache {
         for count in [&self.bytes, &self.credit] {
             count.store(count.load(Relaxed) - chain.warm, Relaxed);
         }
+        self.foreign
+            .store(self.foreign.load(Relaxed) - chain.foreign, Relaxed);
         self.mark(class, lists[class].len > 0);
     }
 
@@ -753,6 +805,10 @@ pub(crate) unsafe fn free(at: *mut u8, class: usize, size: usize) {
     let block = Block::of(at);
     slab::note_rounding(-((end_of(at.addr() - block.0, size) - size) as i64));
     if let Some((_, cache)) = my_cache() {
+        // Before this block goes in: taken again at once, it stays.
+        if cache.foreign.load(Relaxed) > FOREIGN_KEPT {
+            empty_cache(cache);
+        }
         // What it does not take may need the credit it does not use.
         // SAFETY: the calling thread's cache; `push` touches the lists only.
         let kept = unsafe {
@@ -1186,6 +1242,46 @@ pub(crate) mod tests {
         );
     }
 
+    /// Requirement: a thread that only gives back what another takes does not
+    /// keep the memory from it, but for a little; one block given and taken
+    /// again stays with it, whatever its size.
+    #[test]
+    fn what_another_thread_took_goes_back_to_its_part() {
+        alone(
+            "large::tests::what_another_thread_took_goes_back_to_its_part",
+            || {
+                const SIZE: usize = 200_000;
+                let blocks = [(); 40].map(|()| take(SIZE));
+                let (done, wait) = mpsc::channel::<()>();
+                let (tell, told) = mpsc::channel::<i64>();
+                let giver = std::thread::spawn(move || {
+                    blocks.iter().for_each(|at| give(*at, SIZE));
+                    let (_, cache) = my_cache().expect("a cache");
+                    tell.send(cache.bytes.load(Relaxed)).unwrap();
+                    wait.recv().unwrap();
+                    let foreign = || cache.foreign.load(Relaxed);
+                    empty_cache(cache);
+                    assert_eq!(foreign(), 0, "gone and still counted");
+                    // More than is kept, and alone.
+                    let big = take(3 << 20);
+                    for _ in 0..3 {
+                        give(big, 3 << 20);
+                        assert_eq!(take(3 << 20), big, "not in its cache");
+                    }
+                    assert_eq!(foreign(), 0);
+                });
+                let kept = told.recv().unwrap();
+                assert!(kept <= FOREIGN_KEPT + 2 * SIZE as i64, "{kept} kept");
+                let made = made_anew();
+                let again = [(); 30].map(|()| take(SIZE));
+                assert_eq!(made_anew(), made, "the system was asked");
+                again.iter().for_each(|at| give(*at, SIZE));
+                done.send(()).unwrap();
+                giver.join().unwrap();
+            },
+        );
+    }
+
     /// Requirement: a block in a live thread's cache is taken by another
     /// thread before the system is asked for one.
     #[test]
@@ -1466,6 +1562,8 @@ pub(crate) mod tests {
                 region: 0,
                 grains: 1,
                 start: ALIGN,
+                part: 0,
+                foreign: false,
             })
             .collect()
     }

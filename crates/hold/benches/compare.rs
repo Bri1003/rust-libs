@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 const ALLOCATORS: [&str; 3] = ["hold", "mimalloc", "system"];
 
-const CASES: [&str; 21] = [
+const CASES: [&str; 22] = [
     "small-pair",
     "small-churn",
     "medium-churn",
@@ -31,6 +31,7 @@ const CASES: [&str; 21] = [
     "mt-large-churn",
     "mt-large-grow",
     "cross-large",
+    "mt-cross-large",
     "arrays",
     "tail-phases",
     "tail-event",
@@ -413,6 +414,26 @@ fn run<A: GlobalAlloc + Sync>(a: &A, case: &str) -> usize {
                 drop(tx);
             });
             n
+        }
+        "mt-cross-large" => {
+            // As cross-large, of many sizes and with eight pairs side by side:
+            // half of the threads have all they gave back in hand, and the others
+            // need it.
+            const ROUNDS: usize = 3000;
+            const BATCH: usize = 20;
+            on_all(8, |t| {
+                let (tx, rx) = sync_channel::<Vec<Block>>(4);
+                std::thread::scope(|s| {
+                    s.spawn(|| rx.into_iter().flatten().for_each(|b| give(a, b)));
+                    let mut rng = Rng(t as u64 * 7919 + 1);
+                    for _ in 0..ROUNDS {
+                        let batch = (0..BATCH).map(|_| take(a, rng.size(64 << 10, 512 << 10)));
+                        tx.send(batch.collect()).unwrap();
+                    }
+                    drop(tx);
+                });
+            });
+            8 * ROUNDS * BATCH
         }
         "arrays" => {
             // Reads of the same index of 32 arrays, one after the other, all

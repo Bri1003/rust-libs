@@ -555,6 +555,10 @@ impl Run {
         self.region
     }
 
+    pub(crate) fn part(&self) -> usize {
+        self.its_region().part
+    }
+
     pub(crate) fn start(&self) -> usize {
         self.region + self.first * GRAIN
     }
