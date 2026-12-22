@@ -103,10 +103,11 @@ same cases, one process each (`benches/compare.rs`). Windows 11, Ryzen 7
 | `tail-phases` | 1625.1 | 1716.2 | 53050.9 | 239 / 257 / 3 |
 | `tail-event` | 148.2 | 150.2 | 249.4 | 48 / 44 / 3 |
 
-`large-reuse` is the case where Hold is well behind. It writes a byte of each
-block every 4 KiB exactly, so all its writes fall in one set of the first cache,
-and which addresses the blocks have decides the time. With the writes 4160
-bytes apart (`large-staggered`) Hold is ahead.
+`large-reuse` is a case where Hold is behind. It writes a byte of each block
+every 4 KiB exactly, so all its writes fall in one set of the first cache, and
+which addresses the blocks have decides the time. The calls themselves, with one
+byte written, are 2 ns of it more than mimalloc's (15.9 against 13.8). With the
+writes 4160 bytes apart (`large-staggered`) Hold is ahead.
 
 `mt-large-grow` (jobs of different sizes side by side, with buffers that double up
 to 16 MiB) was measured on 0.4.1, with other programs running. What counts there
@@ -130,13 +131,32 @@ runs the times differ by 3-15%, more in `big-vary` and in 0.4.1's
 
 `mt-cross-large` is eight pairs of threads, one taking blocks of 64 to 512 KiB and
 the other giving them back; `aligned` blocks of 128 KiB aligned to 64;
-`big-vary` blocks of 32 to 68 MiB, one at a time. `mt-large-churn` and
-`cross-large` came out up to 4% slower than in 0.4.1, less than the noise.
+`big-vary` blocks of 32 to 68 MiB, one at a time. That gain has a price: a cache
+that keeps little of what other threads took makes `cross-large` 1-5% slower than
+in 0.4.1, and `mt-large-churn` 1-16%, with a tenth less memory (21 pairs of runs,
+95% interval).
 
-Where mimalloc is ahead, in cases tried by hand: blocks of 32 to 64 KiB taken by
-one thread and given back by another (74 ns against 36), large blocks on memory
-never used before (a fifth), and half a gigabyte of live blocks of 32 to 64 KiB
-replaced at random (a seventh).
+What 0.4.3 changed, against 0.4.2 and mimalloc taking turns, median of 9 runs with
+other programs running, so the times are longer than above:
+
+| Case | 0.4.3 ns/op | 0.4.2 ns/op | mimalloc ns/op | Peak MiB (0.4.3 / 0.4.2 / mimalloc) |
+| --- | --- | --- | --- | --- |
+| `mt-cross-medium` | 15.5 | 36.1 | 21.7 | 44 / 36 / 67 |
+| `aligned-small` | 3.5 | 6.0 | 4.3 | 5 / 5 / 5 |
+| `live-medium` | 161 | 212 | 300 | 597 / 620 / 597 |
+| `medium-churn` | 48.2 | 55.0 | 72.8 | 45 / 43 / 58 |
+| `first-large` | 26270 | 29960 | 24220 | 939 / 898 / 964 |
+| `live-large` | 508 | 495 | 693 | 1124 / 1088 / 1075 |
+
+`mt-cross-medium` is `mt-cross-large` with blocks of 32 to 64 KiB; `aligned-small`
+small blocks aligned to 64; `live-medium` and `live-large` half a gigabyte and
+more of live blocks replaced at random; `first-large` large blocks on memory never
+used before.
+
+Where mimalloc is ahead: `first-large`, by about a tenth, and `large-reuse`. In
+the first the time is the system's, which makes the pages: the same calls with no
+allocator around them cost as much for the same memory, and less only with more of
+it made than is asked for.
 
 `small-churn` moves between 10 and 13 ns with where the compiler puts the code,
 the source being the same.
@@ -238,6 +258,12 @@ was asked for a whole block anew.
   asked and up to two pages of 4 KiB more. Used again for a smaller size it
   keeps the pages it has made: `held` counts them while it is free, and
   `rounding` does not while it is in use.
+- The free memory of blocks of up to 64 KiB is not under the limit on what is held:
+  only the decay gives it back, and up to 4 MiB at a time a large block that needs
+  new memory. `release` leaves it. Half a gigabyte of blocks of 32 to 64 KiB freed
+  at once stays until then.
+- On Windows the last grain of a large block has all its memory when at least half
+  of it is needed: up to 32 KiB more a block, for faults that cost half as much.
 - Blocks over 256 MiB, and those aligned over 64 KiB, are made by the system
   each time and given back at each free.
 - What goes back from the pages of small blocks is their memory, not their
