@@ -348,17 +348,40 @@ enum Carved {
 /// before its use.
 const BATCH: usize = 4 << 10;
 
+/// For blocks of which those bytes have few, as many as [`BATCH_BLOCKS`] up to
+/// these: each touches a page of the system at most.
+const BATCH_MOST: usize = 4 * BATCH;
+const BATCH_BLOCKS: usize = 8;
+
+/// The bytes put on the list at a time for blocks of `size`: one's at least.
+const fn batch(size: usize) -> usize {
+    let few = BATCH_BLOCKS * size;
+    let bytes = if few < BATCH {
+        BATCH
+    } else if few < BATCH_MOST {
+        few
+    } else {
+        BATCH_MOST
+    };
+    if bytes < size { size } else { bytes }
+}
+
 /// Puts the next blocks never handed out of `p`, of `class` and with an empty
 /// free list, on it.
 fn carve(p: &Page, class: usize) -> Carved {
     let size = slab_size(class);
     let place = Place::of_page(p);
     let bump = p.bump.load(Relaxed) as usize;
-    let n = ((place.bytes() - bump) / size).min((BATCH / size).max(1));
+    // Counted without a division: small pages come by here often.
+    let most = place.bytes().min(bump + batch(size));
+    let (mut end, mut n) = (bump, 0);
+    while end + size <= most {
+        end += size;
+        n += 1;
+    }
     if n == 0 {
         return Carved::NoRoom;
     }
-    let end = bump + n * size;
     let made = p.made.load(Relaxed) as usize;
     if end > made {
         if !place.make(end.next_multiple_of(PAGE)) {
