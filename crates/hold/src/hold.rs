@@ -24,12 +24,12 @@ unsafe impl GlobalAlloc for Hold {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match plain(layout.size(), layout.align()) {
             Some(class) if !exit::exiting() => slab::alloc(class, layout.size()),
-            _ => alloc_any(layout, false),
+            _ => alloc_any::<false>(layout),
         }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        alloc_any(layout, true)
+        alloc_any::<true>(layout)
     }
 
     #[cfg_attr(not(windows), inline)]
@@ -92,7 +92,7 @@ unsafe impl GlobalAlloc for Hold {
 /// A block of any layout. Apart from [`Hold::alloc`], so that what is plain
 /// saves no register for the rest.
 #[inline(never)]
-fn alloc_any(layout: Layout, zeroed: bool) -> *mut u8 {
+fn alloc_any<const ZEROED: bool>(layout: Layout) -> *mut u8 {
     // Blocks of the system are zeroed already.
     if exit::exiting() {
         return exit::block(layout);
@@ -101,13 +101,13 @@ fn alloc_any(layout: Layout, zeroed: bool) -> *mut u8 {
     match Class::of(size, layout.align()) {
         Class::Slab(class) => {
             let block = slab::alloc(class, size);
-            if zeroed && !block.is_null() {
+            if ZEROED && !block.is_null() {
                 // SAFETY: a block just taken, of `size` bytes at least.
                 unsafe { block.write_bytes(0, size) };
             }
             block
         }
-        Class::Large(class) => large::alloc(class, size, layout.align(), zeroed),
+        Class::Large(class) => large::alloc(class, size, layout.align(), ZEROED),
         Class::Huge => huge::alloc(size, layout.align()),
     }
 }

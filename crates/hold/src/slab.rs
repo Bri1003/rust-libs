@@ -234,6 +234,7 @@ fn pop(p: &Page) -> Option<usize> {
 /// A block of `class` for `size` bytes, null if the system has no memory.
 #[inline(always)]
 pub(crate) fn alloc(class: usize, size: usize) -> *mut u8 {
+    debug_assert!(class < class::SLAB);
     HEAP.with(|h| {
         // The common take, from the first page with room.
         if let Some(p) = h.avail[class].first()

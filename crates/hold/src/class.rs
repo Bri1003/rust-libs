@@ -61,6 +61,7 @@ pub(crate) enum Class {
 }
 
 impl Class {
+    #[inline(always)]
     pub(crate) const fn of(size: usize, align: usize) -> Self {
         if let Some(class) = plain(size, align) {
             return Self::Slab(class);
