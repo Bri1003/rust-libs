@@ -15,7 +15,8 @@ what is freed:
 - **Up to 256 MiB**, a block is a run of 64 KiB grains in regions the threads
   share, in 16 parts with a lock each. A free one stays first in its thread's
   cache; past that it is one with the free memory next to it, and serves blocks
-  of any size. Before the system makes memory for one of 1 MiB or more, the full
+  of any size. Of blocks another thread took a cache keeps 1 MiB, so one that only
+  gives back does not keep the memory from the one that takes. Before the system makes memory for one of 1 MiB or more, the full
   caches of all the threads are emptied into the regions; if it still has to, it
   adds what is missing where most of the memory is, and up to 4 MiB of small
   pages that a phase now over has left go back to it. A block grows and shrinks
@@ -106,7 +107,32 @@ bytes apart (`large-staggered`) Hold is ahead.
 `mt-large-grow` (jobs of different sizes side by side, with buffers that double up
 to 16 MiB) was measured on 0.4.1, with other programs running. What counts there
 is the peak: 675 MiB, against 727 of hold 0.4.0 and 842 of mimalloc. The other
-rows are of 0.4.0: 0.4.1, run against it, showed no difference beyond the noise.
+rows are of 0.4.0: 0.4.1, run against it, showed no difference beyond the noise,
+and 0.4.2 only in those below.
+
+What 0.4.2 changed, against 0.4.1 and mimalloc taking turns, median of 11 runs,
+again with other programs running: between a quarter and three quarters of the
+runs the times differ by 3-15%, more in `big-vary` and in 0.4.1's
+`mt-cross-large`.
+
+| Case | 0.4.2 ns/op | 0.4.1 ns/op | mimalloc ns/op | Peak MiB (0.4.2 / 0.4.1 / mimalloc) |
+| --- | --- | --- | --- | --- |
+| `mt-cross-large` | 96.6 | 1270 | 119 | 90 / 467 / 276 |
+| `aligned` | 29.9 | 3256 | 58.7 | 7 / 6 / 6 |
+| `big-vary` | 125483 | 139744 | 130734 | 73 / 191 / 73 |
+| `mt-burst` | 1.7 | 2.4 | 6.4 | 44 / 45 / 68 |
+| `burst` | 14.3 | 15.5 | 19.9 | 18 / 18 / 28 |
+| `large-staggered` | 18.7 | 20.0 | 22.7 | 5 / 5 / 5 |
+
+`mt-cross-large` is eight pairs of threads, one taking blocks of 64 to 512 KiB and
+the other giving them back; `aligned` blocks of 128 KiB aligned to 64;
+`big-vary` blocks of 32 to 68 MiB, one at a time. `mt-large-churn` and
+`cross-large` came out up to 4% slower than in 0.4.1, less than the noise.
+
+Where mimalloc is ahead, in cases tried by hand: blocks of 32 to 64 KiB taken by
+one thread and given back by another (74 ns against 36), large blocks on memory
+never used before (a fifth), and half a gigabyte of live blocks of 32 to 64 KiB
+replaced at random (a seventh).
 
 `small-churn` moves between 10 and 13 ns with where the compiler puts the code,
 the source being the same.
@@ -214,7 +240,7 @@ was asked for a whole block anew.
   addresses: with few of those (`RLIMIT_AS`, 32 bits) what a burst of small
   blocks took is not there for large ones. The addresses of large blocks go back
   a region at a time, once nothing in it is in use. A region has 64 MiB of them
-  or more; with 32 bits, on the BSDs and illumos, and on Linux with `RLIMIT_AS`
+  or more, on Windows and macOS 256; with 32 bits, on the BSDs and illumos, and on Linux with `RLIMIT_AS`
   or strict overcommit, the first ones have 4 MiB.
 - On Linux, `mlockall(MCL_FUTURE)` has the system fill at once what hold only
   reserves: 4 MiB at a time for small blocks, 64 MiB or more for large ones;
