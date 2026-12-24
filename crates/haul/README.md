@@ -88,11 +88,13 @@ Not taken yet on a quiet machine. The programs that take them:
   and other ways to read a file on a disk, one process each, taking turns. It is a
   package of its own, since some of those ask for a later Rust.
 
-The file is to be some hours old, and the disk to have had little written to it
-meanwhile. An SSD keeps what is written where it is quick to read, and moves it
-later: of one file, on one disk, the completion port alone read 4.4 GB/s just after
-it was written, and 1.4 when it had been moved. So the first run makes the file, and
-says how old it is; the one to believe is another day's.
+The file is to be some hours old, the disk to have had little written to it
+meanwhile, and nothing else to be at work on it. An SSD keeps what is written where
+it is quick to read, and moves it later: of one file, on one disk, the completion
+port alone read 4.4 GB/s just after it was written, and 1.4 when it had been moved.
+So the first run makes the file, and says how old it is; the one to believe is
+another day's. And Windows optimizes the drives now and then by itself: while it did,
+reads here went at a tenth of their speed or less.
 
 4000 reads of 140 KiB wait all the time, and every 3 ms comes an urgent one; median
 (worst) of 10 runs.
