@@ -29,6 +29,9 @@ jobs:
       BCRANS_PATHS: ${{ matrix.paths }}
       # How haul is to read here: a test fails if it falls back to another way.
       HAUL_SYSTEM: ${{ matrix.reads }}
+      # On Linux, by the ring that costs less, and past the cache.
+      HAUL_RING: deferred
+      HAUL_DIRECT: 1
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt

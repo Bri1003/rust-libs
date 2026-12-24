@@ -12,21 +12,31 @@ still change:
 - **The order is the program's.** Each read has a rank: urgent or not, then a
   number (the lower goes first), then who came first. While it waits it can be
   given another, or be cancelled, and then it never goes to the disk. Urgent
-  reads do not wait for the limit on what is there.
+  reads do not wait for the others: they have a limit of their own, as large.
 - **The limit is measured**: four times the bandwidth of the disk by the latency
-  of a read that has it to itself, between 512 KiB and half of the arena. With one
-  you fix yourself no clock is read: the same calls and the same ends of reads
-  give the same reads.
+  of a read with little beside it, between 512 KiB and half of the arena. To know
+  that latency now and then a little less is started for a moment, and the disk is
+  never empty for it. With a limit you fix yourself no clock is read, but where a
+  long read waits for memory and nothing else can go: the same calls and the same
+  ends of reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
-  between them that nobody asked for. Those longer than that go in pieces, each in
-  its turn.
-- **Nothing is copied, and nothing is allocated** once it is made. The bytes come
-  past the cache of the system, where it can be gone around, into one arena, and a
-  `Block` is a part of it, given back when it is dropped. Any place and any length
-  will do: whole pages are read, and the block is what was asked for.
+  between them that nobody asked for. If it goes wrong each is read again by
+  itself, and only those that cannot be read have the error. Those longer than that
+  go in pieces, each in its turn.
+- **Nothing is copied, and nothing is allocated** once it is made, but by `open`.
+  The bytes come past the cache of the system, where it can be gone around, into
+  one arena, and a `Block` is a part of it, given back when it is dropped. Any
+  place and any length will do: whole pages are read, and the block is what was
+  asked for.
 - **Who is slow to collect stops the reads**: what waits has no memory, and with
   the arena full nothing more is read, but for the urgent, which have an eighth of
-  it to themselves.
+  it to themselves. `Stats::wanted` says so.
+- **Long reads and short ones do not stop each other.** A read needs its memory in a
+  row. While there is none for the first, those of a shorter class (up to 16, 64
+  and 256 KiB, and longer) go before it; once they have had an eighth of the arena,
+  a place is kept for it, that nobody else gets. If the place is all that is left
+  and nothing is read for a quarter of a second, it is given up until twice as much
+  has gone by.
 - **From the disk to the GPU in one copy**: the arena is memory of the process,
   aligned to 4 KiB, that a graphics API can import
   (`VK_EXT_external_memory_host`); `Block::offset` is where to copy from.
@@ -34,7 +44,7 @@ still change:
 ```rust
 use haul::{Config, Hauler, Rank, Read};
 
-let hauler = Hauler::new(Config::default())?;
+let hauler = Hauler::new(Config::new().arena(256 << 20))?;
 let file = hauler.open("tiles.bin")?;
 let mut tickets = Vec::new();
 let rank = Rank { urgent: false, order: tick };
@@ -45,10 +55,10 @@ let bytes: haul::Block = done.data?;
 ```
 
 One thread starts the reads and is told when they end: by a completion port on
-Windows, by io_uring on Linux. Where io_uring is missing or forbidden, as in many
-containers, and on the other unixes, 32 threads wait for a read each.
-`Hauler::system` says which it is, and `Hauler::stats` what it is doing and what it
-has measured.
+Windows, by io_uring on Linux. Where io_uring is missing, as before Linux 5.11, or
+forbidden, as in many containers, and on the other unixes, 32 threads wait for a
+read each. `Hauler::system` says which it is, and `Hauler::stats` what it is doing
+and what it has measured.
 
 ## When it is of no use
 
@@ -95,37 +105,43 @@ Not taken yet on a quiet machine. The programs that take them:
 - It is tried on a disk made up for the tests, with a clock of its own, that ends
   reads in any order, short, in error or never: thousands of seeds, each played
   twice for the same reads in the same order. It is tried on real files, with the
-  free pages of the arena shut to whoever touches them, with a file locked by
-  another or cut short, and with a look at the memory after a system is dropped in
-  the middle of its reads. loom goes through the ways the threads can meet, those
-  of the fallback too, on the code that runs. Miri goes through all but what is
-  asked of the systems: the memory of the arena, the completion port, io_uring and
-  going around the cache.
+  free pages of the arena shut to the program and to the reads that start then,
+  with a file locked by another or cut short, and with a look at the memory after a
+  system is dropped in the middle of its reads. loom goes through the ways the
+  threads can meet, those of the fallback too, on the code that runs: all those
+  with no more than two or three switches from a thread that could have gone on.
+  Miri goes through all but what is asked of the systems: the memory of the arena,
+  the completion port, io_uring and going around the cache.
 - The memory of a read is the system's until the read ends, cancelled or not. The
   drop of a `Hauler` asks for what is on the disk to end and waits for it: a disk
   that does not answer holds it there.
 - An urgent read does not overtake what the disk has already: it waits for that, at
-  most the limit.
-- A read is as long as seven eighths of the arena at most (`Error::TooLong` past
-  that), and needs that memory in a row.
+  most the limit of the others and that of the urgent.
+- A read that does not end holds its memory, and its part of the limit until the
+  disk has read four times the limit without it. If as many as fill the limit stop
+  at the same time, those of their kind, urgent or not, wait until one ends.
+- A read is as long as half of the arena at most (`Error::TooLong` past that).
 - It is to be the only one that reads its files. Windows keeps pages of a file that
   another program, or this one, has read the ordinary way, and with them there each
   read past the cache costs several times as much.
-- An error is told, with the code of the system, and the read is not tried again.
-- Files stay open as long as their `Hauler`. On Windows others can still write,
-  replace and delete them. What a read gives of a part that is being written is
-  for who writes it to know.
+- An error is told, with the code of the system, and a read that had it by itself is
+  not tried again.
+- If the thread that reads breaks, every read without an outcome has
+  `Error::Broken`, and no other is taken.
+- Files stay open as long as their `Hauler`, or until `Hauler::close_file` and the
+  end of their reads. On Windows others can still write, replace and delete them.
+  What a read gives of a part that is being written is for who writes it to know.
 - Files the system compresses or encrypts, and those on some disks of a network, may
   be read within the call that starts the read: then one goes at a time.
   `Stats::starting` is the time in those calls, some microseconds each when all is
   well.
-- Who keeps all the blocks and waits for the next outcome waits for ever: blocks
-  are to be let go for the reads to go on.
+- Who keeps blocks and waits for the next outcome waits for ever if the reads that
+  are left have no memory: blocks are to be let go for the reads to go on.
 - Reads go past the cache with `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on
   Linux and Android and `F_NOCACHE` on the systems of Apple. On the other unixes,
-  and on a file system that refuses it, they go through the cache like any other.
-- Windows is the platform it is made for, and the only one it has run on so far.
-  CI is to test it on Linux, with io_uring and without, and on macOS; until it
-  has, take the way through io_uring as untried. On the other unixes it only
-  compiles.
+  and for a file that cannot be opened so, they go through the cache like any
+  other; on Linux and Android also for one that opens and then refuses the reads.
+- Windows is the platform it is made for, and the one it is to be measured on. CI
+  runs its tests there, on Linux, with io_uring and without, and on macOS. On the
+  other unixes it only compiles.
 - Rust 1.93 or later.
