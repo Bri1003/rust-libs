@@ -178,8 +178,9 @@ fn no_page_is_lost_and_nobody_is_forgotten() {
 }
 
 /// Requirement: the place kept for who waits is where the fewest pages are held,
-/// those from long before counting most; it is another when so much has gone by
-/// that who is there may never go; and it stays for another who wants as much.
+/// those held for long counting most; it is another when so much has gone by, with
+/// nobody leaving it, that who is there may never go; and it stays for another who
+/// wants as much.
 #[test]
 fn a_place_is_kept_for_who_waits() {
     let (store, calls) = store(64);
@@ -230,7 +231,7 @@ fn a_place_is_kept_for_who_waits() {
             pages.let_go(40, 1);
         }
     };
-    assert_eq!((place, gone), (16, 8 + 64));
+    assert_eq!((place, gone), (16, 8 + 2 * 64));
 
     // Given up, it is of all again, and there is another only later than before.
     let (store, _) = self::store(64);
@@ -251,6 +252,57 @@ fn a_place_is_kept_for_who_waits() {
     assert_eq!(pages.take(28, false), Some(28));
 }
 
+/// Requirement: in an arena that is always full, whatever the order in which blocks
+/// are let go, a read of any length has its pages after no more than twenty arenas
+/// have gone to others: twice what the last of all those in a place takes to go. With
+/// some blocks that are never let go it is no more than eighty, if there is a place
+/// without them: one after the other is left.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn a_place_that_empties_is_not_left() {
+    for (arena, block, stay) in [
+        (1u32 << 14, 4, 0),
+        (1 << 16, 4, 0),
+        (1 << 16, 32, 0),
+        (1 << 14, 32, 4),
+        (1 << 16, 32, 4),
+        (1 << 16, 32, 32),
+    ] {
+        let main = arena - arena / 8;
+        for count in [64, 256, 1024, 4096, arena / 2] {
+            for seed in 0..6 {
+                let _seed = Seed(seed);
+                let mut rng = Rng::new(seed);
+                let (store, _) = store(arena);
+                let mut pages = store.pages();
+                let mut taken: Vec<u32> = std::iter::from_fn(|| pages.take(block, false)).collect();
+                let mut kept: Vec<u32> = (0..stay)
+                    .map(|_| taken.swap_remove(rng.below(taken.len() as u64) as usize))
+                    .collect();
+                kept.sort_unstable();
+                let ends = kept.iter().copied().chain([main]);
+                let starts = [0].into_iter().chain(kept.iter().map(|at| at + block));
+                if starts.zip(ends).all(|(start, end)| end - start < count) {
+                    continue;
+                }
+                pages.wait(Some((count, false)));
+                let mut gone = 0;
+                while pages.take_place(count, false).is_none() {
+                    while let Some(at) = pages.take(block, false) {
+                        taken.push(at);
+                        gone += block;
+                    }
+                    let one = rng.below(taken.len() as u64) as usize;
+                    pages.let_go(taken.swap_remove(one), block);
+                    let arenas = gone / arena;
+                    let most = if stay == 0 { 20 } else { 80 };
+                    assert!(arenas < most, "{count} of {arena}, {block}, {stay}");
+                }
+            }
+        }
+    }
+}
+
 /// Requirement: the place of an urgent read is there as soon as it waits, for one
 /// that is as long as the first before it too, and nobody has it before.
 #[test]
@@ -266,6 +318,13 @@ fn the_urgent_have_a_place_at_once() {
     // Another that is first after it does not wait from the start.
     pages.wait(Some((13, false)));
     assert!(pages.keeps_place());
+    // While the program keeps its blocks the place is given up again and again, for
+    // hours if need be.
+    for _ in 0..100 {
+        pages.wait(Some((12, true)));
+        assert!(pages.keeps_place());
+        pages.give_way();
+    }
     pages.wait(Some((12, true)));
     for at in &blocks[..3] {
         assert_eq!(pages.take_place(12, true), None);

@@ -9,13 +9,14 @@
 //! after it go on. Not to be passed for ever, once they have had some pages it
 //! keeps a *place*: a run of pages nobody else gets any more, which it has when
 //! all who are in it have gone. The place is the one with the fewest pages held
-//! by the time of the choice, those held since long before counting most, in a part
-//! of the arena, if it is large; and when the others have had as many pages as the
-//! arena, it is chosen again, in the next part, for who is in it may never go. An urgent read has a place as soon as it waits: the
-//! others would have what is let go before it. A read is no longer than half of
-//! the arena, so there is always some for the others. If those that hold pages
-//! leave none of that either, the place is what stops all: then it is given up
-//! for a while, each time for longer.
+//! by the time of the choice, those held for long counting most, in a part of the
+//! arena, if it is large. Who is in it may never go: when the others have had twice
+//! as many pages as the arena and none of it was let go, it is chosen again, in the
+//! next part. One that empties is not left: in another it would all begin again. An
+//! urgent read has a place as soon as it waits: the others would have what is let go
+//! before it. A read is no longer than half of the arena, so there is always some
+//! for the others. If those that hold pages leave none of that either, the place is
+//! what stops all: then it is given up for a while, each time for longer.
 
 use std::ptr::NonNull;
 
@@ -40,9 +41,9 @@ pub(crate) struct Pages {
     /// Of each page.
     holders: Vec<u32>,
     /// Of each page, what `taken` was when it was taken last.
-    since: Vec<u32>,
-    /// Pages taken so far, round and round.
-    taken: u32,
+    since: Vec<u64>,
+    /// Pages taken so far.
+    taken: u64,
     /// The fewest pages in a row somebody asked for in vain since the last
     /// [`look_again`](Self::look_again): for a read that is not urgent, and for
     /// one that is.
@@ -58,10 +59,10 @@ pub(crate) struct Pages {
 #[derive(Clone, Copy)]
 struct Waiting {
     count: u32,
-    /// `taken`, when it began to wait or when its place was chosen; after how
-    /// many pages more there is another choice.
-    from: u32,
-    patience: u32,
+    /// `taken`, when it began to wait, when its place was chosen or when some of it
+    /// was let go last; after how many pages more there is another choice.
+    from: u64,
+    patience: u64,
     /// The first page of its place.
     place: Option<u32>,
     /// Pages of the place nobody holds: they are not in the runs.
@@ -69,6 +70,11 @@ struct Waiting {
     /// How many times a place was given up.
     given_up: u32,
 }
+
+/// How many times the pages of the arena go to others, with none of the place let
+/// go, before it is left for another. A block let go in any order is there for that
+/// long once in seven times.
+const PATIENCE: u64 = 2;
 
 /// Nobody asked for so few pages.
 const NOTHING: u32 = u32::MAX;
@@ -170,7 +176,7 @@ impl Pages {
         };
         self.hand_out(first, count);
         if let Some(waiting) = self.waiting
-            && self.taken.wrapping_sub(waiting.from) >= waiting.patience
+            && self.taken - waiting.from >= waiting.patience
         {
             self.choose_place();
         }
@@ -196,7 +202,7 @@ impl Pages {
         let pages = first as usize..(first + count) as usize;
         self.holders[pages.clone()].fill(1);
         self.since[pages].fill(self.taken);
-        self.taken = self.taken.wrapping_add(count);
+        self.taken += u64::from(count);
     }
 
     /// What was asked for in vain so far is asked for again, or wanted no more.
@@ -215,7 +221,7 @@ impl Pages {
             let new = Waiting {
                 count: 0,
                 from: self.taken,
-                patience: self.holders.len() as u32 / RESERVE,
+                patience: self.first_patience(),
                 place: None,
                 free: 0,
                 given_up: 0,
@@ -237,12 +243,17 @@ impl Pages {
     /// before went to others.
     pub(crate) fn give_way(&mut self) {
         self.leave_place();
+        let first = self.first_patience();
         if let Some(waiting) = &mut self.waiting {
             waiting.given_up = (waiting.given_up + 1).min(16);
-            let first = self.holders.len() as u32 / RESERVE;
-            waiting.patience = first.saturating_mul(1 << waiting.given_up);
+            waiting.patience = first << waiting.given_up;
             waiting.from = self.taken;
         }
+    }
+
+    /// How many pages go to others before there is a place.
+    fn first_patience(&self) -> u64 {
+        self.holders.len() as u64 / u64::from(RESERVE)
     }
 
     /// Pages nobody holds from one on, up to another.
@@ -274,15 +285,13 @@ impl Pages {
         let Some(waiting) = self.waiting else {
             return;
         };
-        let Waiting { count, from, .. } = waiting;
-        // One who was there already counts more than all who came since.
-        let weight = |page: u32| {
-            let old = self.since[page as usize].wrapping_sub(from) as i32;
-            match self.holders[page as usize] {
-                0 => 0,
-                _ if old < 0 => 1 << 32,
-                _ => 1u64,
-            }
+        let count = waiting.count;
+        // For each arena's worth of pages taken since it was, a page counts 256 times
+        // more: one that is there after four is likely to stay.
+        let arena = self.holders.len().ilog2();
+        let weight = |page: u32| match self.holders[page as usize] {
+            0 => 0,
+            _ => 1u64 << (8 * ((self.taken - self.since[page as usize]) >> arena).min(4)),
         };
         let last = self.main.len() - count;
         let some = LOOK.max(count.saturating_mul(4)) - count;
@@ -313,7 +322,7 @@ impl Pages {
         self.waiting = Some(Waiting {
             count,
             from: self.taken,
-            patience: self.holders.len() as u32,
+            patience: PATIENCE * self.holders.len() as u64,
             place: Some(place),
             free,
             ..waiting
@@ -371,6 +380,9 @@ impl Pages {
             place = (first, first + waiting.count);
             let inside = to.min(place.1).saturating_sub(from.max(first));
             waiting.free += inside;
+            if inside > 0 {
+                waiting.from = self.taken;
+            }
             enough = inside > 0 && waiting.free == waiting.count;
         }
         for (from, to) in [(from, to.min(place.0)), (from.max(place.1), to)] {
