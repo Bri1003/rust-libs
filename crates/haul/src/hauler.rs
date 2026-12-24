@@ -79,21 +79,30 @@ impl Default for Config {
 /// may be one read of each of the two kinds; but the last eighth of the reads the
 /// system takes together (4 of 32 with threads) is for the urgent alone.
 ///
-/// A read that has been there while the disk gave four windows of others is late:
-/// it does not count any more, since it may never end.
+/// A read that has been there while the disk gave four windows of others, and for a
+/// quarter of a second if the window is measured, is late: it does not count any more,
+/// since it may never end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Window {
     /// What the disk reads in 4 ms, measured as it reads, and 256 KiB more: from
     /// 512 KiB to 8 MiB, and half of the arena at most. An urgent read waits about as
-    /// long for what is on the disk already. For a disk that takes longer than that to
-    /// answer, as one far away on a network, it may be too small to go at full speed:
-    /// for that fix a larger one.
+    /// long for what is on the disk already.
+    ///
+    /// For a disk that takes longer than that to answer, as one far away on a network,
+    /// it may be too small: with 10 ms it gives some 50 MB/s, whatever the disk could.
+    /// [`Stats::window`] tells: it stays near 512 KiB with reads in the queue. For that
+    /// fix one.
     #[default]
     Measured,
-    /// These. No clock is read, so what is read, and in which order, depends on
-    /// the calls and on when reads end, not on how long they take; but while a
-    /// place in the arena is kept for a read, and no other can start.
+    /// These: for a disk at full speed twice its bytes per second by the seconds it takes
+    /// to answer, or more.
+    ///
+    /// No clock is read, so what is read, and in which order, depends on the calls and on
+    /// when reads end, not on how long they take; but while a place in the arena is kept
+    /// for a read, and no other can start. With files [opened through the
+    /// cache](Hauler::open_cached) a slow disk may have more than these: what comes from
+    /// memory counts as given by it.
     Fixed(usize),
 }
 
@@ -188,7 +197,9 @@ pub struct Stats {
     /// Bytes there may be on the disk.
     pub window: usize,
     /// Bytes per second of the disk, the last time it had as much to read as there may
-    /// be on it; 0 before it is known, and with a fixed window.
+    /// be on it, or more if it once gave more and has been idle since: then it could have
+    /// given more; 0 before it is known, and with a fixed window. What is read from the
+    /// cache of the system counts as of the disk.
     pub bandwidth: u64,
     /// Reads asked for.
     pub asked: u64,
@@ -207,7 +218,9 @@ pub struct Stats {
     /// Time in the calls that start them; zero with a fixed window. Past some ten
     /// microseconds for each, the system reads before it lets the thread go on,
     /// as it does with compressed files and on some disks: then there is
-    /// little on the disk at a time, whatever the window.
+    /// little on the disk at a time, whatever the window. What is in the cache of the
+    /// system, for a file [opened through it](Hauler::open_cached), is copied in them
+    /// too.
     pub starting: Duration,
 }
 
@@ -313,7 +326,7 @@ impl Hauler {
 
     /// Opens a file as [`open`](Self::open) does, to read it through the cache of the
     /// system: what is there is copied from memory, and what is not comes from the
-    /// disk as fast as past it, and stays there.
+    /// disk, and stays there.
     ///
     /// It is for files that are read again and again, by the next run of the program
     /// too, and are smaller than the memory that is free. Of larger ones little would

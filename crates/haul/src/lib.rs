@@ -21,6 +21,8 @@
 //!   the arena fills and haul stops reading, but for the urgent, which have an
 //!   eighth of it to themselves. A graphics API can import the [`Arena`] and copy
 //!   from there.
+//! - **A file read again and again may stay in the system's cache**:
+//!   [`open_cached`](Hauler::open_cached) reads it through that.
 //!
 //! ```no_run
 //! use haul::{Config, Hauler, Rank, Read};

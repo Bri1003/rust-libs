@@ -9,6 +9,12 @@
 //! little does not keep it small. The one read more is for that too: reads are whole,
 //! and a window a little larger has room for no other.
 //!
+//! What was read says what the disk can do only if it had reads all along. If it is found
+//! with none, while more wait for the window, either the thread went on late or what was
+//! read came from memory. A window larger by twice costs an urgent read nothing then, for
+//! nothing is there before it; a smaller one, which is what the time that went by asks
+//! for, would leave the disk idle for longer.
+//!
 //! What a disk needs to go at full speed is not measured, for it depends on more than
 //! one can see from here: how many reads it does at a time, how long they are, what
 //! was written before. A read by itself says little of it.
@@ -95,8 +101,7 @@ impl Gauge {
 
     /// After the reads that start now: `held` if there would be more but for the
     /// window. Without enough to read the disk may do better than it does, so a round
-    /// begins when there is, and is of no use if that ends before it. A disk that is
-    /// idle in a round has a window too small for a thread that is late.
+    /// begins when there is, and is of no use if that ends before it.
     pub(crate) fn held(&mut self, now: u64, held: bool) {
         if !self.full {
             (self.from, self.bytes) = (now, 0);

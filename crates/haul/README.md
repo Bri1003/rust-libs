@@ -19,10 +19,11 @@ still change:
   512 KiB to 8 MiB, and half of the arena at most. That is about as long as an urgent
   read waits for what is on the disk before it: less on a disk of more than 2 GB/s,
   more on one of less than 200 MB/s. As long as the disk answers in less, a limit too
-  small for its full speed grows by itself. When others use the disk too, or the
-  thread that reads runs late, it follows. With a limit you fix yourself no clock is
-  read, but while a place in memory is kept for a read, as said below, and no other
-  can go: the same calls and the same ends of reads give the same reads.
+  small for its full speed grows by itself. When others use the disk too it follows,
+  and when the disk is left with nothing while more waits, for the thread that reads
+  runs late or what it reads is in memory, it doubles. With a limit you fix yourself no
+  clock is read, but while a place in memory is kept for a read, as said below, and no
+  other can go: the same calls and the same ends of reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
   between them that nobody asked for. If it goes wrong each is read again by
   itself, and only those that cannot be read have the error. Those longer than that
@@ -32,6 +33,10 @@ still change:
   one arena, and a `Block` is a part of it, given back when it is dropped. Any
   place and any length will do: whole pages are read, and the block is what was
   asked for.
+- **Or through that cache, file by file**: `Hauler::open_cached` is for files smaller
+  than the memory that is free and read again and again, by the next run of the program
+  too. What is there is copied by the system, and the rest comes from the disk and
+  stays.
 - **Who is slow to collect stops the reads**: what waits has no memory, and with
   the arena full nothing more is read, but for the urgent, which have an eighth of
   it to themselves. `Stats::wanted` says so.
@@ -67,9 +72,8 @@ of each other, and each fills it as if it were its own.
 
 ## When it is of no use
 
-- **What is in the system's cache already**: haul goes past it. A file read again
-  and again, and small enough to stay in memory, is read quicker by
-  `std::fs::read`, or mapped.
+- **A few files that are always in memory**: `open_cached` reads them, with two
+  threads to wake and a copy. `std::fs::read`, or a mapping, is quicker.
 - **One read at a time**, each needed to know the next: the program's own thread
   does it with one call, and with haul two threads have to be woken for each.
 - **Writing, sockets, async code**: it has none of it. The outcomes come from a
@@ -87,6 +91,13 @@ Not taken yet on a quiet machine. The programs that take them:
 - `cargo run --release -- --dir <where> --gib 32`, in `crates/haul/compare`: haul
   and other ways to read a file on a disk, one process each, taking turns. It is a
   package of its own, since some of those ask for a later Rust.
+
+Of reads through the cache there are only trials, with some hundreds of reads of 16 to
+256 KiB, and not on a quiet machine. On Windows 11, with a completion port and no haul,
+from two SSDs, what was not in memory took from 15% less to 8% more than past the
+cache, and what was there from a tenth to a half of that time. With haul, on a virtual
+machine with Linux and a disk of 3.5 GB/s, what was not there took a third to a half
+more, and what was there two thirds or less.
 
 The file is to be some hours old, the disk to have had little written to it
 meanwhile, and nothing else to be at work on it. An SSD keeps what is written where
@@ -131,13 +142,24 @@ reads here went at a tenth of their speed or less.
 - An urgent read does not overtake what the disk has already: it waits for that, at
   most the limit of the others and that of the urgent.
 - A read that does not end holds its memory, and its part of the limit until the
-  disk has read four times the limit without it. If as many as fill the limit stop
+  disk has read four times the limit without it, and for a quarter of a second at least
+  if the limit is measured. If as many as fill the limit stop
   at the same time, those of their kind, urgent or not, wait until one ends or the
   others have read as much.
 - A read is as long as half of the arena at most (`Error::TooLong` past that).
-- It is to be the only one that reads its files. Windows keeps pages of a file that
-  another program, or this one, has read the ordinary way, and with them there each
-  read past the cache costs several times as much.
+- It is to be the only one that reads its files, and to open each always the same way.
+  Windows keeps pages of a file that another program, or this one, has read the
+  ordinary way, and with them there each read past the cache costs several times as
+  much. And a file nobody has open leaves the cache when it is opened past it.
+- `open_cached` is for what fits in the memory that is free: of more, little is there
+  when it is needed, and it takes the place of what is of others. What is in memory is
+  copied within the call that starts the read, on the thread that reads, so
+  `Stats::starting` is longer: some 20 µs for 256 KiB.
+- When some reads are of memory and others of the disk, the measured limit is what
+  both give in 4 ms, and most of it is of the disk: an urgent read may wait for 8 MiB,
+  that take 6 ms at 1.3 GB/s, 16 at 520 MB/s and 56 at 150 MB/s. With a limit that is
+  fixed there may be more than that on a slow disk: what is read of memory counts as
+  read by it, and its own reads seem not to end.
 - An error is told, with the code of the system, and a read that had it by itself is
   not tried again.
 - If the thread that reads breaks, every read without an outcome has
@@ -151,9 +173,11 @@ reads here went at a tenth of their speed or less.
   well.
 - With a disk that takes longer than 4 ms to answer, as one far away on a network, the
   measured limit may be too small, down to the least it can be: with 10 ms that is
-  50 MB/s. With one of more than 2 GB/s 8 MiB may be too little, if they last it less
-  than it takes to answer. For both a fixed one is better: the bandwidth by the time
-  the disk takes to answer, or more.
+  50 MB/s. `Stats::window` tells: it stays at 512 KiB, or a little more, with reads in
+  the queue. With one of more than 2 GB/s 8 MiB may be too little, if they last it less
+  than it takes to answer. For both a fixed one is better: twice the bandwidth by the
+  time the disk takes to answer, as 20 MB for 1 GB/s and 10 ms. With half of that some
+  give 60% of what they can.
 - When the disk gives all at once much less than before, since others use it, what is
   on it already takes as many times longer: an urgent read that comes then waits for
   that, those after it do not.
