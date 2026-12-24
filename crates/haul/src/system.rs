@@ -13,6 +13,9 @@ pub(crate) trait Door: Send + Sync {
     /// Has [`System::wait`] return, the one going on or the next.
     fn wake(&self);
 
+    /// Closes the files: no read of them is on the disk, and none will be.
+    fn shut(&self);
+
     /// Which system it is.
     fn name(&self) -> &'static str;
 }
@@ -43,12 +46,6 @@ pub(crate) unsafe trait System {
 
     /// Nanoseconds from some time on.
     fn now(&self) -> u64;
-
-    /// Reads that were over as soon as they were started: the time was of the
-    /// thread that started them.
-    fn at_once(&self) -> u64 {
-        0
-    }
 }
 
 /// A piece the system is done with.

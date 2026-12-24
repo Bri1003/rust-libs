@@ -561,6 +561,18 @@ fn a_fixed_window_needs_no_clock() {
     }
 }
 
+/// Requirement: the time the calls that start reads take is told, for who has
+/// files that are read within them.
+#[test]
+fn the_time_to_start_reads_is_told() {
+    let mut rig = Rig::new(World::new(1), 4096, 100, Window::Measured);
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 50, 100, 0));
+    rig.run();
+    let stats = rig.core.stats();
+    assert_eq!((stats.reads, stats.starting.as_micros()), (50, 50 * 3));
+}
+
 /// Requirement: a place in the queue is free again when the outcome is
 /// collected, not before: neither the queue nor the outcomes ever grow.
 #[test]

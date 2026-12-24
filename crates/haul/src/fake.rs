@@ -182,6 +182,10 @@ impl Door for Call {
         self.0.lock().unwrap().woken = true;
     }
 
+    fn shut(&self) {
+        self.0.lock().unwrap().files.clear();
+    }
+
     fn name(&self) -> &'static str {
         "made up"
     }

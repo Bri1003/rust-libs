@@ -24,7 +24,7 @@ pub struct Config {
     /// [`Config::LEAST_ARENA`]. An eighth of it is kept for urgent reads.
     pub arena: usize,
     /// Reads there can be between [`submit`](Hauler::submit) and
-    /// [`next`](Hauler::next): each costs some 150 bytes, from the start.
+    /// [`next`](Hauler::next): each costs some 240 bytes, from the start.
     pub queue: usize,
     /// Bytes on the disk at a time.
     pub window: Window,
@@ -51,7 +51,7 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Window {
     /// Four times the bandwidth of the disk by its latency, measured as it
-    /// reads.
+    /// reads, and between 512 KiB and half of the arena.
     #[default]
     Measured,
     /// These. No clock is ever read, so what is read, and in which order,
@@ -138,10 +138,11 @@ pub struct Stats {
     pub reads: u64,
     /// Their bytes.
     pub bytes: u64,
-    /// Those the system had done before it let the thread go on: with many of
-    /// these the files are compressed, or on a disk that does not work this
-    /// way, and reads go one at a time.
-    pub at_once: u64,
+    /// Time in the calls that start them; zero as above. Past some ten
+    /// microseconds for each, the system reads before it lets the thread go on,
+    /// as it does with compressed files and on some disks: then there is
+    /// little on the disk at a time, whatever the window.
+    pub starting: Duration,
 }
 
 /// Reads files on a thread of its own: the most urgent first, as many at a time
@@ -214,7 +215,9 @@ impl Hauler {
 
     /// Opens a file, that stays open as long as the hauler. The system may take
     /// its time, an antivirus more: files are to be opened once, ahead of when
-    /// they are needed. Others may write it, replace it and delete it meanwhile.
+    /// they are needed. Others may write it, replace it and delete it meanwhile;
+    /// if they read it through the cache of the system, reads past that cost
+    /// more.
     ///
     /// # Errors
     /// Those of the system.
@@ -228,7 +231,7 @@ impl Hauler {
     ///
     /// # Errors
     /// [`Refused::Full`] with less room in the queue than reads: it never waits
-    /// for some.
+    /// for some. [`Refused::Closed`] after [`close`](Self::close).
     ///
     /// # Panics
     /// With a file of a hauler that has more of them.
@@ -292,5 +295,6 @@ impl Drop for Hauler {
             // It has nothing to say: a panic of its own was printed.
             let _ = thread.join();
         }
+        self.core.shut();
     }
 }

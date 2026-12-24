@@ -80,6 +80,10 @@ impl Door for Files {
         assert_ne!(sent, 0, "{}", io::Error::last_os_error());
     }
 
+    fn shut(&self) {
+        self.files.write().unwrap().clear();
+    }
+
     fn name(&self) -> &'static str {
         "completion port"
     }
@@ -94,7 +98,6 @@ struct Port {
     out: u32,
     /// Those that were over within their own call.
     over: Vec<Ended>,
-    at_once: u64,
     epoch: Instant,
 }
 
@@ -119,7 +122,6 @@ pub(crate) fn system() -> io::Result<Parts> {
             reads: (0..DEPTH).map(|_| UnsafeCell::default()).collect(),
             out: 0,
             over: Vec::with_capacity(DEPTH as usize),
-            at_once: 0,
             epoch: Instant::now(),
         }))
     });
@@ -234,7 +236,6 @@ unsafe impl System for Port {
                 // Refused: the port will say nothing of it either.
                 outcome(error as u32)
             };
-            self.at_once += 1;
             self.over.push(Ended { id: piece.id, got });
         }
     }
@@ -258,14 +259,11 @@ unsafe impl System for Port {
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
     }
-
-    fn at_once(&self) -> u64 {
-        self.at_once
-    }
 }
 
 impl Drop for Port {
     fn drop(&mut self) {
+        let or_abort = super::OrAbort;
         if self.out > 0 {
             self.abort();
         }
@@ -274,5 +272,6 @@ impl Drop for Port {
             self.take(&mut ended, true);
             ended.clear();
         }
+        std::mem::forget(or_abort);
     }
 }

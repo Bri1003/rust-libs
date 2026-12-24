@@ -5,13 +5,13 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::hauler::{Make, Parts};
 use crate::plan::{Limits, PAGE, Piece};
 use crate::store::Store;
+use crate::sync::{self, Builder, Condvar, JoinHandle, Mutex, RwLock};
 use crate::system::{Door, Ended, System};
 
 /// As many reads at a time: small ones need some thirty for the disk to go at
@@ -34,8 +34,6 @@ pub(crate) struct Files {
 struct Work {
     pieces: VecDeque<Piece>,
     ended: VecDeque<Ended>,
-    /// Pieces started that are not out of `wait` yet.
-    out: usize,
     woken: bool,
     over: bool,
 }
@@ -59,33 +57,41 @@ impl Door for Files {
         self.ready.notify_one();
     }
 
+    fn shut(&self) {
+        self.files.write().unwrap().clear();
+    }
+
     fn name(&self) -> &'static str {
         "threads"
     }
 }
 
 pub(crate) fn system() -> io::Result<Parts> {
+    Ok(threads(THREADS))
+}
+
+pub(crate) fn threads(count: u32) -> Parts {
     let files = Arc::new(Files::default());
     let door = files.clone();
-    let make: Make = Box::new(move |store| Ok(Box::new(Pool::new(files, store)?)));
-    Ok((door, make))
+    let make: Make = Box::new(move |store| Ok(Box::new(Pool::new(files, store, count)?)));
+    (door, make)
 }
 
 impl Pool {
-    fn new(files: Arc<Files>, store: &Arc<Store>) -> io::Result<Self> {
+    fn new(files: Arc<Files>, store: &sync::Arc<Store>, count: u32) -> io::Result<Self> {
         {
             let mut work = files.work.lock().unwrap();
-            work.pieces.reserve(THREADS as usize);
-            work.ended.reserve(THREADS as usize);
+            work.pieces.reserve(count as usize);
+            work.ended.reserve(count as usize);
         }
         let mut pool = Self {
             files,
             threads: Vec::new(),
             epoch: Instant::now(),
         };
-        for _ in 0..THREADS {
+        for _ in 0..count {
             let (files, store) = (pool.files.clone(), store.clone());
-            let thread = std::thread::Builder::new()
+            let thread = Builder::new()
                 .name("haul pool".into())
                 .stack_size(STACK)
                 .spawn(move || files.serve(&store));
@@ -119,7 +125,9 @@ impl Files {
                 let at = store.as_ptr().as_ptr().add(piece.page as usize * PAGE);
                 std::slice::from_raw_parts_mut(at, piece.len as usize)
             };
-            let got = fill(&file, piece.at, into);
+            let got = fill(into, |from, into| {
+                read_at(&file, piece.at + from as u64, into)
+            });
             work = self.work.lock().unwrap();
             work.ended.push_back(Ended {
                 id: piece.id,
@@ -130,11 +138,15 @@ impl Files {
     }
 }
 
-/// Reads until `into` is full or the file ends.
-fn fill(file: &File, at: u64, into: &mut [u8]) -> io::Result<u32> {
+/// Reads until `into` is full or the file ends: the system may give a read in
+/// parts.
+fn fill(
+    into: &mut [u8],
+    mut read: impl FnMut(usize, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<u32> {
     let mut got = 0;
     while got < into.len() {
-        match read_at(file, at + got as u64, &mut into[got..]) {
+        match read(got, &mut into[got..]) {
             Ok(0) => break,
             Ok(n) => {
                 got += n;
@@ -168,7 +180,6 @@ unsafe impl System for Pool {
         }
         let mut work = self.files.work.lock().unwrap();
         work.pieces.extend(pieces);
-        work.out += pieces.len();
         drop(work);
         for _ in pieces {
             self.files.some.notify_one();
@@ -184,7 +195,6 @@ unsafe impl System for Pool {
         let room = ended.capacity() - ended.len();
         let count = work.ended.len().min(room);
         ended.extend(work.ended.drain(..count));
-        work.out -= count;
     }
 
     /// A read a thread is in cannot be called back; one that waits for a
@@ -244,4 +254,47 @@ use crate::os::open;
 #[cfg(any(windows, miri))]
 fn open(path: &Path) -> io::Result<File> {
     File::open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Requirement: a read given in parts, or stopped by a signal, goes on from
+    /// where it is, and ends with the file or with the error.
+    #[test]
+    fn a_read_in_parts_is_one_read() {
+        let file: Vec<u8> = (0..3 * PAGE + 100).map(|i| (i / 7) as u8).collect();
+        for refused in [None, Some(2 * PAGE)] {
+            let mut calls = 0;
+            let mut into = vec![0; 5 * PAGE];
+            let got = fill(&mut into, |from, into| {
+                calls += 1;
+                assert!(from.is_multiple_of(PAGE), "the disk refuses it");
+                if calls % 2 == 1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if refused == Some(from) {
+                    return Err(io::Error::from_raw_os_error(5));
+                }
+                let part = &file[from..file.len().min(from + PAGE)];
+                into[..part.len()].copy_from_slice(part);
+                Ok(part.len())
+            });
+            if refused.is_some() {
+                assert_eq!(got.unwrap_err().raw_os_error(), Some(5));
+            } else {
+                assert_eq!(got.unwrap() as usize, file.len());
+                assert_eq!(into[..file.len()], file);
+            }
+        }
+    }
+
+    /// Requirement: a file that ends with a page ends the read.
+    #[test]
+    fn a_read_ends_with_the_file() {
+        let mut parts = [PAGE, 0].into_iter();
+        let got = fill(&mut [0; 2 * PAGE], |_, _| Ok(parts.next().unwrap()));
+        assert_eq!(got.unwrap() as usize, PAGE);
+    }
 }

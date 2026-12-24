@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::{BACKGROUND, URGENT, is_right};
 use crate::error::Error;
 use crate::fake::byte;
-use crate::hauler::{Config, Done, FileId, Hauler, Read, Window};
-use crate::plan::{PAGE, Rank, Ticket};
+use crate::hauler::{Config, Done, FileId, Hauler, Parts, Read, Window};
+use crate::memory::Memory;
+use crate::plan::{PAGE, Piece, Rank, Ticket};
 use crate::rng::{Rng, Seed};
+use crate::store::Store;
+use crate::sync::Arc;
 
 /// Not a whole number of pages.
 const BYTES: u64 = (24 << 20) + 1234;
@@ -41,6 +44,11 @@ impl Drop for Told {
     }
 }
 
+/// The system there is here, and the threads that are there everywhere.
+fn systems() -> [Parts; 2] {
+    [crate::os::system().unwrap(), crate::pool::system().unwrap()]
+}
+
 /// A hauler on each system, with its free pages shut.
 fn haulers(arena: usize, window: Window) -> Vec<Hauler> {
     let config = Config {
@@ -48,8 +56,7 @@ fn haulers(arena: usize, window: Window) -> Vec<Hauler> {
         queue: 2000,
         window,
     };
-    let systems = [crate::os::system().unwrap(), crate::pool::system().unwrap()];
-    systems
+    systems()
         .into_iter()
         .map(|system| {
             let hauler = Hauler::on(config, arena, system).unwrap();
@@ -222,6 +229,10 @@ fn a_file_ends_where_it_ends() {
                 bytes.saturating_sub(1),
                 bytes,
                 bytes + 9 * page,
+                // As far as the low half of a place goes, and past any file.
+                1 << 32,
+                (1 << 32) + bytes / 2,
+                1 << 45,
             ] {
                 for len in [0, 1, 100, page, 80 * page, bytes, bytes.saturating_sub(at)] {
                     let read = Read {
@@ -247,6 +258,167 @@ fn a_file_ends_where_it_ends() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Requirement: a system that is dropped with reads on the disk, called back or
+/// not, writes nothing any more, though the files are still open. Shut pages
+/// would not say: the system has them already.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn after_its_drop_a_system_writes_nothing() {
+    const LEN: usize = 256 << 10;
+    let told = Told::new(BYTES);
+    for round in 0..10 {
+        for (door, make) in systems() {
+            let count = 128;
+            let pages = (count * LEN / PAGE) as u32;
+            let store = Arc::new(Store::new(Memory::new(pages).unwrap(), Box::new(|| ())));
+            let file = door.open(&told.0).unwrap();
+            let mut system = make(&store).unwrap();
+            let pieces: Vec<Piece> = (0..count.min(system.limits().depth as usize))
+                .map(|i| Piece {
+                    id: i as u32,
+                    file,
+                    at: (i * LEN) as u64 % (BYTES - LEN as u64) / PAGE as u64 * PAGE as u64,
+                    len: LEN as u32,
+                    page: (i * LEN / PAGE) as u32,
+                })
+                .collect();
+            // SAFETY: the pages are in the memory, and nobody else has them.
+            unsafe { system.start(&pieces) };
+            if round % 2 == 0 {
+                system.abort();
+            }
+            drop(system);
+            // SAFETY: all of the memory, which nobody has now.
+            let bytes =
+                unsafe { std::slice::from_raw_parts_mut(store.as_ptr().as_ptr(), store.len()) };
+            bytes.fill(0xa5);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(bytes.iter().all(|b| *b == 0xa5), "{}", door.name());
+        }
+    }
+}
+
+/// Requirement: files are closed with the hauler, whatever blocks are out.
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn a_block_does_not_keep_the_files_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let told = Told::new(5000);
+    for hauler in haulers(4 << 20, Window::Measured) {
+        let file = hauler.open(&told.0).unwrap();
+        let read = super::read(file, 10, 100, 0);
+        hauler.submit(&[read], &mut Vec::new()).unwrap();
+        let block = hauler.next().unwrap().data.unwrap();
+        let alone = || File::options().read(true).share_mode(0).open(&told.0);
+        assert!(alone().is_err());
+        drop(hauler);
+        alone().unwrap();
+        is_right(&read, &block);
+    }
+}
+
+/// Requirement: an error of the disk is of the reads that had it, with its code,
+/// and the others of the same batch are as they should be.
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn an_error_is_of_its_reads_alone() {
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    let (good, bad) = (Told::new(BYTES), Told::new(BYTES));
+    for hauler in haulers(8 << 20, Window::Measured) {
+        let files = [&good, &bad].map(|told| hauler.open(&told.0).unwrap());
+        // The system refuses the reads of a part somebody else has locked.
+        let lock = File::options().write(true).open(&bad.0).unwrap();
+        lock.lock().unwrap();
+        for locked in [true, false] {
+            if !locked {
+                lock.unlock().unwrap();
+            }
+            // Of all lengths: whole pieces and several.
+            let reads: Vec<Read> = (0..60)
+                .map(|i| super::read(files[i as usize % 2], i * 300_000, 9000 * i as u32, i))
+                .collect();
+            hauler.submit(&reads, &mut Vec::new()).unwrap();
+            for _ in &reads {
+                let done = hauler.next().unwrap();
+                let read = reads[done.tag as usize];
+                if locked && read.file == files[1] {
+                    let code = ERROR_LOCK_VIOLATION as i32;
+                    assert_eq!(done.data.unwrap_err(), Error::Os(code));
+                } else {
+                    // The bytes of the two are the same.
+                    let read = Read {
+                        file: files[0],
+                        ..read
+                    };
+                    is_right(&read, &done.data.unwrap());
+                }
+            }
+        }
+        let stats = hauler.stats();
+        assert_eq!((stats.failed, stats.free), (30, hauler.arena().len()));
+    }
+}
+
+/// Requirement: of a file that has become shorter there is what is left of it,
+/// and no more, though the pages have the rest of it from before.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn a_file_may_become_shorter() {
+    // In the second of the pieces it is read in, in the first, and past it.
+    for left in [500_000, 5000, 2_000_000] {
+        for hauler in haulers(8 << 20, Window::Measured) {
+            let told = Told::new(3_000_000);
+            let file = hauler.open(&told.0).unwrap();
+            let read = super::read(file, 3000, 900_000, 0);
+            let next = || {
+                hauler.submit(&[read], &mut Vec::new()).unwrap();
+                hauler.next().unwrap().data
+            };
+            is_right(&read, &next().unwrap());
+            let shorter = File::options().write(true).open(&told.0).unwrap();
+            shorter.set_len(left).unwrap();
+            if left == 2_000_000 {
+                is_right(&read, &next().unwrap());
+            } else {
+                let got = left as u32 - 3000;
+                assert_eq!(next().unwrap_err(), Error::Short { got });
+            }
+        }
+    }
+}
+
+/// Requirement: the threads that read, with what haul does around them, under
+/// Miri, on the systems whose files it knows.
+#[test]
+#[cfg_attr(all(miri, windows), ignore = "it knows no such reads")]
+fn threads_read_what_is_asked() {
+    let told = Told::new(4 * PAGE as u64);
+    let config = Config {
+        arena: 0,
+        queue: 20,
+        window: Window::Fixed(8 * PAGE),
+    };
+    let hauler = Hauler::on(config, 24 * PAGE, crate::pool::threads(3)).unwrap();
+    let file = hauler.open(&told.0).unwrap();
+    let reads: Vec<Read> = (0..12)
+        .map(|i| super::read(file, i * 1000, 2000, i))
+        .collect();
+    let mut tickets = Vec::new();
+    hauler.submit(&reads, &mut tickets).unwrap();
+    hauler.cancel(&tickets[3..5]);
+    let mut done: Vec<Done> = (0..12).map(|_| hauler.next().unwrap()).collect();
+    done.sort_by_key(|done| done.tag);
+    // On its way when the hauler goes.
+    hauler.submit(&reads[..4], &mut tickets).unwrap();
+    drop(hauler);
+    for (read, done) in reads.iter().zip(&done) {
+        match &done.data {
+            Err(Error::Cancelled) => assert!((3..5).contains(&read.tag)),
+            data => is_right(read, data.as_ref().unwrap()),
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::block::Block;
 use crate::gauge::Gauge;
@@ -47,8 +48,9 @@ struct Desk {
 struct Seen {
     window: usize,
     bandwidth: u64,
+    /// Nanoseconds, as the next.
     latency: u64,
-    at_once: u64,
+    starting: u64,
 }
 
 impl Core {
@@ -85,6 +87,12 @@ impl Core {
         // From here on reads may name it.
         self.files.fetch_max(file as usize + 1, Relaxed);
         Ok(file)
+    }
+
+    /// Closes the files, once the thread that reads is gone: a block that is
+    /// still out keeps the memory, not them.
+    pub(crate) fn shut(&self) {
+        self.door.shut();
     }
 
     pub(crate) fn submit(&self, reads: &[Read], tickets: &mut Vec<Ticket>) -> Result<(), Refused> {
@@ -191,14 +199,14 @@ impl Core {
             free,
             window: seen.window,
             bandwidth: seen.bandwidth,
-            latency: std::time::Duration::from_nanos(seen.latency),
+            latency: Duration::from_nanos(seen.latency),
             asked: totals.asked,
             joined: totals.joined,
             cancelled: totals.cancelled,
             failed: totals.failed,
             reads: totals.reads,
             bytes: totals.bytes,
-            at_once: seen.at_once,
+            starting: Duration::from_nanos(seen.starting),
         }
     }
 }
@@ -210,6 +218,8 @@ pub(crate) struct Engine {
     /// None with a fixed window: then no clock is read.
     gauge: Option<Gauge>,
     window: usize,
+    /// Nanoseconds in the calls that start reads.
+    starting: u64,
     /// Those started at a turn, those ended before it and their outcomes: with
     /// room for all from the start.
     batch: Vec<Piece>,
@@ -253,6 +263,7 @@ impl Engine {
             system,
             gauge,
             window,
+            starting: 0,
             batch: Vec::with_capacity(BATCH),
             ended: Vec::with_capacity(ENDED),
             done: Vec::with_capacity(config.queue),
@@ -263,13 +274,15 @@ impl Engine {
         &self.core
     }
 
+    /// 0 with a fixed window: then there is nothing to measure.
+    fn now(&self) -> u64 {
+        self.gauge.as_ref().map_or(0, |_| self.system.now())
+    }
+
     /// Tells what has ended, starts what comes next and waits for something to
     /// happen; false once closed, with nothing left on the disk.
     pub(crate) fn turn(&mut self) -> bool {
-        let now = match self.gauge {
-            Some(_) => self.system.now(),
-            None => 0,
-        };
+        let now = self.now();
         let core = &*self.core;
         let mut desk = core.desk();
         for Ended { id, got } in self.ended.drain(..) {
@@ -301,7 +314,7 @@ impl Engine {
             window: gauge.map_or(self.window, Gauge::target),
             bandwidth: gauge.map_or(0, Gauge::bandwidth),
             latency: gauge.and_then(Gauge::latency).unwrap_or(0),
-            at_once: self.system.at_once(),
+            starting: self.starting,
         };
         let over = desk.closed && desk.plan.is_empty();
         let abort = std::mem::take(&mut desk.abort);
@@ -316,10 +329,14 @@ impl Engine {
         if over {
             return false;
         }
-        // SAFETY: the plan has just had these pages from the store for these
-        // pieces, and lets them go only when they end.
-        unsafe { self.system.start(&self.batch) };
-        self.batch.clear();
+        if !self.batch.is_empty() {
+            let from = self.now();
+            // SAFETY: the plan has just had these pages from the store for
+            // these pieces, and lets them go only when they end.
+            unsafe { self.system.start(&self.batch) };
+            self.starting += self.now() - from;
+            self.batch.clear();
+        }
         if abort {
             self.system.abort();
         }

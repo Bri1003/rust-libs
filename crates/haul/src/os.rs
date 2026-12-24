@@ -20,3 +20,16 @@ pub(crate) fn system() -> std::io::Result<crate::hauler::Parts> {
     }
     crate::pool::system()
 }
+
+/// Ends the process if it is dropped and not forgotten. A system that cannot
+/// wait for its reads must not go on: they would be written in memory that is
+/// of others by then.
+#[cfg(all(any(windows, target_os = "linux"), not(miri)))]
+struct OrAbort;
+
+#[cfg(all(any(windows, target_os = "linux"), not(miri)))]
+impl Drop for OrAbort {
+    fn drop(&mut self) {
+        std::process::abort();
+    }
+}

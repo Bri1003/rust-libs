@@ -48,6 +48,10 @@ impl Door for Files {
         unsafe { libc::write(self.bell.as_raw_fd(), (&raw const one).cast(), 8) };
     }
 
+    fn shut(&self) {
+        self.files.write().unwrap().clear();
+    }
+
     fn name(&self) -> &'static str {
         "io_uring"
     }
@@ -295,6 +299,7 @@ unsafe impl System for Ring {
 impl Drop for Ring {
     /// Closing a ring does not wait for the reads in it.
     fn drop(&mut self) {
+        let or_abort = super::OrAbort;
         if self.out > 0 && !self.aborted {
             self.abort();
         }
@@ -304,5 +309,6 @@ impl Drop for Ring {
             self.reap(&mut ended);
             ended.clear();
         }
+        std::mem::forget(or_abort);
     }
 }
