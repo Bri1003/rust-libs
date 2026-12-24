@@ -181,6 +181,36 @@ fn urgent_reads_that_never_end_do_not_stop_the_others() {
     }
 }
 
+/// Requirement: once the disk has read four windows without those that never end, the
+/// others go on in a while by themselves, though nothing else ends and nobody calls.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn others_go_on_without_a_call() {
+    let mut rig = Rig::new(World::new(1), 64 << 10, 999, Window::Measured);
+    let file = rig.open(1 << 50);
+    let some = |rank, from: u64, count: u64| -> Vec<Read> {
+        let each = |i| Read {
+            rank,
+            ..read(file, i << 20, 256 << 10, i)
+        };
+        (from..from + count).map(each).collect()
+    };
+    // The window is known, then filled with some that never end.
+    rig.submit(&some(BACKGROUND, 0, 200));
+    rig.run();
+    rig.collect();
+    rig.world().stuck = 1;
+    rig.submit(&some(BACKGROUND, 1000, 60));
+    rig.engine.turn();
+    rig.world().stuck = 0;
+    // Over four windows, in much less time than the others are given.
+    rig.submit(&some(URGENT, 2000, 150));
+    rig.run();
+    let ended = rig.collect();
+    let others = ended.iter().filter(|done| done.tag < 2000).count();
+    assert!(others > 0, "{:?}", rig.core.stats());
+}
+
 /// Requirement: a thread that goes on late, on a machine with much else to do, has
 /// a window as much larger: the disk is at full speed all the same.
 #[test]
@@ -219,14 +249,16 @@ fn a_thread_that_is_late_does_not_keep_the_window_small() {
 #[test]
 #[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
 fn a_thread_that_is_very_late_opens_the_window() {
-    for bandwidth in [1300, 5500] {
+    let short = 16 << 10;
+    for (bandwidth, len) in [(1300, LEN), (5500, LEN), (1300, short), (5500, 4 * short)] {
         for (late, one_in) in [(5, 1), (15, 1), (5, 5), (15, 20)] {
             let read = [Window::Measured, Window::Fixed(8 << 20)].map(|window| {
                 let mut world = World::new(1);
                 (world.bandwidth, world.latency) = (bandwidth * 1_000_000, 90_000);
+                world.limits.depth = 512;
                 let mut rig = Rig::new(world, 64 << 8, 1000, window);
                 let file = rig.open(1 << 50);
-                rig.submit(&far(file, 1000, LEN, 0));
+                rig.submit(&far(file, 1000, len, 0));
                 let (mut next, mut rng, mut before) = (1000, Rng::new(9), 0);
                 // The window doubles four times first.
                 for end in [100 * MILLI, 250 * MILLI] {
@@ -236,14 +268,14 @@ fn a_thread_that_is_very_late_opens_the_window() {
                         rig.world().late = if now { late * MILLI } else { 0 };
                         rig.engine.turn();
                         for _ in rig.collect() {
-                            rig.submit(&far(file, 1, LEN, next));
+                            rig.submit(&far(file, 1, len, next));
                             next += 1;
                         }
                     }
                 }
                 rig.core.stats().bytes - before
             });
-            let case = format!("{bandwidth}, one in {one_in} by {late}: {read:?}");
+            let case = format!("{bandwidth}, {len}, one in {one_in} by {late}: {read:?}");
             assert!(read[0] * 100 >= read[1] * 85, "{case}");
         }
     }
@@ -255,7 +287,7 @@ fn a_thread_that_is_very_late_opens_the_window() {
 #[test]
 #[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
 fn reads_from_memory_leave_no_more_on_the_disk() {
-    for bandwidth in [150, 520] {
+    for bandwidth in [15, 150, 520] {
         for of in [2, 10] {
             let mut world = World::new(1);
             (world.bandwidth, world.latency) = (bandwidth * 1_000_000, 150_000);
@@ -269,7 +301,7 @@ fn reads_from_memory_leave_no_more_on_the_disk() {
             };
             rig.submit(&(0..900).map(each).collect::<Vec<_>>());
             let (mut next, mut asked, mut most) = (900, None, 0);
-            while rig.world().clock < 400 * MILLI {
+            while rig.world().clock < if bandwidth < 100 { 4000 } else { 400 } * MILLI {
                 let now = rig.world().clock;
                 if asked.is_none() {
                     asked = Some(now);
@@ -511,7 +543,7 @@ fn a_read_that_never_ends_does_not_hold_who_waits() {
 #[test]
 fn a_disk_that_stops_has_a_window_of_reads() {
     for turns in (0..100).step_by(if cfg!(miri) { 50 } else { 1 }) {
-        let mut rig = Rig::new(World::new(1), 64 << 5, 500, Window::Measured);
+        let mut rig = Rig::new(World::new(1), 64 << 5, 505, Window::Measured);
         let file = rig.open(1 << 50);
         rig.submit(&far(file, 500, LEN, 0));
         for _ in 0..turns {
@@ -524,10 +556,17 @@ fn a_disk_that_stops_has_a_window_of_reads() {
             rig.collect();
         }
         let stats = rig.core.stats();
-        assert!(
-            stats.flying_bytes + 64 * PAGE > stats.window,
-            "{turns}: {stats:?}"
-        );
+        let there = stats.window - 64 * PAGE..=stats.window;
+        assert!(there.contains(&stats.flying_bytes), "{turns}: {stats:?}");
+        // It may only be a while: they are not taken for reads that never end, with a
+        // window of others after them, but for the smallest there is.
+        for i in 0..5 {
+            rig.world().clock += 1000 * MILLI;
+            rig.submit(&far(file, 1, LEN, 500 + i));
+            rig.engine.turn();
+        }
+        let more = rig.core.stats().flying - stats.flying;
+        assert!(more * LEN as usize <= 2 * 64 * PAGE, "{turns}: {more}");
     }
 }
 

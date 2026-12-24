@@ -42,7 +42,7 @@ pub(crate) unsafe trait System {
     /// until it ends.
     unsafe fn start(&mut self, pieces: &[Piece]);
 
-    /// Adds to `ended` the reads that have ended, up to what it has room for.
+    /// Adds to `ended` the reads that have ended: all of them, if it has room.
     /// With none it waits until there is one, or for [`Door::wake`], or for so
     /// many nanoseconds, more or less; [`u64::MAX`] is for ever.
     fn wait(&mut self, ended: &mut Vec<Ended>, most: u64);

@@ -142,24 +142,25 @@ reads here went at a tenth of their speed or less.
 - An urgent read does not overtake what the disk has already: it waits for that, at
   most the limit of the others and that of the urgent.
 - A read that does not end holds its memory, and its part of the limit until the
-  disk has read four times the limit without it, and for a quarter of a second at least
-  if the limit is measured. If as many as fill the limit stop
-  at the same time, those of their kind, urgent or not, wait until one ends or the
-  others have read as much.
+  disk has read four times the limit without it, and for a second at least if the
+  limit is measured. If as many as fill the limit stop at the same time, those of their
+  kind, urgent or not, wait until one ends or the others have read as much.
 - A read is as long as half of the arena at most (`Error::TooLong` past that).
 - It is to be the only one that reads its files, and to open each always the same way.
   Windows keeps pages of a file that another program, or this one, has read the
   ordinary way, and with them there each read past the cache costs several times as
-  much. And a file nobody has open leaves the cache when it is opened past it.
+  much. There a file nobody has open leaves the cache when it is opened past it.
 - `open_cached` is for what fits in the memory that is free: of more, little is there
   when it is needed, and it takes the place of what is of others. What is in memory is
-  copied within the call that starts the read, on the thread that reads, so
-  `Stats::starting` is longer: some 20 µs for 256 KiB.
+  copied by the thread that reads, on Windows within the call that starts the read, so
+  `Stats::starting` is longer: some 20 µs for 256 KiB. Without io_uring or a completion
+  port it is by the thread that waits for that read.
 - When some reads are of memory and others of the disk, the measured limit is what
   both give in 4 ms, and most of it is of the disk: an urgent read may wait for 8 MiB,
-  that take 6 ms at 1.3 GB/s, 16 at 520 MB/s and 56 at 150 MB/s. With a limit that is
-  fixed there may be more than that on a slow disk: what is read of memory counts as
-  read by it, and its own reads seem not to end.
+  that take 6 ms at 1.3 GB/s, 16 at 520 MB/s, 56 at 150 MB/s, and more than half a
+  second on a hard disk with short reads all over it, at 15 MB/s. On one of less than
+  8 MB/s there may be more than that, and so with a limit that is fixed on any slow
+  disk: what is read of memory counts as read by it, and its own reads seem not to end.
 - An error is told, with the code of the system, and a read that had it by itself is
   not tried again.
 - If the thread that reads breaks, every read without an outcome has
@@ -168,9 +169,9 @@ reads here went at a tenth of their speed or less.
   end of their reads. On Windows others can still write, replace and delete them.
   What a read gives of a part that is being written is for who writes it to know.
 - Files the system compresses or encrypts, and those on some disks of a network, may
-  be read within the call that starts the read: then one goes at a time.
-  `Stats::starting` is the time in those calls, some microseconds each when all is
-  well.
+  be read within the call that starts the read: then one goes at a time. On Windows
+  `Stats::starting` tells: it is the time in those calls, some microseconds each when
+  all is well.
 - With a disk that takes longer than 4 ms to answer, as one far away on a network, the
   measured limit may be too small, down to the least it can be: with 10 ms that is
   50 MB/s. `Stats::window` tells: it stays at 512 KiB, or a little more, with reads in

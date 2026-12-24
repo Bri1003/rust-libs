@@ -39,6 +39,19 @@ impl Told {
         file.write_all(&data).unwrap();
         Self(path)
     }
+
+    /// Has it out of the memory of the system, where a call can do it: what is there is
+    /// copied before a read can be called back.
+    fn leaves_memory(&self) {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&self.0).unwrap();
+            file.sync_all().unwrap();
+            // SAFETY: the call takes numbers.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
 }
 
 /// Closes the hauler however the test ends: who waits for an outcome is told.
@@ -317,6 +330,7 @@ fn after_its_drop_a_system_writes_nothing() {
             let count = 128;
             let pages = (count * LEN / PAGE) as u32;
             let store = Arc::new(Store::new(Memory::new(pages).unwrap(), Box::new(|| ())));
+            told.leaves_memory();
             let file = door.open(&told.0, round % 4 > 1).unwrap();
             let mut system = make(&store).unwrap();
             let pieces: Vec<Piece> = (0..count.min(system.limits().depth as usize))
@@ -335,12 +349,53 @@ fn after_its_drop_a_system_writes_nothing() {
             }
             drop(system);
             // SAFETY: all of the memory, which nobody has now.
-            let bytes =
-                unsafe { std::slice::from_raw_parts_mut(store.as_ptr().as_ptr(), store.len()) };
-            bytes.fill(0xa5);
+            let bytes = unsafe { std::slice::from_raw_parts(store.as_ptr().as_ptr(), store.len()) };
+            // The start of each page, which is not zero once it is read: a look at all
+            // of them would take longer than the reads.
+            let look = || -> Vec<u8> { bytes.iter().step_by(PAGE).copied().collect() };
+            let there = std::hint::black_box(look());
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert!(bytes.iter().all(|b| *b == 0xa5), "{}", door.name());
+            assert_eq!(std::hint::black_box(look()), there, "{}", door.name());
         }
+    }
+}
+
+/// Requirement: however many have ended, one wait tells them all: with some left, who
+/// waits takes a disk that has nothing more to read for one at work.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn all_that_have_ended_are_told_at_once() {
+    let told = Told::new(BYTES);
+    for (door, make) in systems() {
+        let file = door.open(&told.0, false).unwrap();
+        let store = Arc::new(Store::new(Memory::new(512).unwrap(), Box::new(|| ())));
+        let mut system = make(&store).unwrap();
+        let count = system.limits().depth.min(512);
+        let piece = |id| Piece {
+            id,
+            file,
+            at: u64::from(id) * 5 * PAGE as u64,
+            len: PAGE as u32,
+            page: id,
+        };
+        let pieces: Vec<Piece> = (0..count).map(piece).collect();
+        // A machine with much else to do may need longer for them.
+        let at_once = [100, 1000, 5000].into_iter().any(|millis| {
+            // SAFETY: the pages are in the memory, and nobody else has them: all that
+            // were started before have ended.
+            unsafe { system.start(&pieces) };
+            let mut ended = Vec::with_capacity(count as usize);
+            // It may be only now that the system hears of them.
+            system.wait(&mut ended, 0);
+            std::thread::sleep(std::time::Duration::from_millis(millis));
+            system.wait(&mut ended, u64::MAX);
+            let all = ended.len() == count as usize;
+            while ended.len() < count as usize {
+                system.wait(&mut ended, u64::MAX);
+            }
+            all
+        });
+        assert!(at_once, "{}", door.name());
     }
 }
 

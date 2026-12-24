@@ -23,6 +23,9 @@ const DEPTH: u32 = 512;
 /// Places in the ring: for those, the bell and the request to end early.
 const ENTRIES: u32 = 2 * DEPTH;
 
+/// With so many told by one call there may be more to tell.
+const SOME: usize = 16;
+
 /// The most the system registers as one buffer.
 const CHUNK: usize = 1 << 30;
 
@@ -323,7 +326,14 @@ unsafe impl System for Ring {
                 self.now() - from
             };
             self.enter(most.saturating_sub(passed));
+            let mut before = ended.len();
             let called = self.reap(ended);
+            // The system tells of some, 20 on Linux 6.18, and then of more if asked.
+            while ended.len() - before >= SOME && self.out > 0 {
+                before = ended.len();
+                self.enter(0);
+                self.reap(ended);
+            }
             if called || !ended.is_empty() || passed >= most {
                 return;
             }

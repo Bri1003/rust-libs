@@ -41,8 +41,9 @@ const LATE: u64 = 4;
 
 /// Nanoseconds it is there before that, by who has a clock: what is read from memory
 /// goes past it, however soon it would have its turn at the disk. The largest window
-/// that is measured lasts a slow disk, of 100 MB/s, a third of this.
-const AGE: u64 = 250_000_000;
+/// that is measured, 8 MiB, lasts less than this on all but the slowest disks: a hard
+/// disk with short reads all over it gives 10 MB/s or more.
+const AGE: u64 = 1_000_000_000;
 
 /// One over the part of the depth, and of the arena, that only urgent reads
 /// may take.
@@ -652,14 +653,22 @@ impl Plan {
         own == 0 || there + bytes <= window
     }
 
-    /// Those that started so long ago that they may never end do not count.
-    fn leave_late(&mut self, window: usize) {
+    /// Nanoseconds until the first that started is late, if nothing ends before: 0 if it
+    /// is, and without end if it takes more than time.
+    pub(crate) fn until_late(&self, window: usize) -> u64 {
         let longest = self.limits.most as usize * PAGE;
         let most = LATE.saturating_mul(window.max(longest) as u64);
-        while let Some(flight) = self.flights.get(self.ends[0] as usize)
-            && self.read - flight.since >= most
-            && self.now.is_none_or(|now| now - flight.began >= AGE)
-        {
+        match self.flights.get(self.ends[0] as usize) {
+            Some(flight) if self.read - flight.since >= most => self
+                .now
+                .map_or(0, |now| AGE.saturating_sub(now - flight.began)),
+            _ => u64::MAX,
+        }
+    }
+
+    /// Those that started so long ago that they may never end do not count.
+    fn leave_late(&mut self, window: usize) {
+        while self.until_late(window) == 0 {
             let id = self.ends[0];
             self.count_no_more(id);
             self.flights[id as usize].late = true;
@@ -1155,6 +1164,33 @@ mod tests {
         assert_eq!(all(&mut plan, window), (vec![(2064, 36)], Stop::Window));
         assert_eq!(plan.next(window, |_, _| None), Err(Stop::Window));
         assert_eq!(plan.queued(), 3);
+    }
+
+    /// Requirement: memory is kept for the first of all alone: not for one that may go
+    /// before it only because the window has no place for the first.
+    #[test]
+    fn memory_is_kept_for_the_first_of_all() {
+        /// None is left, and who waits for some.
+        #[derive(Default)]
+        struct Full(Vec<Option<(u32, bool)>>);
+        impl Room for &mut Full {
+            fn take(&mut self, _: u32, _: bool, _: bool) -> Option<u32> {
+                None
+            }
+
+            fn wait(&mut self, first: Option<(u32, bool)>) {
+                self.0.push(first);
+            }
+        }
+        let (mut plan, _) = plan(&[ask(0, 16, URGENT), ask(100, 16, URGENT), ask(200, 9, LATER)]);
+        let window = 16 * PAGE;
+        let first = plan.next(window, |_, _| Some(0)).unwrap();
+        let mut full = Full::default();
+        assert_eq!(plan.next(window, &mut full), Err(Stop::Window));
+        assert_eq!(full.0, []);
+        plan.end(first.id, Ok(first.len), |_| ());
+        assert_eq!(plan.next(window, &mut full), Err(Stop::Memory));
+        assert_eq!(full.0, [Some((16, true))]);
     }
 
     /// Requirement: a piece there while four windows of others were read is late:
