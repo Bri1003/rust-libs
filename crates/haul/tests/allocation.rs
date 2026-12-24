@@ -44,8 +44,12 @@ fn reading_allocates_nothing() {
         let mut reads = Vec::with_capacity(READS);
         let mut tickets = Vec::with_capacity(READS);
         let mut kept: [Option<Block>; 4] = [const { None }; 4];
-        let before = ALLOCATIONS.load(Relaxed);
+        let mut before = ALLOCATIONS.load(Relaxed);
         for round in 0..300 {
+            if cfg!(target_vendor = "apple") && round == 20 {
+                // There a lock is made when it is used first.
+                before = ALLOCATIONS.load(Relaxed);
+            }
             if round > 20
                 && let Some(other) = others.pop()
             {

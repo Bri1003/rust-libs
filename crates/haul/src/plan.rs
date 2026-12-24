@@ -41,8 +41,8 @@ const LATE: u64 = 4;
 
 /// Nanoseconds it is there before that, by who has a clock: what is read from memory
 /// goes past it, however soon it would have its turn at the disk. The largest window
-/// that is measured, 8 MiB, lasts less than this on all but the slowest disks: a hard
-/// disk with short reads all over it gives 10 MB/s or more.
+/// that is measured, 8 MiB, lasts less than this on a disk of 10 MB/s, as a hard one is
+/// with reads of 100 KiB all over it.
 const AGE: u64 = 1_000_000_000;
 
 /// One over the part of the depth, and of the arena, that only urgent reads
