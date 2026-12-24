@@ -1324,6 +1324,27 @@
   "to": "self.add(if true {"
  },
  {
+  "name": "N: looks for the late all the time",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "until_late(gauge.least()).max(WAIT)",
+  "to": "until_late(gauge.least())"
+ },
+ {
+  "name": "N: the late by the window there is",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "until_late(gauge.least()).max(WAIT)",
+  "to": "until_late(window).max(WAIT)"
+ },
+ {
+  "name": "N: the late are not looked for with too many",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "matches!(stop, Some(Stop::Window | Stop::Depth)) =>",
+  "to": "matches!(stop, Some(Stop::Window)) =>"
+ },
+ {
   "name": "N: late in a quarter of a second",
   "test": "lib",
   "file": "src/plan.rs",
@@ -1334,7 +1355,7 @@
   "name": "N: nobody wakes for the late",
   "test": "lib",
   "file": "src/engine.rs",
-  "from": "            patience = patience.min(desk.plan.until_late(window));\n",
+  "from": "            patience = patience.min(late);\n",
   "to": ""
  },
  {
@@ -1355,7 +1376,7 @@
   "name": "N: windows: what the first call tells",
   "test": "lib",
   "file": "src/os/windows.rs",
-  "from": "        count == TAKEN\n",
+  "from": "        count == room\n",
   "to": "        false\n"
  }
 ]
