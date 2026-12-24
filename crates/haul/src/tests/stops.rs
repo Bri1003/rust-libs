@@ -227,20 +227,23 @@ fn a_thread_that_is_very_late_opens_the_window() {
                 let mut rig = Rig::new(world, 64 << 8, 1000, window);
                 let file = rig.open(1 << 50);
                 rig.submit(&far(file, 1000, LEN, 0));
-                let (mut next, mut rng) = (1000, Rng::new(9));
-                while rig.world().clock < 500 * MILLI {
-                    let now = rng.one_in(one_in);
-                    rig.world().late = if now { late * MILLI } else { 0 };
-                    rig.engine.turn();
-                    for _ in rig.collect() {
-                        rig.submit(&far(file, 1, LEN, next));
-                        next += 1;
+                let (mut next, mut rng, mut before) = (1000, Rng::new(9), 0);
+                // The window doubles four times first.
+                for end in [100 * MILLI, 250 * MILLI] {
+                    before = rig.core.stats().bytes;
+                    while rig.world().clock < end {
+                        let now = rng.one_in(one_in);
+                        rig.world().late = if now { late * MILLI } else { 0 };
+                        rig.engine.turn();
+                        for _ in rig.collect() {
+                            rig.submit(&far(file, 1, LEN, next));
+                            next += 1;
+                        }
                     }
                 }
-                rig.core.stats().bytes
+                rig.core.stats().bytes - before
             });
             let case = format!("{bandwidth}, one in {one_in} by {late}: {read:?}");
-            // To double the window four times takes a tenth of the time.
             assert!(read[0] * 100 >= read[1] * 85, "{case}");
         }
     }
@@ -1039,49 +1042,5 @@ fn the_end_of_the_thread_is_told() {
         assert_eq!(core.stats().queued, 0);
         core.close(true);
         assert!(core.next().is_none());
-    }
-}
-
-#[test]
-fn zz_far() {
-    for (bandwidth, latency) in [(1000u64, 10u64), (1000, 5), (100, 10), (5500, 3), (150, 8)] {
-        for jitter in [0, 10, 50] {
-            for len in [16 << 10, 140 << 10] {
-                let mut out = Vec::new();
-                for window in [
-                    Window::Measured,
-                    Window::Fixed((bandwidth * latency * 1000) as usize),
-                    Window::Fixed((2 * bandwidth * latency * 1000) as usize),
-                ] {
-                    let mut world = World::new(3);
-                    (world.bandwidth, world.latency, world.jitter) =
-                        (bandwidth * 1_000_000, latency * MILLI, jitter);
-                    world.limits.depth = 512;
-                    let mut rig = Rig::new(world, 64 << 8, 2000, window);
-                    let file = rig.open(1 << 50);
-                    let each = |i: u64| read(file, i << 22, len, i);
-                    rig.submit(&(0..2000).map(each).collect::<Vec<_>>());
-                    let (mut next, mut before) = (2000, 0);
-                    for end in [500 * MILLI, 1000 * MILLI] {
-                        before = rig.core.stats().bytes;
-                        while rig.world().clock < end {
-                            rig.engine.turn();
-                            for _ in rig.collect() {
-                                rig.submit(&[each(next)]);
-                                next += 1;
-                            }
-                        }
-                    }
-                    out.push((
-                        (rig.core.stats().bytes - before) / 500_000,
-                        rig.core.stats().window >> 10,
-                    ));
-                }
-                println!(
-                    "FAR {bandwidth} MB/s {latency} ms jitter {jitter}% {} KiB: {out:?}",
-                    len >> 10
-                );
-            }
-        }
     }
 }
