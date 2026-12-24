@@ -1,0 +1,129 @@
+# haul
+
+Reads files at the speed of the disk, the urgent parts first, into memory made
+once: for games and programs that stream.
+
+A disk is at full speed with a few reads at a time. With more, each waits for the
+others, and one that is needed now waits with them: behind 4000 reads of 140 KiB,
+on a disk of 1.5 GB/s, more than a third of a second. haul keeps on the disk what it
+needs to go at full speed and no more, and the rest in a queue whose order can
+still change:
+
+- **The order is the program's.** Each read has a rank: urgent or not, then a
+  number (the lower goes first), then who came first. While it waits it can be
+  given another, or be cancelled, and then it never goes to the disk. Urgent
+  reads do not wait for the limit on what is there.
+- **The limit is measured**: four times the bandwidth of the disk by the latency of
+  a read that has it to itself, between 512 KiB and half of the arena. With one you fix yourself no clock is read: the
+  same calls and the same ends of reads give the same reads.
+- **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
+  between them that nobody asked for. Those longer than that go in pieces, each in
+  its turn.
+- **Nothing is copied, and nothing is allocated** once it is made. The bytes come
+  past the cache of the system, where it can be gone around, into one arena, and a
+  `Block` is a part of it, given back when it is dropped. Any place and any length will do: whole pages are read,
+  and the block is what was asked for.
+- **Who is slow to collect stops the reads**: what waits has no memory, and with
+  the arena full nothing more is read, but for the urgent, which have an eighth of
+  it to themselves.
+- **From the disk to the GPU in one copy**: the arena is memory of the process,
+  aligned to 4 KiB, that a graphics API can import
+  (`VK_EXT_external_memory_host`); `Block::offset` is where to copy from.
+
+```rust
+use haul::{Config, Hauler, Rank, Read};
+
+let hauler = Hauler::new(Config::default())?;
+let file = hauler.open("tiles.bin")?;
+let mut tickets = Vec::new();
+let rank = Rank { urgent: false, order: tick };
+hauler.submit(&[Read { file, at, len, rank, tag: 7 }], &mut tickets)?;
+// On any thread; one outcome for each read, cancelled ones too.
+let done = hauler.next().unwrap();
+let bytes: haul::Block = done.data?;
+```
+
+One thread starts the reads and is told when they end: by a completion port on
+Windows, by io_uring on Linux. Where io_uring is missing or forbidden, as in many
+containers, and on the other unixes, 32 threads wait for a read each.
+`Hauler::system` says which it is, and `Hauler::stats` what it is doing and what it
+has measured.
+
+## When it is of no use
+
+- **What is in the system's cache already**: haul goes past it. A file read again
+  and again, and small enough to stay in memory, is read quicker by
+  `std::fs::read`, or mapped.
+- **One read at a time**, each needed to know the next: the program's own thread
+  does it with one call, and with haul two threads have to be woken for each.
+- **Writing, sockets, async code**: it has none of it. The outcomes come from a
+  call that waits, `next`, or from one that does not, `try_next`.
+
+It does not decompress, check or cache: that is for who collects, on threads of
+its own.
+
+## Measurements
+
+Not taken yet on a quiet machine. The programs that take them:
+
+- `cargo bench -p haul`: what it costs to decide which read is next, with 100 to
+  100,000 in the queue.
+- `cargo run --release -- --dir <where> --gib 32`, in `crates/haul/compare`: haul
+  and other ways to read a file on a disk, one process each, taking turns. It is a
+  package of its own, since some of those ask for a later Rust.
+
+4000 reads of 140 KiB wait all the time, and every 3 ms comes an urgent one; median
+(worst) of 10 runs.
+
+| Way | Threads | MB/s | p99 of the urgent, µs | CPU a read, µs |
+| --- | --- | --- | --- | --- |
+| `haul` | 1 | - | - | - |
+| completion port, 64 at a time | 0 | - | - | - |
+| `compio`, 64 at a time | 1 | - | - | - |
+| `orr_io`, 64 at a time | 1 | - | - | - |
+| 8 threads, past the cache | 8 | - | - | - |
+| 32 threads, past the cache | 32 | - | - | - |
+| `memmap2`, 32 threads | 32 | - | - | - |
+| 8 threads, through the cache, first come first served | 8 | - | - | - |
+
+## Unsafe and limits
+
+- `unsafe` is in the arena and in the calls to the systems, every block with a
+  `// SAFETY:` comment; the API is safe. The parts that decide (what to read next,
+  what goes together, how much is on the disk, which pages are free) forbid it.
+- It is tried on a disk made up for the tests, with a clock of its own, that ends
+  reads in any order, short, in error or never: thousands of seeds, each played
+  twice for the same reads in the same order. It is tried on real files, with the
+  free pages of the arena shut to whoever touches them, with a file locked by
+  another or cut short, and with a look at the memory after a system is dropped in
+  the middle of its reads. loom goes through the ways the threads can meet, those of
+  the fallback too, on the code that runs. Miri goes through all but what is asked of
+  the systems: the memory of the arena, the completion port, io_uring and going around
+  the cache.
+- The memory of a read is the system's until the read ends, cancelled or not. The
+  drop of a `Hauler` asks for what is on the disk to end and waits for it: a disk
+  that does not answer holds it there.
+- An urgent read does not overtake what the disk has already: it waits for that, at
+  most the limit.
+- A read is as long as seven eighths of the arena at most (`Error::TooLong` past
+  that), and needs that memory in a row.
+- It is to be the only one that reads its files. Windows keeps pages of a file that
+  another program, or this one, has read the ordinary way, and with them there each
+  read past the cache costs several times as much.
+- An error is told, with the code of the system, and the read is not tried again.
+- Files stay open as long as their `Hauler`. On Windows others can still write,
+  replace and delete them. What a read gives of a part that is being written is
+  for who writes it to know.
+- Files the system compresses or encrypts, and those on some disks of a network, may
+  be read within the call that starts the read: then one goes at a time.
+  `Stats::starting` is the time in those calls, some microseconds each when all is
+  well.
+- Who keeps all the blocks and waits for the next outcome waits for ever: blocks
+  are to be let go for the reads to go on.
+- Reads go past the cache with `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux
+  and Android and `F_NOCACHE` on the systems of Apple. On the other unixes, and on a
+  file system that refuses it, they go through the cache like any other.
+- Windows is the platform it is made for, and the only one it has run on so far. CI
+  is to test it on Linux, with io_uring and without, and on macOS; until it has, take
+  the way through io_uring as untried. On the other unixes it only compiles.
+- Rust 1.93 or later.
