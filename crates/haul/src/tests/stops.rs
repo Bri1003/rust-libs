@@ -213,6 +213,39 @@ fn a_thread_that_is_late_does_not_keep_the_window_small() {
     }
 }
 
+/// Requirement: a thread that goes on so late that the disk has long been idle, always
+/// or now and then, takes neither the time it was late for that of the disk nor the
+/// disk for a slow one: it reads nearly as much as with the largest window there may be.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn a_thread_that_is_very_late_opens_the_window() {
+    for bandwidth in [1300, 5500] {
+        for (late, one_in) in [(5, 1), (15, 1), (5, 5), (15, 20)] {
+            let read = [Window::Measured, Window::Fixed(8 << 20)].map(|window| {
+                let mut world = World::new(1);
+                (world.bandwidth, world.latency) = (bandwidth * 1_000_000, 90_000);
+                let mut rig = Rig::new(world, 64 << 8, 1000, window);
+                let file = rig.open(1 << 50);
+                rig.submit(&far(file, 1000, LEN, 0));
+                let (mut next, mut rng) = (1000, Rng::new(9));
+                while rig.world().clock < 500 * MILLI {
+                    let now = rng.one_in(one_in);
+                    rig.world().late = if now { late * MILLI } else { 0 };
+                    rig.engine.turn();
+                    for _ in rig.collect() {
+                        rig.submit(&far(file, 1, LEN, next));
+                        next += 1;
+                    }
+                }
+                rig.core.stats().bytes
+            });
+            let case = format!("{bandwidth}, one in {one_in} by {late}: {read:?}");
+            // To double the window four times takes a tenth of the time.
+            assert!(read[0] * 100 >= read[1] * 85, "{case}");
+        }
+    }
+}
+
 /// Requirement: the disk is known as well when what holds reads back is how many the
 /// system takes together, and when more of them end while the thread is late than it
 /// starts at a time.

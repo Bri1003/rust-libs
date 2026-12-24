@@ -67,8 +67,8 @@ impl Gauge {
         self.bytes += u64::from(bytes);
     }
 
-    /// Before the reads that start now.
-    pub(crate) fn turn(&mut self, now: u64) {
+    /// Before the reads that start now; `idle` if there is none on the disk.
+    pub(crate) fn turn(&mut self, now: u64, idle: bool) {
         let took = now.saturating_sub(self.from);
         if !self.full || took == 0 || self.bytes < self.window && took < WAIT {
             return;
@@ -77,12 +77,19 @@ impl Gauge {
             let bytes = u128::from(self.bytes) * nanos / u128::from(took);
             u64::try_from(bytes).unwrap_or(u64::MAX)
         };
-        self.bandwidth = in_time(1_000_000_000);
         // What ended while the thread was late comes all at once: that is not how fast
         // the disk is, so a round does not say more than twice.
         let most = self.most.min(2 * self.window);
-        let right = in_time(WAIT.into()).saturating_add(self.longest);
-        self.window = right.clamp(2 * self.longest, most);
+        let (bandwidth, right) = (in_time(1_000_000_000), in_time(WAIT.into()));
+        if idle {
+            // It has read all it had, and could have read more.
+            self.bandwidth = self.bandwidth.max(bandwidth);
+            self.window = most;
+        } else {
+            self.bandwidth = bandwidth;
+            let right = right.saturating_add(self.longest);
+            self.window = right.clamp(2 * self.longest, most);
+        }
         (self.from, self.bytes) = (now, 0);
     }
 
@@ -154,7 +161,7 @@ mod tests {
         fn run(&mut self, nanos: u64) -> f64 {
             let (start, mut read) = (self.clock, 0);
             while self.clock < start + nanos {
-                self.gauge.turn(self.clock);
+                self.gauge.turn(self.clock, self.flying.is_empty());
                 while self.flying.is_empty()
                     || (self.flying.len() + 1) * self.len as usize <= self.gauge.window()
                 {
@@ -318,7 +325,7 @@ mod tests {
             line.run(30 * MILLI);
             let known = (line.gauge.bandwidth(), line.gauge.window());
             for i in 0..if cfg!(miri) { 1000 } else { 10_000 } {
-                line.gauge.turn(line.clock);
+                line.gauge.turn(line.clock, false);
                 let held = enough.is_some_and(|each| i % each == 0);
                 line.gauge.held(line.clock, held);
                 line.clock += MILLI;
@@ -345,7 +352,7 @@ mod tests {
             line.gauge.held(line.clock, true);
             line.gauge.ended(window as u32);
             line.clock += 100 * MILLI;
-            line.gauge.turn(line.clock);
+            line.gauge.turn(line.clock, false);
             let read = (window as u64 / 2) * if more { 3 } else { 2 };
             let rate = read * 1000 / (100 * times);
             assert!(line.gauge.bandwidth().abs_diff(rate) <= rate / 100);

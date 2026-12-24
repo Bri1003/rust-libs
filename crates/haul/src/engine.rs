@@ -344,7 +344,7 @@ impl Engine {
                 .end(id, got, |event| self.done.extend(core.outcome(event)));
         }
         if let Some(gauge) = &mut self.gauge {
-            gauge.turn(now);
+            gauge.turn(now, desk.plan.flying() == 0);
         }
         let window = self.gauge.as_ref().map_or(self.window, Gauge::window);
         core.store.pages().look_again();
