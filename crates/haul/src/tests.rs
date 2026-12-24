@@ -120,11 +120,17 @@ fn read(file: FileId, at: u64, len: u32, tag: u64) -> Read {
 
 #[track_caller]
 fn is_right(read: &Read, block: &Block) {
+    is_of(read.file.number, read, block);
+}
+
+/// The block has what was read of the file whose bytes are those of this number.
+#[track_caller]
+fn is_of(file: u32, read: &Read, block: &Block) {
     assert_eq!(block.len(), read.len as usize);
     assert_eq!(block.offset() % PAGE, (read.at % PAGE as u64) as usize);
     for at in places(read.at, read.len.into()) {
         let there = block[(at - read.at) as usize];
-        assert_eq!(there, byte(read.file.number, at), "{at} of {read:?}");
+        assert_eq!(there, byte(file, at), "{at} of {read:?}");
     }
 }
 

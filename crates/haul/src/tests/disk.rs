@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use super::{BACKGROUND, URGENT, is_right};
+use super::{BACKGROUND, URGENT, is_of};
+use crate::block::Block;
 use crate::error::Error;
 use crate::fake::byte;
 use crate::hauler::{Config, Done, FileId, Hauler, Parts, Read, Ticket, Window};
@@ -37,6 +38,24 @@ impl Told {
         let data: Vec<u8> = (0..bytes).map(|at| byte(0, at)).collect();
         file.write_all(&data).unwrap();
         Self(path)
+    }
+}
+
+/// Closes the hauler however the test ends: who waits for an outcome is told.
+struct Closes<'a>(&'a Hauler);
+
+impl Drop for Closes<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Waits until it is so, and fails if it never is.
+fn until(mut so: impl FnMut() -> bool) {
+    let from = std::time::Instant::now();
+    while !so() {
+        assert!(from.elapsed().as_secs() < 60, "it waits for ever");
+        std::thread::yield_now();
     }
 }
 
@@ -92,6 +111,13 @@ fn any_read(rng: &mut Rng, file: FileId, tag: u64) -> Read {
     }
 }
 
+/// All the files here have the same bytes, whatever their number.
+#[track_caller]
+fn is_right(read: &Read, block: &Block) {
+    is_of(0, read, block);
+}
+
+#[track_caller]
 fn is_right_or_short(read: &Read, done: &Done) {
     let there = BYTES.saturating_sub(read.at).min(read.len.into()) as u32;
     match &done.data {
@@ -119,6 +145,7 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
         let outcomes = AtomicUsize::new(0);
         const EACH: u64 = 3000;
         std::thread::scope(|scope| {
+            let _closes = Closes(&hauler);
             let callers: Vec<_> = (0..3)
                 .map(|thread| {
                     let (hauler, asked, cancelled) = (&hauler, &asked, &cancelled);
@@ -138,9 +165,7 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
                                 .unwrap()
                                 .extend(reads.iter().map(|r| (r.tag, *r)));
                             let mut tickets = Vec::new();
-                            while hauler.submit(&reads, &mut tickets).is_err() {
-                                std::thread::yield_now();
-                            }
+                            until(|| hauler.submit(&reads, &mut tickets).is_ok());
                             mine.extend(reads.iter().map(|r| r.tag).zip(tickets));
                             next = last;
                             for _ in 0..rng.below(20) {
@@ -182,10 +207,7 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
             for caller in callers {
                 caller.join().unwrap();
             }
-            while outcomes.load(Relaxed) < 3 * EACH as usize {
-                std::thread::yield_now();
-            }
-            hauler.close();
+            until(|| outcomes.load(Relaxed) == 3 * EACH as usize);
         });
         assert!(asked.lock().unwrap().is_empty());
         // The last cancelled may have ended after their outcome.
@@ -393,11 +415,6 @@ fn an_error_is_of_its_reads_alone() {
                     let code = ERROR_LOCK_VIOLATION as i32;
                     assert_eq!(done.data.unwrap_err(), Error::Os(code));
                 } else {
-                    // The bytes of the two are the same.
-                    let read = Read {
-                        file: files[0],
-                        ..read
-                    };
                     is_right(&read, &done.data.unwrap());
                 }
             }
@@ -568,16 +585,9 @@ fn a_file_is_closed_when_it_is_asked() {
         hauler.close_file(files[0]).unwrap();
         for _ in 0..80 {
             let done = hauler.next().unwrap();
-            // The bytes of the two are the same.
-            let read = Read {
-                file: files[0],
-                ..reads[done.tag as usize]
-            };
-            is_right(&read, &done.data.unwrap());
+            is_right(&reads[done.tag as usize], &done.data.unwrap());
         }
-        while hauler.stats().files > 1 {
-            std::thread::yield_now();
-        }
+        until(|| hauler.stats().files == 1);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
