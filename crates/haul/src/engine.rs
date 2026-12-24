@@ -345,6 +345,7 @@ impl Engine {
         }
         if let Some(gauge) = &mut self.gauge {
             gauge.turn(now, desk.plan.flying() == 0);
+            desk.plan.tell_time(now);
         }
         let window = self.gauge.as_ref().map_or(self.window, Gauge::window);
         core.store.pages().look_again();

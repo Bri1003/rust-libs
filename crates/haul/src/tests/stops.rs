@@ -246,6 +246,50 @@ fn a_thread_that_is_very_late_opens_the_window() {
     }
 }
 
+/// Requirement: with reads from memory among those of the disk, however many, none of
+/// those is taken for one that never ends: an urgent read waits for the largest window
+/// there may be, at most.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn reads_from_memory_leave_no_more_on_the_disk() {
+    for bandwidth in [150, 520] {
+        for of in [2, 10] {
+            let mut world = World::new(1);
+            (world.bandwidth, world.latency) = (bandwidth * 1_000_000, 150_000);
+            let mut rig = Rig::new(world, 64 << 8, 1000, Window::Measured);
+            let disk = rig.open(1 << 50);
+            let path = (1u64 << 50).to_string();
+            let memory = rig.core.open(Path::new(&path), true).unwrap();
+            let each = |i: u64| {
+                let file = if i.is_multiple_of(of) { disk } else { memory };
+                read(file, i << 22, LEN, i)
+            };
+            rig.submit(&(0..900).map(each).collect::<Vec<_>>());
+            let (mut next, mut asked, mut most) = (900, None, 0);
+            while rig.world().clock < 400 * MILLI {
+                let now = rig.world().clock;
+                if asked.is_none() {
+                    asked = Some(now);
+                    rig.submit(&[urgent(disk, (1 << 45) + (now << 12), LEN, u64::MAX)]);
+                }
+                rig.engine.turn();
+                let now = rig.world().clock;
+                for done in rig.collect() {
+                    if done.tag == u64::MAX {
+                        most = most.max(now - asked.take().unwrap());
+                    } else {
+                        rig.submit(&[each(next)]);
+                        next += 1;
+                    }
+                }
+            }
+            // The window and the read itself, and a millisecond for all else.
+            let right = ((8 << 20) + u64::from(LEN)) * 1000 / bandwidth + MILLI;
+            assert!(most <= right, "{bandwidth}, one of {of}: {most} of {right}");
+        }
+    }
+}
+
 /// Requirement: the disk is known as well when what holds reads back is how many the
 /// system takes together, and when more of them end while the thread is late than it
 /// starts at a time.
@@ -995,5 +1039,49 @@ fn the_end_of_the_thread_is_told() {
         assert_eq!(core.stats().queued, 0);
         core.close(true);
         assert!(core.next().is_none());
+    }
+}
+
+#[test]
+fn zz_far() {
+    for (bandwidth, latency) in [(1000u64, 10u64), (1000, 5), (100, 10), (5500, 3), (150, 8)] {
+        for jitter in [0, 10, 50] {
+            for len in [16 << 10, 140 << 10] {
+                let mut out = Vec::new();
+                for window in [
+                    Window::Measured,
+                    Window::Fixed((bandwidth * latency * 1000) as usize),
+                    Window::Fixed((2 * bandwidth * latency * 1000) as usize),
+                ] {
+                    let mut world = World::new(3);
+                    (world.bandwidth, world.latency, world.jitter) =
+                        (bandwidth * 1_000_000, latency * MILLI, jitter);
+                    world.limits.depth = 512;
+                    let mut rig = Rig::new(world, 64 << 8, 2000, window);
+                    let file = rig.open(1 << 50);
+                    let each = |i: u64| read(file, i << 22, len, i);
+                    rig.submit(&(0..2000).map(each).collect::<Vec<_>>());
+                    let (mut next, mut before) = (2000, 0);
+                    for end in [500 * MILLI, 1000 * MILLI] {
+                        before = rig.core.stats().bytes;
+                        while rig.world().clock < end {
+                            rig.engine.turn();
+                            for _ in rig.collect() {
+                                rig.submit(&[each(next)]);
+                                next += 1;
+                            }
+                        }
+                    }
+                    out.push((
+                        (rig.core.stats().bytes - before) / 500_000,
+                        rig.core.stats().window >> 10,
+                    ));
+                }
+                println!(
+                    "FAR {bandwidth} MB/s {latency} ms jitter {jitter}% {} KiB: {out:?}",
+                    len >> 10
+                );
+            }
+        }
     }
 }

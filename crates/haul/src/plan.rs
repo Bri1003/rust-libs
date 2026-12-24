@@ -39,6 +39,11 @@ const CLASS: [u32; CLASSES - 1] = [4, 16, 64];
 /// window for themselves.
 const LATE: u64 = 4;
 
+/// Nanoseconds it is there before that, by who has a clock: what is read from memory
+/// goes past it, however soon it would have its turn at the disk. The largest window
+/// that is measured lasts a slow disk, of 100 MB/s, a third of this.
+const AGE: u64 = 250_000_000;
+
 /// One over the part of the depth, and of the arena, that only urgent reads
 /// may take.
 pub(crate) const RESERVE: u32 = 8;
@@ -200,8 +205,9 @@ struct Flight {
     len: u32,
     urgent: bool,
     late: bool,
-    /// Bytes the system had read when it started.
+    /// Bytes the system had read when it started, and what time it was.
     since: u64,
+    began: u64,
     /// The ones that started before it and after it, of those not late.
     next_to: [u32; 2],
 }
@@ -248,6 +254,8 @@ pub(crate) struct Plan {
     late: usize,
     /// Bytes the system has read.
     read: u64,
+    /// Nanoseconds, if there is a clock.
+    now: Option<u64>,
     /// Of the pieces that are not late, the first that started and the last.
     ends: [u32; 2],
     /// The request [`Room`] keeps a place for; and whether it keeps any.
@@ -311,6 +319,7 @@ impl Plan {
             urgent: false,
             late: false,
             since: 0,
+            began: 0,
             next_to: [NONE; 2],
         };
         let backwards = |n: usize| (0..n as u32).rev().collect();
@@ -331,6 +340,7 @@ impl Plan {
             flying: [0; 2],
             late: 0,
             read: 0,
+            now: None,
             ends: [NONE; 2],
             waiter: NONE,
             keeps: false,
@@ -339,6 +349,11 @@ impl Plan {
             last: false,
             totals: Totals::default(),
         }
+    }
+
+    /// What time it is: for who has a clock, before [`next`](Self::next).
+    pub(crate) fn tell_time(&mut self, now: u64) {
+        self.now = Some(now);
     }
 
     /// Requests that wait for the system, or for it to have all of them.
@@ -643,6 +658,7 @@ impl Plan {
         let most = LATE.saturating_mul(window.max(longest) as u64);
         while let Some(flight) = self.flights.get(self.ends[0] as usize)
             && self.read - flight.since >= most
+            && self.now.is_none_or(|now| now - flight.began >= AGE)
         {
             let id = self.ends[0];
             self.count_no_more(id);
@@ -804,6 +820,7 @@ impl Plan {
             urgent,
             late: false,
             since: self.read,
+            began: self.now.unwrap_or(0),
             next_to: [NONE; 2],
         };
         load.sent += pages;
