@@ -151,7 +151,7 @@
   "test": "lib",
   "file": "src/gauge.rs",
   "from": "(in_time(1_000_000_000), in_time(WAIT.into()))",
-  "to": "(in_time(WAIT.into()), in_time(WAIT.into()))"
+  "to": "(in_time(u128::from(WAIT)), in_time(WAIT.into()))"
  },
  {
   "name": "W: a round that is over goes on",
@@ -640,8 +640,8 @@
   "name": "late pieces stay in the window",
   "test": "lib",
   "file": "src/plan.rs",
-  "from": "&& self.read - flight.since >= most",
-  "to": "&& self.read - flight.since >= most * 1000"
+  "from": "while self.until_late(window) == 0 {",
+  "to": "while false && self.until_late(window) == 0 {"
  },
  {
   "name": "late twice as soon",
@@ -823,7 +823,8 @@
   "test": "lib",
   "file": "src/hauler.rs",
   "from": "        self.core.close_files();\n",
-  "to": ""
+  "to": "",
+  "on": "windows"
  },
  {
   "name": "a closed file stays open",
@@ -1242,22 +1243,22 @@
   "name": "N: late at once by the clock",
   "test": "lib",
   "file": "src/plan.rs",
-  "from": "now - flight.began >= AGE",
-  "to": "now - flight.began >= 0"
+  "from": "AGE.saturating_sub(now - flight.began)",
+  "to": "0u64.saturating_sub(now - flight.began)"
  },
  {
   "name": "N: late in ten times as long",
   "test": "lib",
   "file": "src/plan.rs",
-  "from": "const AGE: u64 = 250_000_000;",
-  "to": "const AGE: u64 = 2_500_000_000;"
+  "from": "const AGE: u64 = 1_000_000_000;",
+  "to": "const AGE: u64 = 10_000_000_000;"
  },
  {
   "name": "N: late by the clock alone",
   "test": "lib",
   "file": "src/plan.rs",
-  "from": "            && self.read - flight.since >= most\n",
-  "to": "            && (self.now.is_some() || self.read - flight.since >= most)\n"
+  "from": "Some(flight) if self.read - flight.since >= most => self",
+  "to": "Some(flight) if self.now.is_some() || self.read - flight.since >= most => self"
  },
  {
   "name": "N: it began at the start of time",
@@ -1270,8 +1271,8 @@
   "name": "N: without a clock none is late",
   "test": "lib",
   "file": "src/plan.rs",
-  "from": "self.now.is_none_or(",
-  "to": "self.now.is_some_and("
+  "from": ".map_or(0, |now|",
+  "to": ".map_or(u64::MAX, |now|"
  },
  {
   "name": "N: all through the cache",
@@ -1321,5 +1322,40 @@
   "file": "src/os/windows.rs",
   "from": "self.add(if cached {",
   "to": "self.add(if true {"
+ },
+ {
+  "name": "N: late in a quarter of a second",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "const AGE: u64 = 1_000_000_000;",
+  "to": "const AGE: u64 = 250_000_000;"
+ },
+ {
+  "name": "N: nobody wakes for the late",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "            patience = patience.min(desk.plan.until_late(window));\n",
+  "to": ""
+ },
+ {
+  "name": "N: 64 are told at a time",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "ended: Vec::with_capacity(limits.depth as usize),",
+  "to": "ended: Vec::with_capacity(64),"
+ },
+ {
+  "name": "N: linux: what the first call tells",
+  "test": "lib",
+  "file": "src/os/linux.rs",
+  "from": "ended.len() - before >= SOME",
+  "to": "ended.len() - before >= usize::MAX"
+ },
+ {
+  "name": "N: windows: what the first call tells",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "        count == TAKEN\n",
+  "to": "        false\n"
  }
 ]

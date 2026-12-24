@@ -12,7 +12,8 @@ the_window_is_found_from_bursts_too a_thread_that_is_late_does_not_keep_the_wind
 the_measured_window_is_enough_for_every_disk whatever_happens_each_read_has_one_right_outcome
 reads_that_never_end_do_not_stop_the_others the_urgent_leave_the_rest_to_the_others
 an_urgent_read_is_quick_with_the_disk_at_full_speed a_thread_that_is_very_late_opens_the_window
-reads_from_memory_leave_no_more_on_the_disk""".split()
+reads_from_memory_leave_no_more_on_the_disk
+a_disk_that_stops_has_a_window_of_reads others_go_on_without_a_call""".split()
 
 
 def build(target):
@@ -65,7 +66,7 @@ def other(name):
 
 
 mutants = json.loads(Path(listed).read_text("utf-8"))
-mutants = [m for m in mutants if m["file"].endswith("windows.rs") == (which == "windows")]
+mutants = [m for m in mutants if (m["file"].endswith("windows.rs") or "on" in m) == (which == "windows")]
 for mutant in mutants[shard::shards]:
     path, start = CRATE / mutant["file"], time.time()
     text = path.read_text("utf-8")
