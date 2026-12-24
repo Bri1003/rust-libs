@@ -1,0 +1,40 @@
+name: Mutants
+
+# One change of haul at a time: some test is to see it.
+on:
+  push:
+    branches: ["mutants/**"]
+
+jobs:
+  mutants:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 0 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 1 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 2 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 3 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 4 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 5 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 6 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 7 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 8 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 9 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 10 }
+          - { os: ubuntu-latest, which: others, shards: 12, shard: 11 }
+          - { os: windows-latest, which: windows, shards: 2, shard: 0 }
+          - { os: windows-latest, which: windows, shards: 2, shard: 1 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      HAUL_DIRECT: 1
+    steps:
+      - uses: actions/checkout@v7
+        with: { ref: "${{ github.ref }}" }
+      - run: git config --global core.autocrlf false
+      - run: rustup toolchain install stable --profile minimal
+      - run: python3 mutants/run.py mutants/mutants.json ${{ matrix.shard }} ${{ matrix.shards }} ${{ matrix.which }}
+        if: runner.os != 'Windows'
+      - run: python mutants/run.py mutants/mutants.json ${{ matrix.shard }} ${{ matrix.shards }} ${{ matrix.which }}
+        if: runner.os == 'Windows'

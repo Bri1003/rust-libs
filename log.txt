@@ -1,0 +1,25 @@
+
+running 6 tests
+test os::linux::tests::the_ring_is_the_one_there_should_be ... ok
+test os::unix::tests::files_are_read_past_the_cache ... ok
+test os::linux::tests::a_read_called_back_ends ... ok
+test os::linux::tests::a_drop_does_not_wait_for_who_never_ends ... ok
+test os::unix::tests::nothing_is_read_ahead ... FAILED
+test os::linux::tests::a_read_in_parts_is_one_read ... ok
+
+failures:
+
+---- os::unix::tests::nothing_is_read_ahead stdout ----
+
+thread 'os::unix::tests::nothing_is_read_ahead' (4759) panicked at crates/haul/src/os/unix.rs:167:13:
+assertion `left == right` failed
+  left: 68
+ right: 65
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    os::unix::tests::nothing_is_read_ahead
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.08s
+

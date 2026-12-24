@@ -1,0 +1,1325 @@
+[
+ {
+  "name": "W: a full batch is little to read",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "matches!(stop, None | Some(Stop::Window | Stop::Depth))",
+  "to": "matches!(stop, Some(Stop::Window | Stop::Depth))"
+ },
+ {
+  "name": "W: a full system is little to read",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "Some(Stop::Window | Stop::Depth)",
+  "to": "Some(Stop::Window)"
+ },
+ {
+  "name": "W: a round begins at each turn",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        if !self.full {\n            (self.from",
+  "to": "        if true {\n            (self.from"
+ },
+ {
+  "name": "W: a round has the time before it",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            (self.from, self.bytes) = (now, 0);\n        }",
+  "to": "            self.bytes = 0;\n        }"
+ },
+ {
+  "name": "W: a round has what was read before it",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            (self.from, self.bytes) = (now, 0);\n        }",
+  "to": "            self.from = now;\n        }"
+ },
+ {
+  "name": "W: a round has the bytes of the last",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        (self.from, self.bytes) = (now, 0);\n    }\n\n    /// After",
+  "to": "        self.from = now;\n    }\n\n    /// After"
+ },
+ {
+  "name": "W: the most under the least",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "most: least.max(most as u64),",
+  "to": "most: most as u64,"
+ },
+ {
+  "name": "W: two reads more",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "right.saturating_add(self.longest)",
+  "to": "right.saturating_add(2 * self.longest)"
+ },
+ {
+  "name": "W: no read more",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "right.saturating_add(self.longest)",
+  "to": "right"
+ },
+ {
+  "name": "W: half the wait",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "const WAIT: u64 = 4_000_000;",
+  "to": "const WAIT: u64 = 2_000_000;"
+ },
+ {
+  "name": "W: twice the wait",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "const WAIT: u64 = 4_000_000;",
+  "to": "const WAIT: u64 = 8_000_000;"
+ },
+ {
+  "name": "W: a round has no end by time",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bytes < self.window && took < WAIT",
+  "to": "self.bytes < self.window"
+ },
+ {
+  "name": "W: a round has no end by bytes",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bytes < self.window && took < WAIT",
+  "to": "took < WAIT"
+ },
+ {
+  "name": "W: a round of no time",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "!self.full || took == 0 || ",
+  "to": "!self.full || "
+ },
+ {
+  "name": "W: rounds that were not full count",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "if !self.full || took == 0",
+  "to": "if took == 0"
+ },
+ {
+  "name": "W: a round says all it says",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "let most = self.most.min(2 * self.window);",
+  "to": "let most = self.most;"
+ },
+ {
+  "name": "W: no most",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "let most = self.most.min(2 * self.window);",
+  "to": "let most = 2 * self.window;"
+ },
+ {
+  "name": "W: no least",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "right.clamp(2 * self.longest, most)",
+  "to": "right.min(most)"
+ },
+ {
+  "name": "W: it only grows",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "right.clamp(2 * self.longest, most)",
+  "to": "right.clamp(self.window, most)"
+ },
+ {
+  "name": "W: it starts at the most",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            window: least,",
+  "to": "            window: least.max(most as u64),"
+ },
+ {
+  "name": "W: the bandwidth is not told",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bandwidth = bandwidth;",
+  "to": "self.bandwidth = bandwidth.min(0);"
+ },
+ {
+  "name": "W: the bandwidth is of a window",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "(in_time(1_000_000_000), in_time(WAIT.into()))",
+  "to": "(in_time(WAIT.into()), in_time(WAIT.into()))"
+ },
+ {
+  "name": "W: a round that is over goes on",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        (self.from, self.bytes) = (now, 0);\n    }\n\n    /// After",
+  "to": "        self.bytes = 0;\n    }\n\n    /// After"
+ },
+ {
+  "name": "W: held is not heard",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.full = held;",
+  "to": "self.full |= held;"
+ },
+ {
+  "name": "W: the bytes are not told",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bytes += u64::from(bytes);",
+  "to": "self.bytes += u64::from(bytes) / 2;"
+ },
+ {
+  "name": "W: no bound of 8 MiB",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "WIDEST.min(store.len() / 2)",
+  "to": "store.len() / 2"
+ },
+ {
+  "name": "W: a bound of 2 MiB",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "const WIDEST: usize = 8 << 20;",
+  "to": "const WIDEST: usize = 2 << 20;"
+ },
+ {
+  "name": "W: more than half of the arena",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "WIDEST.min(store.len() / 2)",
+  "to": "WIDEST"
+ },
+ {
+  "name": "W: the least is one read",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "let longest = limits.most as usize * PAGE;",
+  "to": "let longest = PAGE;"
+ },
+ {
+  "name": "W: the window told is another",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "            window,\n            bandwidth:",
+  "to": "            window: self.window,\n            bandwidth:"
+ },
+ {
+  "name": "the place is not given back",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "                    self.main.give(at, free);",
+  "to": ""
+ },
+ {
+  "name": "given up, it comes back at once",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "waiting.given_up = (waiting.given_up + 1).min(16);",
+  "to": ""
+ },
+ {
+  "name": "a longer read than half",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "as u32 / 2).max(1)",
+  "to": "as u32 * 7 / 8).max(1)"
+ },
+ {
+  "name": "new E: the urgent wait for their place",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": " || first.is_some_and(|(_, urgent)| urgent)",
+  "to": ""
+ },
+ {
+  "name": "new E: another first waits again",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.keeps_place() || first",
+  "to": "first"
+ },
+ {
+  "name": "new E: the pages of a place are counted twice",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "            waiting.free = 0;\n",
+  "to": ""
+ },
+ {
+  "name": "new2: a place is looked for everywhere",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "let some = LOOK.max(count.saturating_mul(4)) - count;",
+  "to": "let some = u32::MAX - count - (1 << 20);"
+ },
+ {
+  "name": "new2: always in the first part",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.look = if end == last { 0 } else { end + 1 };",
+  "to": "self.look = 0;"
+ },
+ {
+  "name": "new2: the first part never again",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.look = if end == last { 0 } else { end + 1 };",
+  "to": "self.look = end + 1;"
+ },
+ {
+  "name": "new2: a part shorter than the read",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "LOOK.max(count.saturating_mul(4)) - count",
+  "to": "LOOK.saturating_sub(count)"
+ },
+ {
+  "name": "no place is kept",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": ">= waiting.patience\n",
+  "to": ">= u64::MAX\n"
+ },
+ {
+  "name": "a place at once",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "patience: self.first_patience(),",
+  "to": "patience: 0,"
+ },
+ {
+  "name": "the place never changes",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "const PATIENCE: u64 = 2;",
+  "to": "const PATIENCE: u64 = 1 << 30;"
+ },
+ {
+  "name": "the place is left too soon",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "const PATIENCE: u64 = 2;",
+  "to": "const PATIENCE: u64 = 0;"
+ },
+ {
+  "name": "a place that empties is left",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "            if inside > 0 {\n                waiting.from = self.taken;\n            }\n",
+  "to": ""
+ },
+ {
+  "name": "who is there for long does not count more",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": ">> arena).min(4)",
+  "to": ">> arena).min(0)"
+ },
+ {
+  "name": "nobody is there for long",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.since[pages].fill(self.taken);",
+  "to": "let _ = pages;"
+ },
+ {
+  "name": "given up without end",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "(waiting.given_up + 1).min(16)",
+  "to": "waiting.given_up + 1"
+ },
+ {
+  "name": "places never free again",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "self.pending.fetch_sub(1, Relaxed);",
+  "to": "self.pending.fetch_sub(0, Relaxed);"
+ },
+ {
+  "name": "places not counted",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "self.pending.fetch_add(reads.len(), Relaxed);",
+  "to": "self.pending.fetch_add(0, Relaxed);"
+ },
+ {
+  "name": "who waits is not told",
+  "test": "loom",
+  "file": "src/outbox.rs",
+  "from": "for _ in 0..self.put.min(self.inside.waiting) {",
+  "to": "for _ in 0..self.put.min(self.inside.waiting) / 2 {"
+ },
+ {
+  "name": "one of two that wait told of the end",
+  "test": "loom",
+  "file": "src/outbox.rs",
+  "from": "self.ready.notify_all();",
+  "to": "self.ready.notify_one();"
+ },
+ {
+  "name": "the clock is read with a fixed window",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "self.gauge.as_ref().map_or(0, |_| self.system.now())",
+  "to": "self.system.now()"
+ },
+ {
+  "name": "closed is not over",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "let over = desk.closed && desk.plan.is_empty() && gone.is_none();",
+  "to": "let over = desk.closed && desk.plan.queued() == 0 && gone.is_none();"
+ },
+ {
+  "name": "the high half of the place lost",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "OffsetHigh: (piece.at >> 32) as u32,",
+  "to": "OffsetHigh: 0,"
+ },
+ {
+  "name": "the end of the file is an error",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "if code == ERROR_HANDLE_EOF {",
+  "to": "if code == ERROR_HANDLE_EOF && code == 0 {"
+ },
+ {
+  "name": "the drop does not wait for the disk",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "        while self.out > 0 {",
+  "to": "        while self.out > 512 {"
+ },
+ {
+  "name": "to the wrong page",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "to.add(piece.page as usize * PAGE)",
+  "to": "to.add((piece.page ^ 1) as usize * PAGE)"
+ },
+ {
+  "name": "ends within the call are lost",
+  "test": "both",
+  "file": "src/os/windows.rs",
+  "from": "            self.over.push(Ended { id: piece.id, got });",
+  "to": "            let _ = got;"
+ },
+ {
+  "name": "a run that is too short is given",
+  "test": "lib",
+  "file": "src/runs.rs",
+  "from": "if self.long[run as usize] >= pages {",
+  "to": "if self.long[run as usize] > 0 {"
+ },
+ {
+  "name": "the rest of a run is lost",
+  "test": "lib",
+  "file": "src/runs.rs",
+  "from": "if long > pages {",
+  "to": "if long > pages + 1 {"
+ },
+ {
+  "name": "runs side by side stay two, before",
+  "test": "lib",
+  "file": "src/runs.rs",
+  "from": "if from > 0 && self.long[from as usize - 1] != 0 {",
+  "to": "if from > 0 && pages == 0 && self.long[from as usize - 1] != 0 {"
+ },
+ {
+  "name": "longer runs are not looked for",
+  "test": "lib",
+  "file": "src/runs.rs",
+  "from": "            some = *self.some.get(word)?;",
+  "to": "            some = 0 * *self.some.get(word)?;"
+ },
+ {
+  "name": "the tree is a list",
+  "test": "lib",
+  "file": "src/index.rs",
+  "from": "h ^ (h >> 16)\n}",
+  "to": "(h ^ (h >> 16)) & 1\n}"
+ },
+ {
+  "name": "of one place the later goes before",
+  "test": "lib",
+  "file": "src/index.rs",
+  "from": "            let side = usize::from(node.place <= place);\n            // What",
+  "to": "            let side = usize::from(node.place < place);\n            // What"
+ },
+ {
+  "name": "who is next does not know",
+  "test": "lib",
+  "file": "src/index.rs",
+  "from": "        self.join(node.next_to[BEFORE], node.next_to[AFTER]);",
+  "to": ""
+ },
+ {
+  "name": "a heap not in order after a take",
+  "test": "lib",
+  "file": "src/heap.rs",
+  "from": "(order << 63) | arrival",
+  "to": "(order << 63) | (arrival & !1)"
+ },
+ {
+  "name": "the outcomes of a turn have no room made",
+  "test": "allocation",
+  "file": "src/engine.rs",
+  "from": "done: Vec::with_capacity(config.queue),",
+  "to": "done: Vec::new(),"
+ },
+ {
+  "name": "an error of the disk is no error",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "        Err(code as i32)\n",
+  "to": "        Ok(0)\n"
+ },
+ {
+  "name": "the threads are not waited for",
+  "test": "both",
+  "file": "src/pool.rs",
+  "from": "            let _ = thread.join();",
+  "to": "            drop(thread);"
+ },
+ {
+  "name": "what is called back has no end",
+  "test": "loom",
+  "file": "src/pool.rs",
+  "from": "            work.ended.push_back(Ended {\n                id: piece.id,\n                got: Err(CANCELLED),\n            });",
+  "to": "            let _ = (piece, CANCELLED);"
+ },
+ {
+  "name": "the end of a thread is not told",
+  "test": "loom",
+  "file": "src/pool.rs",
+  "from": "            });\n            self.ready.notify_one();",
+  "to": "            });"
+ },
+ {
+  "name": "the threads are not told of a read",
+  "test": "loom",
+  "file": "src/pool.rs",
+  "from": "            self.files.some.notify_one();\n",
+  "to": ""
+ },
+ {
+  "name": "a thread to the wrong page",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "piece.page as usize * PAGE",
+  "to": "(piece.page as usize + 1) * PAGE"
+ },
+ {
+  "name": "a signal ends a read",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}\n",
+  "to": ""
+ },
+ {
+  "name": "the bytes are short and nobody says it",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "    Ok(got as u32)\n}",
+  "to": "    Ok(into.len() as u32)\n}"
+ },
+ {
+  "name": "the length of a read over at once is lost",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "Ok(unsafe { (*read).InternalHigh } as u32)",
+  "to": "Ok(unsafe { (*read).InternalHigh } as u32 & 1)"
+ },
+ {
+  "name": "window twice as large",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "own == 0 || there + bytes <= window",
+  "to": "own == 0 || there + bytes <= 2 * window"
+ },
+ {
+  "name": "nothing goes with a small window",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "own == 0 || there + bytes <= window",
+  "to": "there + bytes <= window"
+ },
+ {
+  "name": "the urgent wait for the others",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "let there = if urgent { own } else { self.flying() };",
+  "to": "let there = self.flying();"
+ },
+ {
+  "name": "the urgent have no window",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "own == 0 || there + bytes <= window",
+  "to": "own == 0 || urgent || there + bytes <= window"
+ },
+ {
+  "name": "the others do not count the urgent",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "let there = if urgent { own } else { self.flying() };",
+  "to": "let there = own;"
+ },
+ {
+  "name": "joins other files",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "slot.file == head.file && slot.key",
+  "to": "true && slot.key"
+ },
+ {
+  "name": "joins other urgencies",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "slot.file == head.file && slot.key.is_urgent() == head.key.is_urgent()",
+  "to": "slot.file == head.file"
+ },
+ {
+  "name": "what has begun does not go on",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "let halves = self.halves.iter();",
+  "to": "let halves = self.halves.iter().take(0);"
+ },
+ {
+  "name": "rerank loses the arrival",
+  "test": "lib",
+  "file": "src/heap.rs",
+  "from": "Self::new(urgent, order, self.1 & !(1 << 63))",
+  "to": "Self::new(urgent, order, 0)"
+ },
+ {
+  "name": "bytes in flight not given back",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "-= flight.len as usize;",
+  "to": "-= flight.len as usize / 2;"
+ },
+ {
+  "name": "an error is of all who went together",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "load.code.is_some() && !own && !self.last",
+  "to": "false"
+ },
+ {
+  "name": "after an error they go together again",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "self.slots[at as usize].alone = true;",
+  "to": ""
+ },
+ {
+  "name": "the one that has all the pages is read again too",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "load.code.is_some() && !own && !self.last",
+  "to": "load.code.is_some() && !self.slots[at as usize].alone && !self.last"
+ },
+ {
+  "name": "at the end what went wrong is read again",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "load.code.is_some() && !own && !self.last",
+  "to": "load.code.is_some() && !own"
+ },
+ {
+  "name": "late pieces stay in the window",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "&& self.read - flight.since >= most",
+  "to": "&& self.read - flight.since >= most * 1000"
+ },
+ {
+  "name": "late twice as soon",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "const LATE: u64 = 4;",
+  "to": "const LATE: u64 = 2;"
+ },
+ {
+  "name": "none of the shorter passes",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "under = class(pages);",
+  "to": "under = 0;"
+ },
+ {
+  "name": "a file closed with reads on the disk",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "        self.files[head.file as usize].users += 1;\n        self.leave_file(head.file, requests);",
+  "to": "        self.leave_file(head.file, requests);\n        self.files[head.file as usize].users += 1;"
+ },
+ {
+  "name": "a file is never closed",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "if left.users == 0 && !left.open {",
+  "to": "if false {"
+ },
+ {
+  "name": "a closed file can be asked for",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "file.open && file.turn == turn",
+  "to": "file.turn == turn"
+ },
+ {
+  "name": "the number of a closed file is good again",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "file.open && file.turn == turn",
+  "to": "file.open"
+ },
+ {
+  "name": "who waits stays after it is gone",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "        self.free_slots.push(id);\n        self.wait_no_more(id);",
+  "to": "        self.free_slots.push(id);"
+ },
+ {
+  "name": "a place that stops all stays",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "                core.store.pages().give_way();\n",
+  "to": ""
+ },
+ {
+  "name": "a place is given up at once",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "const STALL: u64 = 250_000_000;",
+  "to": "const STALL: u64 = 0;"
+ },
+ {
+  "name": "a full arena is a full disk",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "Some(Stop::Window | Stop::Depth)",
+  "to": "Some(Stop::Window | Stop::Depth | Stop::Memory)"
+ },
+ {
+  "name": "one is called for all",
+  "test": "loom",
+  "file": "src/outbox.rs",
+  "from": "for _ in 0..self.put.min(self.inside.waiting) {",
+  "to": "for _ in 0..self.put.min(self.inside.waiting).min(1) {"
+ },
+ {
+  "name": "nothing is called back at the drop",
+  "test": "lib",
+  "file": "src/hauler.rs",
+  "from": "self.core.close(true);",
+  "to": "self.core.close(false);"
+ },
+ {
+  "name": "a break is not told",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "        desk.plan.abandon(|tag| {\n            let data = Err(Error::Broken);\n            outbox.put(Done { tag, data });\n        });\n",
+  "to": ""
+ },
+ {
+  "name": "what had ended before the break is lost",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "        self.done.drain(..).for_each(|done| outbox.put(done));\n        desk",
+  "to": "        desk"
+ },
+ {
+  "name": "after a break reads are taken",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "        desk.closed = true;\n        let mut outbox = core.outbox.putting();\n        self.done",
+  "to": "        let mut outbox = core.outbox.putting();\n        self.done"
+ },
+ {
+  "name": "a lock that broke breaks others",
+  "test": "lib",
+  "file": "src/locks.rs",
+  "from": "mutex.lock().unwrap_or_else(PoisonError::into_inner)",
+  "to": "mutex.lock().unwrap()"
+ },
+ {
+  "name": "a file of another is taken",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "own.then_some(()).ok_or(Refused::Foreign)",
+  "to": "{ let _ = own; Ok(()) }"
+ },
+ {
+  "name": "all haulers are one",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),",
+  "to": "id: NEXT.load(std::sync::atomic::Ordering::Relaxed),"
+ },
+ {
+  "name": "a system that does not start is the last",
+  "test": "lib",
+  "file": "src/hauler.rs",
+  "from": "                Err(error) => last = error,",
+  "to": "                Err(error) => return Err(error),"
+ },
+ {
+  "name": "nobody is called",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "unsafe { PostQueuedCompletionStatus(port, 0, 0, ptr::null_mut()) } != 0",
+  "to": "port != ptr::null_mut()"
+ },
+ {
+  "name": "a call that failed is lost",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "while !call() {",
+  "to": "if !call() {"
+ },
+ {
+  "name": "nothing is called back",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "            unsafe { CancelIoEx(file.as_raw_handle(), ptr::null()) };",
+  "to": "            let _ = (file.as_raw_handle(), CancelIoEx);"
+ },
+ {
+  "name": "the drop of the port only waits",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "        if self.out > 0 {\n            self.abort();\n        }\n",
+  "to": ""
+ },
+ {
+  "name": "never through the cache",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "as i32) => open(0),",
+  "to": "as i32) => open(FILE_FLAG_NO_BUFFERING),"
+ },
+ {
+  "name": "a wait of the port never ends by itself",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "most.div_ceil(1_000_000).min(u64::from(INFINITE - 1)) as u32",
+  "to": "if most == 0 { 0 } else { INFINITE }"
+ },
+ {
+  "name": "the files stay open",
+  "test": "lib",
+  "file": "src/hauler.rs",
+  "from": "        self.core.close_files();\n",
+  "to": ""
+ },
+ {
+  "name": "a closed file stays open",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "            core.door.close(file);\n",
+  "to": ""
+ },
+ {
+  "name": "a call to the pool is not kept",
+  "test": "both",
+  "file": "src/pool.rs",
+  "from": "        lock(&self.work).woken = true;\n",
+  "to": ""
+ },
+ {
+  "name": "a part is all",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "if !got.is_multiple_of(PAGE) && file.is_direct() {",
+  "to": "if true {"
+ },
+ {
+  "name": "past the cache after the last part one more",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "if !got.is_multiple_of(PAGE) && file.is_direct() {",
+  "to": "if false {"
+ },
+ {
+  "name": "through the cache a part is all",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "if !got.is_multiple_of(PAGE) && file.is_direct() {",
+  "to": "if !got.is_multiple_of(PAGE) {"
+ },
+ {
+  "name": "what is refused is not read through the cache",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "                file.through_cache();\n",
+  "to": ""
+ },
+ {
+  "name": "what is refused is tried for ever",
+  "test": "lib",
+  "file": "src/pool.rs",
+  "from": "                refused = true;\n",
+  "to": ""
+ },
+ {
+  "name": "the first does not look at the place of the one before",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "                room.wait(Some((pages, urgent)));\n                // The place kept for the one before may be what it needs.\n                continue;\n",
+  "to": "                room.wait(Some((pages, urgent)));\n"
+ },
+ {
+  "name": "new D: the urgent stop all",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "                if !urgent {\n                    return Err(Stop::Window);",
+  "to": "                if true {\n                    return Err(Stop::Window);"
+ },
+ {
+  "name": "new D: the halves of the urgent go on",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "halves.filter(|(key, _)| quick || !key.is_urgent())",
+  "to": "halves.filter(|_| true)"
+ },
+ {
+  "name": "new D: one behind has the place of the first",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "under == CLASSES && quick && self.waiter",
+  "to": "under == CLASSES && self.waiter"
+ },
+ {
+  "name": "new D: the wait for memory is not said",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "                if stop == Stop::Idle {\n                    stop = Stop::Window;\n                }",
+  "to": "                stop = Stop::Window;"
+ },
+ {
+  "name": "new D: another rank in the same heap",
+  "test": "lib",
+  "file": "src/heap.rs",
+  "from": "if key.is_urgent() == (heap < CLASSES) {",
+  "to": "if true {"
+ },
+ {
+  "name": "new F: closed before the reads start",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "        if over {\n            return false;\n        }\n",
+  "to": "        if let Some(file) = gone {\n            core.door.close(file);\n            core.files.fetch_sub(1, Relaxed);\n        }\n        if over {\n            return false;\n        }\n        let gone: Option<u32> = None;\n"
+ },
+ {
+  "name": "new F: it sleeps with files to close",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "let more = stop.is_none() || gone.is_some();",
+  "to": "let more = stop.is_none();"
+ },
+ {
+  "name": "new F: files left open",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "desk.plan.is_empty() && gone.is_none();",
+  "to": "desk.plan.is_empty();"
+ },
+ {
+  "name": "new G: the end waits for the disk",
+  "test": "both",
+  "file": "src/engine.rs",
+  "from": "let told = desk.closed && desk.plan.owes_nothing();",
+  "to": "let told = false;"
+ },
+ {
+  "name": "new G: the end before the outcomes",
+  "test": "both",
+  "file": "src/engine.rs",
+  "from": "let told = desk.closed && desk.plan.owes_nothing();",
+  "to": "let told = desk.closed;"
+ },
+ {
+  "name": "new C: only with nothing on the disk",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "self.stalled.filter(|_| still)",
+  "to": "self.stalled.filter(|_| desk.plan.flying() == 0)"
+ },
+ {
+  "name": "new C: reads that end do not count",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "let still = self.ended.is_empty();",
+  "to": "let still = true;"
+ },
+ {
+  "name": "new2: another rank does not change how it waits",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "if rank.urgent != was_urgent {",
+  "to": "if false {"
+ },
+ {
+  "name": "new2: memory hides the window",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "            if stop == Stop::Idle {\n                stop = Stop::Memory;\n            }",
+  "to": "            stop = Stop::Memory;"
+ },
+ {
+  "name": "new2: given up only for want of memory",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "if stop.is_some() && core.store.pages().keeps_place() {",
+  "to": "if stop == Some(Stop::Memory) && core.store.pages().keeps_place() {"
+ },
+ {
+  "name": "W: late by twice the window",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "self.leave_late(window);",
+  "to": "self.leave_late(0);"
+ },
+ {
+  "name": "g1",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.most.min(2 * self.window)",
+  "to": "self.most.min(self.window + self.window / 2)"
+ },
+ {
+  "name": "g2",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.window = right.clamp(2 * self.longest, most);",
+  "to": "self.window = right.clamp((2 * self.longest).max(self.window / 2).min(most), most);"
+ },
+ {
+  "name": "g3",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": ".saturating_add(self.longest);",
+  "to": ".saturating_add(self.longest / 2);"
+ },
+ {
+  "name": "g4",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bytes < self.window && took < WAIT",
+  "to": "self.bytes < self.window && took < 2 * WAIT"
+ },
+ {
+  "name": "g5",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bytes < self.window && took",
+  "to": "self.bytes < self.window / 2 && took"
+ },
+ {
+  "name": "g6",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "right.clamp(2 * self.longest, most)",
+  "to": "right.clamp(3 * self.longest / 2, most)"
+ },
+ {
+  "name": "g7",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "let took = now.saturating_sub(self.from);",
+  "to": "let took = now.wrapping_sub(self.from);"
+ },
+ {
+  "name": "g10",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            full: false,\n",
+  "to": "            full: true,\n"
+ },
+ {
+  "name": "e1",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "Stop::Window | Stop::Depth",
+  "to": "Stop::Window"
+ },
+ {
+  "name": "e2",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "Stop::Window | Stop::Depth",
+  "to": "Stop::Window | Stop::Depth | Stop::Memory"
+ },
+ {
+  "name": "e4",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "WIDEST.min(store.len() / 2)",
+  "to": "WIDEST.min(store.len())"
+ },
+ {
+  "name": "s1",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "const PATIENCE: u64 = 2;",
+  "to": "const PATIENCE: u64 = 1;"
+ },
+ {
+  "name": "s2",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "const PATIENCE: u64 = 2;",
+  "to": "const PATIENCE: u64 = 4;"
+ },
+ {
+  "name": "s3",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "1u64 << (8 * ((self.taken - self.since[page as usize]) >> arena).min(4))",
+  "to": "1u64"
+ },
+ {
+  "name": "s4",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": ".min(4))",
+  "to": ".min(1))"
+ },
+ {
+  "name": "s6",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "waiting.patience = first << waiting.given_up;",
+  "to": "waiting.patience = first;"
+ },
+ {
+  "name": "s7",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "waiting.patience = first << waiting.given_up;\n            waiting.from = self.taken;",
+  "to": "waiting.patience = first << waiting.given_up;"
+ },
+ {
+  "name": "s8",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.taken += u64::from(count);",
+  "to": "self.taken += 1;"
+ },
+ {
+  "name": "s9",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "self.since[pages].fill(self.taken);",
+  "to": ""
+ },
+ {
+  "name": "s10",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "(waiting.given_up + 1).min(16)",
+  "to": "(waiting.given_up + 1).min(1)"
+ },
+ {
+  "name": "x1",
+  "test": "lib",
+  "file": "src/store.rs",
+  "from": "unwrap_or(new)",
+  "to": "map_or(new, |_| new)"
+ },
+ {
+  "name": "g8",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        if !self.full {\n            (self.from, self.bytes) = (now, 0);\n        }\n",
+  "to": "        (self.from, self.bytes) = (now, 0);\n"
+ },
+ {
+  "name": "g9",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        if !self.full {\n            (self.from, self.bytes) = (now, 0);\n        }\n",
+  "to": ""
+ },
+ {
+  "name": "g9b",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        if !self.full {\n            (self.from, self.bytes) = (now, 0);\n        }\n",
+  "to": "        if !self.full {\n            self.bytes = 0;\n        }\n"
+ },
+ {
+  "name": "g9c",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "        if !self.full {\n            (self.from, self.bytes) = (now, 0);\n        }\n",
+  "to": "        if !self.full {\n            self.from = now;\n        }\n"
+ },
+ {
+  "name": "g14",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            self.window = right.clamp(2 * self.longest, most);\n        }\n        (self.from, self.bytes) = (now, 0);",
+  "to": "            self.window = right.clamp(2 * self.longest, most);\n        }\n        self.bytes = 0;"
+ },
+ {
+  "name": "e5",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "gauge.held(now, held);",
+  "to": "gauge.held(now, held || true);"
+ },
+ {
+  "name": "N: an idle disk is a slow one",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "if idle {",
+  "to": "if false {"
+ },
+ {
+  "name": "N: an idle disk leaves the window",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            self.window = most;",
+  "to": ""
+ },
+ {
+  "name": "N: an idle disk opens it all at once",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "            self.window = most;",
+  "to": "            self.window = self.most;"
+ },
+ {
+  "name": "N: the bandwidth of an idle disk is what it was given",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bandwidth = self.bandwidth.max(bandwidth);",
+  "to": "self.bandwidth = bandwidth;"
+ },
+ {
+  "name": "N: the bandwidth of an idle disk is not told",
+  "test": "lib",
+  "file": "src/gauge.rs",
+  "from": "self.bandwidth = self.bandwidth.max(bandwidth);",
+  "to": ""
+ },
+ {
+  "name": "N: the disk is never idle",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "desk.plan.flying() == 0",
+  "to": "false"
+ },
+ {
+  "name": "N: the disk is always idle",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "desk.plan.flying() == 0",
+  "to": "true"
+ },
+ {
+  "name": "N: the plan is not told the time",
+  "test": "lib",
+  "file": "src/engine.rs",
+  "from": "            desk.plan.tell_time(now);\n",
+  "to": ""
+ },
+ {
+  "name": "N: late at once by the clock",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "now - flight.began >= AGE",
+  "to": "now - flight.began >= 0"
+ },
+ {
+  "name": "N: late in ten times as long",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "const AGE: u64 = 250_000_000;",
+  "to": "const AGE: u64 = 2_500_000_000;"
+ },
+ {
+  "name": "N: late by the clock alone",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "            && self.read - flight.since >= most\n",
+  "to": "            && (self.now.is_some() || self.read - flight.since >= most)\n"
+ },
+ {
+  "name": "N: it began at the start of time",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "began: self.now.unwrap_or(0),",
+  "to": "began: 0,"
+ },
+ {
+  "name": "N: without a clock none is late",
+  "test": "lib",
+  "file": "src/plan.rs",
+  "from": "self.now.is_none_or(",
+  "to": "self.now.is_some_and("
+ },
+ {
+  "name": "N: all through the cache",
+  "test": "lib",
+  "file": "src/hauler.rs",
+  "from": "self.core.open(path.as_ref(), false)",
+  "to": "self.core.open(path.as_ref(), true)"
+ },
+ {
+  "name": "N: never through the cache",
+  "test": "lib",
+  "file": "src/hauler.rs",
+  "from": "self.core.open(path.as_ref(), true)",
+  "to": "self.core.open(path.as_ref(), false)"
+ },
+ {
+  "name": "N: unix: always past the cache",
+  "test": "lib",
+  "file": "src/os/unix.rs",
+  "from": "    if cached {",
+  "to": "    if false {"
+ },
+ {
+  "name": "N: unix: always through the cache",
+  "test": "lib",
+  "file": "src/os/unix.rs",
+  "from": "    if cached {",
+  "to": "    if true {"
+ },
+ {
+  "name": "N: unix: read ahead",
+  "test": "lib",
+  "file": "src/os/unix.rs",
+  "from": "File::open(path).inspect(as_asked)",
+  "to": "File::open(path)"
+ },
+ {
+  "name": "N: windows: always past the cache",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "self.add(if cached {",
+  "to": "self.add(if false {"
+ },
+ {
+  "name": "N: windows: always through the cache",
+  "test": "lib",
+  "file": "src/os/windows.rs",
+  "from": "self.add(if cached {",
+  "to": "self.add(if true {"
+ }
+]
