@@ -10,8 +10,8 @@
 //! - **Little is on the disk, and what waits is in order.** A disk is at full
 //!   speed with a few reads at a time; past those each only waits for the others,
 //!   and none can go before them any more. haul measures the disk and keeps there
-//!   four times its bandwidth by its latency. The rest stays in the queue, where
-//!   the order can still change. The urgent do not wait for the others: they
+//!   what it reads in 4 ms. The rest stays in the queue, where the order can still
+//!   change. The urgent do not wait for the others: they
 //!   have a limit of their own.
 //! - **Reads that are near are one**, up to 256 KiB, with up to two pages between
 //!   them that nobody asked for.

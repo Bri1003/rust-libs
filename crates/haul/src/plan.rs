@@ -94,27 +94,6 @@ pub(crate) struct Piece {
     pub(crate) page: u32,
 }
 
-/// Bytes there may be with the system.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Share {
-    /// Of all, when one that is not urgent starts.
-    pub(crate) all: usize,
-    /// Of the urgent.
-    pub(crate) urgent: usize,
-    /// But when a light read is made: what says that a read is late.
-    pub(crate) window: usize,
-}
-
-impl Share {
-    pub(crate) const fn of(window: usize) -> Self {
-        Self {
-            all: window,
-            urgent: window,
-            window,
-        }
-    }
-}
-
 /// The arena, for the reads that need some of it.
 pub(crate) trait Room {
     /// The first of some pages in a row, if there are, for an urgent read or for
@@ -576,14 +555,15 @@ impl Plan {
         }
     }
 
-    /// The next read for the system.
+    /// The next read for the system, with so many bytes there at most: of all when one
+    /// that is not urgent starts, of the urgent when one of them does.
     ///
     /// While the first in the queue has to wait, so do the others, but for these:
     /// if it is urgent and waits for the window, those that are not urgent; if it
     /// waits for memory, those of a shorter class, and what has begun, since it
     /// has its own and will give it back.
-    pub(crate) fn next(&mut self, share: Share, mut room: impl Room) -> Result<Piece, Stop> {
-        self.leave_late(share.window);
+    pub(crate) fn next(&mut self, window: usize, mut room: impl Room) -> Result<Piece, Stop> {
+        self.leave_late(window);
         if self.keeps && self.waiter == NONE {
             room.wait(None);
             self.keeps = false;
@@ -610,7 +590,7 @@ impl Plan {
             }
             let mut group = None;
             // Before looking for neighbours, which takes longer.
-            let fits = self.fits(PAGE, urgent, share) && {
+            let fits = self.fits(PAGE, urgent, window) && {
                 let pages = match self.slots[id as usize].load {
                     NONE => group.insert(self.gather(id)).pages,
                     load => {
@@ -619,7 +599,7 @@ impl Plan {
                     }
                 };
                 let pages = pages.min(self.limits.most);
-                self.fits(pages as usize * PAGE, urgent, share)
+                self.fits(pages as usize * PAGE, urgent, window)
             };
             if !fits {
                 if !urgent {
@@ -651,14 +631,10 @@ impl Plan {
     }
 
     /// Whether there may be so many bytes more: one read of its kind always.
-    fn fits(&self, bytes: usize, urgent: bool, share: Share) -> bool {
+    fn fits(&self, bytes: usize, urgent: bool, window: usize) -> bool {
         let own = self.flying[usize::from(urgent)];
-        let (there, most) = if urgent {
-            (own, share.urgent)
-        } else {
-            (self.flying(), share.all)
-        };
-        own == 0 || there + bytes <= most
+        let there = if urgent { own } else { self.flying() };
+        own == 0 || there + bytes <= window
     }
 
     /// Those that started so long ago that they may never end do not count.
@@ -987,7 +963,7 @@ mod tests {
         let mut memory = 0;
         let mut out = Vec::new();
         loop {
-            let next = plan.next(Share::of(window), |pages, _| {
+            let next = plan.next(window, |pages, _| {
                 memory += pages;
                 Some(memory - pages)
             });
@@ -1055,7 +1031,7 @@ mod tests {
 
         let (mut long, _) = plan(&[ask(7, 150, LATER)]);
         let pieces: Vec<Piece> =
-            std::iter::from_fn(|| long.next(Share::of(WIDE), |_, _| Some(100)).ok()).collect();
+            std::iter::from_fn(|| long.next(WIDE, |_, _| Some(100)).ok()).collect();
         let parts = pieces
             .iter()
             .map(|p| (p.at / PAGE as u64, p.len / PAGE as u32, p.page));
@@ -1098,12 +1074,12 @@ mod tests {
             let window = 128 * PAGE;
             let take = |_, _| Some(0);
             let pieces = [
-                plan.next(Share::of(window), take).unwrap(),
-                plan.next(Share::of(window), take).unwrap(),
+                plan.next(window, take).unwrap(),
+                plan.next(window, take).unwrap(),
             ];
-            assert_eq!(plan.next(Share::of(window), take), Err(Stop::Window));
+            assert_eq!(plan.next(window, take), Err(Stop::Window));
             plan.end(pieces[1].id, got, no_event);
-            assert_eq!(plan.next(Share::of(window), take), Err(Stop::Idle));
+            assert_eq!(plan.next(window, take), Err(Stop::Idle));
             let mut events = Vec::new();
             plan.end(pieces[0].id, Ok(pieces[0].len), |event| events.push(event));
             let free = Event::Free {
@@ -1152,20 +1128,15 @@ mod tests {
         plan.add(&far(10, 4), no_event);
         plan.end(0, Ok(0), |_| ());
         assert_eq!(all(&mut plan, window).0, [(1000, 16)]);
-        // More for them than for all.
-        let share = Share {
-            all: 0,
-            urgent: 48 * PAGE,
-            window,
-        };
-        assert!(plan.next(share, |_, _| Some(0)).is_ok());
+        // Then there is more for them.
+        assert!(plan.next(48 * PAGE, |_, _| Some(0)).is_ok());
         // Two urgent ones wait. Of the others there is always one.
         plan.add(&ask(2000, 100, LATER), no_event);
         plan.add(&ask(3000, 3, LATER), no_event);
         assert_eq!(all(&mut plan, window), (vec![(2000, 64)], Stop::Window));
         plan.end(3, Ok(64 * PAGE as u32), no_event);
         assert_eq!(all(&mut plan, window), (vec![(2064, 36)], Stop::Window));
-        assert_eq!(plan.next(Share::of(window), |_, _| None), Err(Stop::Window));
+        assert_eq!(plan.next(window, |_, _| None), Err(Stop::Window));
         assert_eq!(plan.queued(), 3);
     }
 
@@ -1291,7 +1262,7 @@ mod tests {
         let mut room = Little(17, Vec::new());
         let mut next = |plan: &mut Plan, pages| {
             room.0 = pages;
-            let next = plan.next(Share::of(WIDE), &mut room);
+            let next = plan.next(WIDE, &mut room);
             (
                 next.map(|piece| piece.at / PAGE as u64),
                 std::mem::take(&mut room.1),
@@ -1326,18 +1297,13 @@ mod tests {
         plan.add(&ask(700, 40, URGENT), no_event);
         let fifth = vec![None, Some((40, true))];
         assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), fifth));
-        let share = |pages| Share {
-            all: WIDE,
-            urgent: pages * PAGE,
-            window: WIDE,
-        };
-        assert_eq!(plan.next(share(50), &mut room), Err(Stop::Window));
+        assert_eq!(plan.next(50 * PAGE, &mut room), Err(Stop::Window));
         assert_eq!(room.1, []);
         // What the first waits for is told, not what a shorter one does, too much
         // for the window with who is next to it.
         plan.add(&ask(800, 3, URGENT), no_event);
         plan.add(&ask(803, 40, URGENT), no_event);
-        assert_eq!(plan.next(share(91), &mut room), Err(Stop::Memory));
+        assert_eq!(plan.next(91 * PAGE, &mut room), Err(Stop::Memory));
     }
 
     /// Requirement: one read goes even with no window, or the queue would never
@@ -1372,25 +1338,22 @@ mod tests {
         };
         let (mut plan, _) = plan(&[ask(0, 150, LATER), ask(200, 2, first), ask(203, 9, first)]);
         let none = |_: u32, _: bool| None;
-        assert_eq!(plan.next(Share::of(WIDE), none), Err(Stop::Memory));
+        assert_eq!(plan.next(WIDE, none), Err(Stop::Memory));
         // Room for the two pages, not for the twelve.
         let little = |pages: u32, _: bool| (pages <= 2).then_some(0);
-        let piece = plan.next(Share::of(WIDE), little).unwrap();
+        let piece = plan.next(WIDE, little).unwrap();
         assert_eq!((piece.at / PAGE as u64, piece.len), (200, 2 * PAGE as u32));
         assert_eq!(plan.totals().joined, 0);
         // The long one begins, then something goes before it, for which there
         // is no room.
         plan.clear(false, |_| ());
         plan.add(&ask(0, 150, LATER), no_event);
-        assert_eq!(
-            plan.next(Share::of(WIDE), |_, _| Some(50)).unwrap().page,
-            50
-        );
+        assert_eq!(plan.next(WIDE, |_, _| Some(50)).unwrap().page, 50);
         plan.add(&ask(200, 2, first), no_event);
         plan.add(&ask(300, 2, LATER), no_event);
-        assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 64);
-        assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 128);
-        assert_eq!(plan.next(Share::of(WIDE), none), Err(Stop::Memory));
+        assert_eq!(plan.next(WIDE, none).unwrap().page, 50 + 64);
+        assert_eq!(plan.next(WIDE, none).unwrap().page, 50 + 128);
+        assert_eq!(plan.next(WIDE, none), Err(Stop::Memory));
     }
 
     /// Requirement: the ticket of a read that has its outcome does nothing to the
@@ -1515,7 +1478,6 @@ mod tests {
                     _ => {
                         let window = rng.below(40) as usize * PAGE;
                         let room = rng.below(40) as u32;
-                        let share = Share::of(window);
                         plan.leave_late(window);
                         let pages = |slot: u32| {
                             let slot = &plan.slots[slot as usize];
@@ -1529,7 +1491,7 @@ mod tests {
                                 None => plan.gather(slot).pages,
                             };
                             let bytes = left.min(limits.most) as usize * PAGE;
-                            plan.fits(bytes, !model[&slot].0, share)
+                            plan.fits(bytes, !model[&slot].0, window)
                         };
                         // Who goes: for those before there is no memory, or they
                         // are urgent and there is no window.
@@ -1558,7 +1520,7 @@ mod tests {
                         let nobody = model.is_empty();
                         let pieces = plan.pieces();
                         let mut refused = false;
-                        let next = plan.next(share, |pages, _| {
+                        let next = plan.next(window, |pages, _| {
                             refused = pages > room;
                             (!refused).then_some(0)
                         });

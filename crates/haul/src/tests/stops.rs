@@ -65,23 +65,26 @@ fn the_urgent_leave_the_rest_to_the_others() {
     }
 }
 
-/// Requirement: from slow disks to those of tomorrow and those that are far, with
-/// reads of all lengths, urgent or not, the window that is measured gives nine
-/// tenths of what one without end does.
+/// Requirement: from slow disks to those of tomorrow and those that answer late, but
+/// before an urgent read has waited too long, with reads of all lengths, urgent or
+/// not, the window that is measured gives 95% of what one without end does, or more.
 #[test]
 #[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
 fn the_measured_window_is_enough_for_every_disk() {
-    for (bandwidth, latency) in [
-        (180_000_000, 9 * MILLI),
-        (520_000_000, 150_000),
-        (12_000_000_000, 60_000),
-        (1_000_000_000, 30 * MILLI),
+    for (bandwidth, latency, parts) in [
+        (180_000_000, 2 * MILLI, 1),
+        (520_000_000, 150_000, 1),
+        (12_000_000_000, 60_000, 1),
+        (1_000_000_000, 2 * MILLI, 1),
+        // At full speed only with many more reads than are done in the time of one.
+        (1_300_000_000, 100_000, 3),
     ] {
         for len in [16 << 10, LEN] {
             for rank in [BACKGROUND, URGENT] {
                 let speeds = [Window::Measured, Window::Fixed(1 << 30)].map(|window| {
                     let mut world = World::new(3);
                     (world.bandwidth, world.latency) = (bandwidth, latency);
+                    world.parts = vec![0; parts];
                     world.limits.depth = 512;
                     let mut rig = Rig::new(world, 64 << 8, 5000, window);
                     let file = rig.open(1 << 50);
@@ -93,12 +96,14 @@ fn the_measured_window_is_enough_for_every_disk() {
                     let mut next = 5000;
                     let ends = [50 * latency + 30 * MILLI, 70 * latency + 60 * MILLI];
                     let mut before = 0;
-                    for end in ends {
+                    for (known, end) in [false, true].into_iter().zip(ends) {
                         before = rig.core.stats().bytes;
                         while rig.world().clock < end {
                             rig.engine.turn();
-                            // Not even while a light read is made.
-                            assert_eq!(rig.core.stats().late, 0);
+                            let stats = rig.core.stats();
+                            assert!(!known || stats.late == 0);
+                            let most = [8 << 20, 1 << 30][usize::from(window != Window::Measured)];
+                            assert!(stats.window <= most);
                             for _ in rig.collect() {
                                 rig.submit(&[each(next)]);
                                 next += 1;
@@ -108,9 +113,11 @@ fn the_measured_window_is_enough_for_every_disk() {
                     rig.core.stats().bytes - before
                 });
                 let part = speeds[0] as f64 / speeds[1] as f64;
+                // Of one of some parts the last hundredths take many times more.
+                let least = if parts == 1 { 0.98 } else { 0.95 };
                 assert!(
-                    part >= 0.9,
-                    "{bandwidth}, {latency}, {len}, {rank:?}: {part}"
+                    part >= least,
+                    "{bandwidth}, {latency}, {parts}, {len}, {rank:?}: {part}"
                 );
             }
         }
@@ -277,6 +284,36 @@ fn a_disk_that_is_slow_for_a_while_does_not_open_the_window() {
     }
 }
 
+/// Requirement: with nothing known yet of the disk, what a game reads when all it shows
+/// changes takes no longer than with no limit, but for a twentieth: also from a disk
+/// that is at full speed only with many reads.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn the_first_burst_is_quick_too() {
+    for (bandwidth, latency, parts) in [
+        (520_000_000, 150_000, 1),
+        (1_300_000_000, 100_000, 2),
+        (4_000_000_000, 100_000, 2),
+        (12_000_000_000, 90_000, 1),
+    ] {
+        let times = [Window::Measured, Window::Fixed(1 << 30)].map(|window| {
+            let mut world = World::new(1);
+            (world.bandwidth, world.latency) = (bandwidth, latency);
+            world.parts = vec![0; parts];
+            let mut rig = Rig::new(world, 64 << 8, 1000, window);
+            let file = rig.open(1 << 50);
+            rig.submit(&far(file, 400, LEN, 0));
+            while rig.core.stats().queued + rig.core.stats().flying > 0 {
+                rig.engine.turn();
+                rig.collect();
+            }
+            rig.world().clock
+        });
+        let part = times[0] as f64 / times[1] as f64;
+        assert!(part <= 1.05, "{bandwidth}, {latency}, {parts}: {part}");
+    }
+}
+
 /// Requirement: what is read in bursts, with the disk idle between them, says as
 /// much of the disk: the window becomes what they need, and they take no longer than
 /// without one, but for a tenth.
@@ -359,7 +396,7 @@ fn a_read_that_never_ends_does_not_hold_who_waits() {
 }
 
 /// Requirement: if from some time on no read ends there is still a window of them
-/// on the disk, also when it happens while less is started to know the latency.
+/// on the disk.
 #[test]
 fn a_disk_that_stops_has_a_window_of_reads() {
     for turns in (0..100).step_by(if cfg!(miri) { 50 } else { 1 }) {

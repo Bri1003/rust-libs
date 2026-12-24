@@ -52,8 +52,10 @@ pub(crate) struct World {
     /// Who asks what time it is breaks.
     pub(crate) timeless: bool,
     flying: Vec<Flying>,
-    /// When the last byte given a time goes by.
-    busy: u64,
+    /// Of each part of the disk, when it has given all it was asked for. A read is for
+    /// one of them, by chance, so with few reads some have nothing to do; each has its
+    /// share of the bandwidth.
+    pub(crate) parts: Vec<u64>,
     woken: bool,
 }
 
@@ -115,7 +117,7 @@ impl World {
             asked_time: false,
             timeless: false,
             flying: Vec::new(),
-            busy: 0,
+            parts: vec![0],
             woken: false,
         }
     }
@@ -151,9 +153,16 @@ impl World {
             self.wronged.push(piece);
         }
         let more = self.latency * self.rng.below(self.jitter + 1) / 100;
-        let first = self.busy.max(self.clock + self.latency + more);
-        self.busy = first + u64::from(piece.len) * 1_000_000_000 / self.bandwidth;
-        let end = (!self.one_in(self.stuck)).then_some(self.busy);
+        let parts = self.parts.len() as u64;
+        let part = if parts == 1 {
+            0
+        } else {
+            self.rng.below(parts) as usize
+        };
+        let first = self.parts[part].max(self.clock + self.latency + more);
+        let ended = first + u64::from(piece.len) * 1_000_000_000 / (self.bandwidth / parts);
+        self.parts[part] = ended;
+        let end = (!self.one_in(self.stuck)).then_some(ended);
         self.started.push(piece);
         self.flying.push(Flying { piece, end, got });
         // The call takes its time too.

@@ -10,7 +10,7 @@ use crate::gauge::Gauge;
 use crate::hauler::{Config, Done, FileId, Read, Refused, Stats, Ticket, Window};
 use crate::locks::lock;
 use crate::outbox::Outbox;
-use crate::plan::{Ask, Event, FILES, PAGE, Piece, Plan, Rank, Share, Stop};
+use crate::plan::{Ask, Event, FILES, PAGE, Piece, Plan, Rank, Stop};
 use crate::store::Store;
 use crate::sync::{Arc, AtomicUsize, Mutex, MutexGuard, Ordering::Relaxed};
 use crate::system::{Door, Ended, System};
@@ -21,6 +21,11 @@ const BATCH: usize = 32;
 
 /// Reads that have ended told at a time.
 const ENDED: usize = 64;
+
+/// The most bytes on the disk when they are measured: eight reads of 1 MiB, which is
+/// how those who make SSDs measure the best they do. On faster ones an urgent read
+/// waits less for it.
+const WIDEST: usize = 8 << 20;
 
 /// Nanoseconds in which no read may end for the sake of the place kept for one
 /// that waits. A program that is done with its blocks in a few frames has let
@@ -58,8 +63,7 @@ struct Desk {
 struct Seen {
     window: usize,
     bandwidth: u64,
-    /// Nanoseconds, as the next.
-    latency: u64,
+    /// Nanoseconds.
     starting: u64,
 }
 
@@ -239,7 +243,6 @@ impl Core {
             wanted: plan.wants() as usize * PAGE,
             window: seen.window,
             bandwidth: seen.bandwidth,
-            latency: Duration::from_nanos(seen.latency),
             asked: totals.asked,
             joined: totals.joined,
             cancelled: totals.cancelled,
@@ -284,8 +287,8 @@ impl Engine {
         let (gauge, window) = match config.window {
             Window::Fixed(bytes) => (None, bytes),
             Window::Measured => {
-                let least = 2 * limits.most as usize * PAGE;
-                (Some(Gauge::new(least, store.len() / 2)), 0)
+                let longest = limits.most as usize * PAGE;
+                (Some(Gauge::new(longest, WIDEST.min(store.len() / 2))), 0)
             }
         };
         let core = Core {
@@ -335,7 +338,7 @@ impl Engine {
         let still = self.ended.is_empty();
         for Ended { id, got } in self.ended.drain(..) {
             if let Some(gauge) = &mut self.gauge {
-                gauge.ended(now, id, got.unwrap_or(0));
+                gauge.ended(got.unwrap_or(0));
             }
             desk.plan
                 .end(id, got, |event| self.done.extend(core.outcome(event)));
@@ -343,17 +346,18 @@ impl Engine {
         if let Some(gauge) = &mut self.gauge {
             gauge.turn(now);
         }
-        let share = self.gauge.as_ref();
-        let share = share.map_or(Share::of(self.window), Gauge::share);
+        let window = self.gauge.as_ref().map_or(self.window, Gauge::window);
         core.store.pages().look_again();
         let stop = loop {
             if self.batch.len() == BATCH {
                 break None;
             }
-            match desk.plan.next(share, &*core.store) {
+            match desk.plan.next(window, &*core.store) {
                 Ok(piece) => {
-                    if let Some(gauge) = &mut self.gauge {
-                        gauge.started(now, piece.id, piece.len, desk.plan.flying());
+                    if let Some(gauge) = &mut self.gauge
+                        && desk.plan.flying() == piece.len as usize
+                    {
+                        gauge.started_alone(now);
                     }
                     self.batch.push(piece);
                 }
@@ -363,21 +367,15 @@ impl Engine {
         if let Some(gauge) = &mut self.gauge {
             gauge.held(matches!(stop, None | Some(Stop::Window | Stop::Depth)));
         }
-        let gauge = self.gauge.as_ref();
         desk.seen = Seen {
-            window: gauge.map_or(self.window, Gauge::target),
-            bandwidth: gauge.map_or(0, Gauge::bandwidth),
-            latency: gauge.map_or(0, Gauge::latency),
+            window,
+            bandwidth: self.gauge.as_ref().map_or(0, Gauge::bandwidth),
             starting: self.starting,
         };
         let gone = desk.plan.gone();
         // One file at a turn: there may be others, and reads to start before.
         let more = stop.is_none() || gone.is_some();
-        let mut patience = match gauge {
-            _ if more => 0,
-            Some(gauge) => gauge.patience(now),
-            None => u64::MAX,
-        };
+        let mut patience = if more { 0 } else { u64::MAX };
         if stop.is_some() && core.store.pages().keeps_place() {
             let now = self.system.now();
             // What is on the disk may never end.

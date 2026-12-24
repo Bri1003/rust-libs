@@ -312,7 +312,18 @@ fn main() {
 }
 
 fn print(rows: &[Row], args: &Args, path: &Path) {
-    println!("\nMedian (worst) of {} runs, {}", args.runs, path.display());
+    let made = path.metadata().and_then(|there| there.modified()).unwrap();
+    let hours = made.elapsed().map_or(0, |age| age.as_secs() / 3600);
+    println!(
+        "\nMedian (worst) of {} runs, {}, written {hours} hours ago",
+        args.runs,
+        path.display()
+    );
+    if hours < 4 {
+        println!(
+            "An SSD reads what was just written faster than it will later: run it again then."
+        );
+    }
     for len in LENS {
         let of = |kind| {
             rows.iter()

@@ -15,15 +15,14 @@ still change:
   reads do not wait for the others: they have a limit of their own, as large. When
   that is full the others still have one read at a time on the disk, unless the
   urgent have seven eighths of the reads the system takes together: 28 with threads.
-- **The limit is measured**: four times the bandwidth of the disk by the latency
-  of a read with little beside it, between 512 KiB and half of the arena. To know
-  that latency now and then no other read is started until there has been such a
-  one: it costs about a hundredth of what the disk can give. The urgent go on
-  meanwhile, but at the start and where they are so many that there never is one. When others use
-  the disk too, or the thread that reads runs late, the limit follows. With a limit
-  you fix yourself no clock is read, but while a place in memory is kept for a
-  read, as said below, and no other can go: the same calls and the same ends of
-  reads give the same reads.
+- **The limit is measured**: what the disk reads in 4 ms and one long read more, from
+  512 KiB to 8 MiB, and half of the arena at most. That is about as long as an urgent
+  read waits for what is on the disk before it: less on a disk of more than 2 GB/s,
+  more on one of less than 200 MB/s. As long as the disk answers in less, a limit too
+  small for its full speed grows by itself. When others use the disk too, or the
+  thread that reads runs late, it follows. With a limit you fix yourself no clock is
+  read, but while a place in memory is kept for a read, as said below, and no other
+  can go: the same calls and the same ends of reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
   between them that nobody asked for. If it goes wrong each is read again by
   itself, and only those that cannot be read have the error. Those longer than that
@@ -89,6 +88,12 @@ Not taken yet on a quiet machine. The programs that take them:
   and other ways to read a file on a disk, one process each, taking turns. It is a
   package of its own, since some of those ask for a later Rust.
 
+The file is to be some hours old, and the disk to have had little written to it
+meanwhile. An SSD keeps what is written where it is quick to read, and moves it
+later: of one file, on one disk, the completion port alone read 4.4 GB/s just after
+it was written, and 1.4 when it had been moved. So the first run makes the file, and
+says how old it is; the one to believe is another day's.
+
 4000 reads of 140 KiB wait all the time, and every 3 ms comes an urgent one; median
 (worst) of 10 runs.
 
@@ -142,10 +147,14 @@ Not taken yet on a quiet machine. The programs that take them:
   be read within the call that starts the read: then one goes at a time.
   `Stats::starting` is the time in those calls, some microseconds each when all is
   well.
-- The measured limit takes a read that a cache answers for one of the disk. Now and
-  then does no harm. With a disk of a network that answers after some milliseconds,
-  and a quarter of the reads or more from its cache, the limit may be far too small:
-  there a fixed one is better.
+- With a disk that takes longer than 4 ms to answer, as one far away on a network, the
+  measured limit may be too small, down to the least it can be: with 10 ms that is
+  50 MB/s. With one of more than 2 GB/s 8 MiB may be too little, if they last it less
+  than it takes to answer. For both a fixed one is better: the bandwidth by the time
+  the disk takes to answer, or more.
+- When the disk gives all at once much less than before, since others use it, what is
+  on it already takes as many times longer: an urgent read that comes then waits for
+  that, those after it do not.
 - The urgent go before the others for memory too: with the arena always full, and
   tens of urgent reads always in the queue, a long one that is not urgent waits
   until they are fewer.

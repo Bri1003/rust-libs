@@ -84,9 +84,11 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Window {
-    /// Four times the bandwidth of the disk by the latency of a read with little
-    /// beside it, both measured as it reads, and between 512 KiB and half of the
-    /// arena.
+    /// What the disk reads in 4 ms, measured as it reads, and 256 KiB more: from
+    /// 512 KiB to 8 MiB, and half of the arena at most. An urgent read waits about as
+    /// long for what is on the disk already. For a disk that takes longer than that to
+    /// answer, as one far away on a network, it may be too small to go at full speed:
+    /// for that fix a larger one.
     #[default]
     Measured,
     /// These. No clock is read, so what is read, and in which order, depends on
@@ -188,8 +190,6 @@ pub struct Stats {
     /// Bytes per second of the disk, the last time it had a whole window to read;
     /// 0 before it is known, and with a fixed window.
     pub bandwidth: u64,
-    /// Of a read with little beside it on the disk; zero as above.
-    pub latency: Duration,
     /// Reads asked for.
     pub asked: u64,
     /// Those of them that went to the disk together with others.
@@ -204,7 +204,7 @@ pub struct Stats {
     pub bytes: u64,
     /// Files that are open.
     pub files: usize,
-    /// Time in the calls that start them; zero as above. Past some ten
+    /// Time in the calls that start them; zero with a fixed window. Past some ten
     /// microseconds for each, the system reads before it lets the thread go on,
     /// as it does with compressed files and on some disks: then there is
     /// little on the disk at a time, whatever the window.

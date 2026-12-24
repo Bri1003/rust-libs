@@ -18,7 +18,7 @@ mod rng;
 use std::hint::black_box;
 use std::time::Instant;
 
-use plan::{Ask, Limits, Plan, Rank, Room, Share, Ticket};
+use plan::{Ask, Limits, Plan, Rank, Room, Ticket};
 use rng::Rng;
 
 const LIMITS: Limits = Limits {
@@ -88,7 +88,7 @@ fn main() {
             time(name, waiting, || {
                 let mut done = 0;
                 while done < REQUESTS {
-                    let piece = plan.next(Share::of(usize::MAX / 2), Endless).unwrap();
+                    let piece = plan.next(usize::MAX / 2, Endless).unwrap();
                     let mut ended = 0;
                     plan.end(black_box(piece).id, Ok(piece.len), |event| {
                         ended += u64::from(matches!(event, plan::Event::Done(..)));
