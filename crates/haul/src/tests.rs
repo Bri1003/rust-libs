@@ -402,8 +402,11 @@ impl Program {
                 turns += 1;
                 assert!(turns < 10_000, "it does not end: {:?}", self.open);
             }
-            // The last to end are told at the turn after.
-            self.rig.engine.turn();
+            // The last to end are told at the turn after, and files are closed
+            // one at a turn.
+            for _ in 0..=self.closed_files.len() {
+                self.rig.engine.turn();
+            }
             self.blocks.clear();
             assert_eq!(self.rig.unused(), self.rig.store.len());
             let stats = self.rig.core.stats();

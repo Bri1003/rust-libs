@@ -176,12 +176,13 @@ mod tests {
     #[test]
     fn each_slot_knows_the_ones_next_to_it() {
         const SLOTS: u32 = 60;
-        for seed in 0..if cfg!(miri) { 2 } else { 200 } {
+        let (seeds, steps) = if cfg!(miri) { (1, 200) } else { (200, 300) };
+        for seed in 0..seeds {
             let _seed = Seed(seed);
             let mut rng = Rng::new(seed);
             let mut index = Index::new(SLOTS as usize);
             let mut model: Vec<(u64, u32)> = Vec::new();
-            for _ in 0..300 {
+            for _ in 0..steps {
                 let slot = rng.below(SLOTS.into()) as u32;
                 if let Some(at) = model.iter().position(|(_, s)| *s == slot) {
                     model.remove(at);

@@ -182,14 +182,15 @@ mod tests {
     #[test]
     fn a_run_is_found_whenever_there_is_one() {
         const PAGES: usize = 700;
-        for seed in 0..if cfg!(miri) { 2 } else { 300 } {
+        let (seeds, steps) = if cfg!(miri) { (3, 40) } else { (300, 400) };
+        for seed in 0..seeds {
             let _seed = Seed(seed);
             let mut rng = Rng::new(seed);
             let mut runs = Runs::new(PAGES as u32);
             let mut used = [false; PAGES];
             let mut taken: Vec<(u32, u32)> = Vec::new();
             let most = [8, 64, 300][seed as usize % 3];
-            for _ in 0..400 {
+            for _ in 0..steps {
                 if rng.one_in(2) && !taken.is_empty() {
                     let (first, pages) = taken.swap_remove(rng.below(taken.len() as u64) as usize);
                     // Any part of it goes back by itself.

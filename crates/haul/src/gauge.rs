@@ -10,9 +10,13 @@
 //!
 //! When there has been no such read for a while one is made: for a moment less is
 //! started, and the disk is never empty for it. The urgent go on as always, but
-//! for the first time, when nothing is known. If they are too many, or a read that
-//! was there does not end, the moment is soon over all the same, and what was
-//! known stays.
+//! when no latency is known. If they are too many, or a read that was there does
+//! not end, the moment is soon over all the same, and what was known stays.
+//!
+//! A latency that has grown shows as less bandwidth: the window is not enough any
+//! more. One made smaller for that would give less bandwidth still, and so on. So
+//! when the bandwidth has fallen since the latency was measured, that latency is
+//! forgotten, and the window stays as it is until there is another.
 
 #![forbid(unsafe_code)]
 
@@ -43,6 +47,11 @@ const PROBE_AFTER: u32 = 128;
 /// The same, while there has been none.
 const FIRST_PROBE_AFTER: u32 = 4;
 
+/// Of four parts of the bandwidth there was with a latency, those that have to be
+/// left for the latency to be still good. A window that is too small does not stay
+/// above that: the next is smaller by as much as it gives less.
+const FALLEN: u64 = 3;
+
 /// How long a probe may take, in rounds: up to one for what is there to end, one
 /// for the light read, and as many for those that take longer than most.
 const PATIENCE: u64 = 4;
@@ -54,6 +63,8 @@ pub(crate) struct Gauge {
     window: u64,
     /// Bytes per second.
     rates: [u64; RATES],
+    /// The most the bandwidth has been since the last light read.
+    best: u64,
     /// Nanoseconds.
     latencies: [u64; LATENCIES],
     /// Rounds and light reads so far, for where the next goes.
@@ -85,6 +96,7 @@ impl Gauge {
             most,
             window: (2 * least).min(most),
             rates: [0; RATES],
+            best: 0,
             latencies: [u64::MAX; LATENCIES],
             rate_at: 0,
             latency_at: 0,
@@ -151,6 +163,7 @@ impl Gauge {
         if let Some((_, start)) = light {
             self.latencies[self.latency_at % LATENCIES] = (now - start).max(1);
             self.latency_at += 1;
+            self.best = self.bandwidth();
             self.set();
             self.since = 0;
             if self.probe.is_some() {
@@ -173,8 +186,10 @@ impl Gauge {
     /// A read of `len` bytes starts: with it there are `flying` on the disk.
     pub(crate) fn started(&mut self, now: u64, id: u32, len: u32, flying: usize) {
         let (len, flying) = (u64::from(len), flying as u64);
-        if flying == len {
-            // The disk was idle: whatever went before is not of this round.
+        if flying == len && !self.round.full {
+            // The disk was idle for want of reads: whatever went before is not of
+            // this round. Idle for the window, with the thread late to start the
+            // next, is what a larger window is for: it is of the round.
             self.restart(now);
         }
         let mut most = self.window / DEPTH;
@@ -203,6 +218,10 @@ impl Gauge {
         if full || rate > self.bandwidth() {
             self.rates[self.rate_at % RATES] = rate;
             self.rate_at += 1;
+            self.best = self.best.max(self.bandwidth());
+            if self.bandwidth() < self.best / 4 * FALLEN {
+                self.latencies = [u64::MAX; LATENCIES];
+            }
             self.set();
         }
         self.since = self.since.saturating_add(1);
@@ -357,6 +376,35 @@ mod tests {
             (line.bandwidth, line.latency) = (bandwidth, latency);
             line.run(6_000 * MILLI);
             line.is_right();
+            // It is known, and not asked more often than it was.
+            let (reads, probes) = (line.next, line.probes);
+            line.run(1_000 * MILLI);
+            let read = u64::from(line.next - reads) * u64::from(BYTES);
+            let rounds = read / line.gauge.target() as u64;
+            assert!(u64::from(line.probes - probes) <= rounds / 100 + 1);
+        }
+    }
+
+    /// Requirement: when the latency grows so much that the window is far from
+    /// enough, the disk is soon at full speed again.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
+    fn a_latency_that_grows_does_not_close_the_window() {
+        for (bandwidth, before, latency) in [
+            (5_500_000_000, 90_000, MILLI),
+            // The least window is more than half of enough.
+            (520_000_000, 150_000, 3 * MILLI / 2),
+            (1_000_000_000, MILLI, 30 * MILLI),
+        ] {
+            let mut line = Line::new(bandwidth, before);
+            line.run(1000 * MILLI);
+            line.latency = latency;
+            line.run(50 * latency);
+            let (reads, clock) = (line.next, line.clock);
+            line.run(50 * latency);
+            let read = u64::from(line.next - reads) * u64::from(BYTES);
+            let most = bandwidth / 1000 * (line.clock - clock) / MILLI;
+            assert!(read >= most / 10 * 9, "{latency}: {read} of {most}");
         }
     }
 
@@ -392,8 +440,9 @@ mod tests {
     /// nor is a light read a cache answered; two of them are.
     #[test]
     fn once_is_not_enough() {
+        let long = if cfg!(miri) { 100 } else { 1000 } * MILLI;
         let mut line = Line::new(1_530_000_000, 320_000);
-        line.run(1000 * MILLI);
+        line.run(long);
         let (known, right) = (line.gauge.bandwidth(), line.gauge.target());
         let round = |gauge: &mut Gauge, clock: u64| {
             gauge.restart(clock);
@@ -407,7 +456,7 @@ mod tests {
         assert!(line.gauge.bandwidth() > 100 * known);
 
         let mut line = Line::new(1_530_000_000, 320_000);
-        line.run(1000 * MILLI);
+        line.run(long);
         for quick in 1..=2 {
             line.gauge.started(line.clock, 0, BYTES, BYTES as usize);
             line.gauge.ended(line.clock + 1000, 0, BYTES);
@@ -426,7 +475,7 @@ mod tests {
             line.run(100 * MILLI);
             let known = line.gauge.bandwidth();
             let mut clock = line.busy;
-            for id in 1..10_000 {
+            for id in 1..if cfg!(miri) { 1000 } else { 10_000 } {
                 line.gauge.turn(clock);
                 line.gauge
                     .started(clock, id, 16 << 10, (before + 1) * (16 << 10));

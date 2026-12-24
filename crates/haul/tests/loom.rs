@@ -1,7 +1,7 @@
 //! haul's threads, on loom's locks: run in all the orders in which no more than
 //! two or three times a thread that could go on has to stop for another. The
 //! thread that reads and the ones that call it are the real ones, turn by turn;
-//! the disk ends a read as soon as it is waited for.
+//! the disk ends a read as soon as it is waited for and nobody calls.
 //!
 //! The modules bring their own tests along, which run here once more.
 
@@ -80,7 +80,7 @@ use hauler::{Config, Done, FileId, Read, Refused, Window};
 use plan::{Limits, PAGE, Piece, Rank};
 use system::{Door, Ended, System};
 
-/// A disk that ends a read when it is waited for.
+/// A disk that ends a read when it is waited for, if nobody calls first.
 #[derive(Clone)]
 struct Disk(Arc<Inside>);
 
@@ -144,7 +144,10 @@ unsafe impl System for Disk {
         while most > 0 && !state.woken && state.flying.is_empty() {
             state = self.0.ready.wait(state).unwrap();
         }
-        state.woken = false;
+        if std::mem::take(&mut state.woken) {
+            // The call came before the end of a read.
+            return;
+        }
         ended.extend(state.flying.drain(..).map(|piece| Ended {
             id: piece.id,
             got: Ok(piece.len),
@@ -262,6 +265,27 @@ fn a_read_cancelled_on_its_way_has_one_outcome() {
         other.join().unwrap();
         core.close(false);
         assert!(core.next().is_none());
+        thread.join().unwrap();
+        assert_eq!(core.store().pages().unused(), 1);
+    });
+}
+
+/// Requirement: a close while a read goes to the disk and back does not lose its
+/// outcome: it comes, and then the end.
+#[test]
+fn the_end_comes_after_every_outcome() {
+    check(3, || {
+        let (_disk, core, file, thread) = haul(1);
+        core.submit(&[read(file, 4)], &mut Vec::new()).unwrap();
+        let other = {
+            let core = core.clone();
+            thread::spawn(move || core.close(false))
+        };
+        let done = core.next().unwrap();
+        assert!(done.tag == 4 && matches!(done.data, Ok(_) | Err(Error::Cancelled)));
+        drop(done);
+        assert!(core.next().is_none());
+        other.join().unwrap();
         thread.join().unwrap();
         assert_eq!(core.store().pages().unused(), 1);
     });

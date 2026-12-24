@@ -9,10 +9,11 @@
 //! to the system as one *piece*, or, for a request longer than a piece, as
 //! several, each in its turn.
 //!
-//! The order is strict but for memory: requests are in classes by their length,
-//! and one there is no room for is passed by those of the shorter classes, that
-//! may find some. So that they do not take it all, for ever, [`Room`] keeps a
-//! place for the first that waits.
+//! The order is strict, but for two cases. The urgent have a window of their own:
+//! when it is full the others go on in theirs. And requests are in classes by
+//! their length: one there is no memory for is passed by those of the shorter
+//! classes, that may find some. So that they do not take it all, for ever,
+//! [`Room`] keeps a place for the first that waits.
 
 #![forbid(unsafe_code)]
 
@@ -127,7 +128,8 @@ pub(crate) trait Room {
 pub(crate) enum Stop {
     /// Nobody asked for more.
     Idle,
-    /// The bytes on the disk are as many as they may be.
+    /// The bytes on the disk are as many as they may be: of the first, though it
+    /// is for memory that the others do not go, or of who may go before it.
     Window,
     /// The pieces are.
     Depth,
@@ -436,6 +438,11 @@ impl Plan {
         self.queued() == 0 && self.pieces() == 0
     }
 
+    /// Every request has its outcome: what the system still has is of nobody.
+    pub(crate) fn owes_nothing(&self) -> bool {
+        self.free_slots.len() == self.slots.len()
+    }
+
     /// Takes a request in. One that can never be read is not, and its outcome
     /// comes at once. There is room: the caller counts.
     pub(crate) fn add(&mut self, ask: &Ask, mut each: impl FnMut(Event)) -> Ticket {
@@ -481,9 +488,14 @@ impl Plan {
     pub(crate) fn rerank(&mut self, ticket: Ticket, rank: Rank) {
         if let Some(id) = self.live(ticket) {
             let slot = &mut self.slots[id as usize];
+            let was_urgent = slot.key.is_urgent();
             slot.key = slot.key.ranked(rank.urgent, rank.order);
             if self.queue.key(id).is_some() {
                 self.queue.change(id, slot.key);
+            }
+            if rank.urgent != was_urgent {
+                // It does not wait for memory in the same way.
+                self.wait_no_more(id);
             }
         }
     }
@@ -500,7 +512,7 @@ impl Plan {
     /// has are not asked for again, whatever becomes of them.
     pub(crate) fn clear(&mut self, last: bool, mut each: impl FnMut(Event)) {
         self.last |= last;
-        while let Some((_, id)) = self.queue.first(CLASSES) {
+        while let Some((_, id)) = self.queue.first(CLASSES, true) {
             self.drop_request(id, &mut each);
         }
     }
@@ -563,27 +575,29 @@ impl Plan {
 
     /// The next read for the system.
     ///
-    /// The order is strict: while the first in the queue has to wait, so do the
-    /// others. Only for want of memory do some go before it: those of a shorter
-    /// class, and what has begun, since it has its own and will give it back.
+    /// While the first in the queue has to wait, so do the others, but for these:
+    /// if it is urgent and waits for the window, those that are not urgent; if it
+    /// waits for memory, those of a shorter class, and what has begun, since it
+    /// has its own and will give it back.
     pub(crate) fn next(&mut self, share: Share, mut room: impl Room) -> Result<Piece, Stop> {
         self.leave_late(share.urgent);
         if self.keeps && self.waiter == NONE {
             room.wait(None);
             self.keeps = false;
         }
-        // Classes that may go.
-        let mut under = CLASSES;
+        // Who may go: the classes under one, and whether the urgent of them.
+        let (mut under, mut quick) = (CLASSES, true);
+        let mut stop = Stop::Idle;
         loop {
-            let mut first = self.queue.first(under);
+            let mut first = self.queue.first(under, quick);
             if under < CLASSES {
                 let halves = self.halves.iter();
                 let halves = halves.filter_map(|id| Some((self.queue.key(*id)?, *id)));
+                let halves = halves.filter(|(key, _)| quick || !key.is_urgent());
                 first = first.into_iter().chain(halves).min();
             }
             let Some((key, id)) = first else {
-                let idle = under == CLASSES;
-                return Err(if idle { Stop::Idle } else { Stop::Memory });
+                return Err(stop);
             };
             let urgent = key.is_urgent();
             let depth = self.limits.depth;
@@ -591,24 +605,39 @@ impl Plan {
             if self.pieces() >= depth as usize {
                 return Err(Stop::Depth);
             }
-            if self.slots[id as usize].load != NONE {
-                return self.send(id, share);
-            }
+            let mut group = None;
             // Before looking for neighbours, which takes longer.
-            if !self.fits(PAGE, urgent, share) {
-                return Err(Stop::Window);
+            let fits = self.fits(PAGE, urgent, share) && {
+                let pages = match self.slots[id as usize].load {
+                    NONE => group.insert(self.gather(id)).pages,
+                    load => {
+                        let load = &self.loads[load as usize];
+                        load.pages - load.sent
+                    }
+                };
+                let pages = pages.min(self.limits.most);
+                self.fits(pages as usize * PAGE, urgent, share)
+            };
+            if !fits {
+                if !urgent {
+                    return Err(Stop::Window);
+                }
+                quick = false;
+                if stop == Stop::Idle {
+                    stop = Stop::Window;
+                }
+                continue;
             }
-            let group = self.gather(id);
-            let bytes = group.pages.min(self.limits.most) as usize * PAGE;
-            if !self.fits(bytes, urgent, share) {
-                return Err(Stop::Window);
+            if group.is_none_or(|group| self.begin(id, group, &mut room)) {
+                return Ok(self.send(id));
             }
-            if self.begin(id, group, &mut room) {
-                return self.send(id, share);
+            if stop == Stop::Idle {
+                stop = Stop::Memory;
             }
             let slot = &self.slots[id as usize];
             let (_, pages) = span(slot.at, slot.len);
-            if under == CLASSES && self.waiter != id {
+            // The first of all, not one there for want of window for the first.
+            if under == CLASSES && quick && self.waiter != id {
                 (self.waiter, self.keeps) = (id, true);
                 room.wait(Some((pages, urgent)));
                 // The place kept for the one before may be what it needs.
@@ -775,16 +804,12 @@ impl Plan {
 
     /// The next piece of the load of `id`, the one of its requests that is
     /// still in the queue.
-    fn send(&mut self, id: u32, share: Share) -> Result<Piece, Stop> {
+    fn send(&mut self, id: u32) -> Piece {
         let of = self.slots[id as usize].load;
         let urgent = self.slots[id as usize].key.is_urgent();
-        let load = &self.loads[of as usize];
+        let load = &mut self.loads[of as usize];
         let pages = (load.pages - load.sent).min(self.limits.most);
         let bytes = pages as usize * PAGE;
-        if !self.fits(bytes, urgent, share) {
-            return Err(Stop::Window);
-        }
-        let load = &mut self.loads[of as usize];
         let flight = self.free_flights.pop().expect("under the depth");
         let piece = Piece {
             id: flight,
@@ -812,7 +837,7 @@ impl Plan {
         self.flying[usize::from(urgent)] += bytes;
         self.totals.reads += 1;
         self.totals.bytes += bytes as u64;
-        Ok(piece)
+        piece
     }
 
     /// The system has all it is to have of a load, whose request `id` leaves
@@ -1110,7 +1135,7 @@ mod tests {
     }
 
     /// Requirement: the urgent have as many bytes on the disk as the others may,
-    /// and the rest of them wait in order.
+    /// and the rest of them wait in order; the others do not wait for that.
     #[test]
     fn the_urgent_have_a_window_too() {
         let far = |i: u64, order| {
@@ -1130,6 +1155,14 @@ mod tests {
             urgent: 48 * PAGE,
         };
         assert!(plan.next(share, |_, _| Some(0)).is_ok());
+        // Two urgent ones wait. Of the others there is always one.
+        plan.add(&ask(2000, 100, LATER), no_event);
+        plan.add(&ask(3000, 3, LATER), no_event);
+        assert_eq!(all(&mut plan, window), (vec![(2000, 64)], Stop::Window));
+        plan.end(3, Ok(64 * PAGE as u32), no_event);
+        assert_eq!(all(&mut plan, window), (vec![(2064, 36)], Stop::Window));
+        assert_eq!(plan.next(Share::of(window), |_, _| None), Err(Stop::Window));
+        assert_eq!(plan.queued(), 3);
     }
 
     /// Requirement: a piece there while four windows of others were read is late:
@@ -1273,12 +1306,33 @@ mod tests {
         assert_eq!(next(&mut plan, 20), (Ok(200), vec![None]));
         assert_eq!(next(&mut plan, 17), (Err(Stop::Idle), vec![]));
         // One that comes before who waits has the place at once, if it is ready.
-        plan.add(&far(5, 60), no_event);
+        let sixth = plan.add(&far(5, 60), no_event);
         let third = vec![Some((60, false))];
         assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), third));
+        // It has another rank, and waits as that does.
+        for rank in [URGENT, LATER] {
+            plan.rerank(sixth, rank);
+            let again = vec![None, Some((60, rank.urgent))];
+            assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), again));
+        }
         plan.add(&ask(600, 50, URGENT), no_event);
         let fourth = vec![Some((50, true))];
         assert_eq!(next(&mut plan, 0), (Ok(600), fourth));
+        // And keeps it when it is the window that is full for it.
+        plan.add(&ask(700, 40, URGENT), no_event);
+        let fifth = vec![None, Some((40, true))];
+        assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), fifth));
+        let share = |pages| Share {
+            all: WIDE,
+            urgent: pages * PAGE,
+        };
+        assert_eq!(plan.next(share(50), &mut room), Err(Stop::Window));
+        assert_eq!(room.1, []);
+        // What the first waits for is told, not what a shorter one does, too much
+        // for the window with who is next to it.
+        plan.add(&ask(800, 3, URGENT), no_event);
+        plan.add(&ask(803, 40, URGENT), no_event);
+        assert_eq!(plan.next(share(91), &mut room), Err(Stop::Memory));
     }
 
     /// Requirement: one read goes even with no window, or the queue would never
@@ -1394,11 +1448,12 @@ mod tests {
 
     /// Requirement: whatever is asked, changed and cancelled, the first by rank
     /// goes first, alone or with its neighbours; only for want of memory does the
-    /// first of the shorter ones and of those that have begun; and no more is on
+    /// first of the shorter ones and of those that have begun, and for want of
+    /// window the first that is not urgent before one that is; and no more is on
     /// the disk than there may be.
     #[test]
     fn the_first_by_rank_goes_first() {
-        for seed in 0..if cfg!(miri) { 3 } else { 3000 } {
+        for seed in 0..if cfg!(miri) { 2 } else { 3000 } {
             let _seed = Seed(seed);
             let mut rng = Rng::new(seed);
             let limits = Limits {
@@ -1455,41 +1510,63 @@ mod tests {
                     _ => {
                         let window = rng.below(40) as usize * PAGE;
                         let room = rng.below(40) as u32;
-                        let first = model.iter().min_by_key(|(_, rank)| **rank);
-                        let first = first.map(|(slot, rank)| (*slot, *rank));
-                        let begun =
-                            first.is_some_and(|(slot, _)| plan.slots[slot as usize].load != NONE);
-                        // Who goes: there is no memory for those before.
-                        let mut leader = first.map(|(slot, _)| slot);
+                        let share = Share::of(window);
+                        plan.leave_late(window);
                         let pages = |slot: u32| {
                             let slot = &plan.slots[slot as usize];
                             span(slot.at, slot.len).1
                         };
-                        let has_begun = |slot: u32| plan.slots[slot as usize].load != NONE;
-                        while let Some(slot) = leader
-                            && !has_begun(slot)
-                            && pages(slot) > room
-                        {
-                            let shorter = class(pages(slot));
-                            let mut rest: Vec<_> = model.iter().collect();
-                            rest.retain(|(slot, _)| {
-                                has_begun(**slot) || class(pages(**slot)) < shorter
+                        let load =
+                            |slot: u32| plan.loads.get(plan.slots[slot as usize].load as usize);
+                        let fits = |slot: u32| {
+                            let left = match load(slot) {
+                                Some(load) => load.pages - load.sent,
+                                None => plan.gather(slot).pages,
+                            };
+                            let bytes = left.min(limits.most) as usize * PAGE;
+                            plan.fits(bytes, !model[&slot].0, share)
+                        };
+                        // Who goes: for those before there is no memory, or they
+                        // are urgent and there is no window.
+                        let (mut under, mut quick) = (CLASSES, true);
+                        let mut cause = None;
+                        let leader = loop {
+                            let some = model.iter().filter(|(slot, (later, ..))| {
+                                let class = class(pages(**slot));
+                                (quick || *later) && (class < under || load(**slot).is_some())
                             });
-                            let rest = rest.into_iter().min_by_key(|(_, rank)| **rank);
-                            leader = rest.map(|(slot, _)| *slot);
-                        }
+                            let first = some.min_by_key(|(_, rank)| **rank);
+                            let Some((slot, (later, ..))) = first else {
+                                break None;
+                            };
+                            if !fits(*slot) && !later {
+                                quick = false;
+                                cause = cause.or(Some(Stop::Window));
+                            } else if fits(*slot) && load(*slot).is_none() && pages(*slot) > room {
+                                cause = cause.or(Some(Stop::Memory));
+                                under = class(pages(*slot));
+                            } else {
+                                break Some(*slot);
+                            }
+                        };
+                        let begun = leader.is_some_and(|slot| load(slot).is_some());
+                        let nobody = model.is_empty();
                         let pieces = plan.pieces();
                         let mut refused = false;
-                        let next = plan.next(Share::of(window), |pages, _| {
+                        let next = plan.next(share, |pages, _| {
                             refused = pages > room;
                             (!refused).then_some(0)
                         });
                         let Ok(piece) = next else {
                             let stop = next.unwrap_err();
-                            assert_eq!(stop == Stop::Idle, first.is_none());
-                            if matches!(stop, Stop::Idle | Stop::Memory) {
-                                assert_eq!(leader, None);
-                            }
+                            assert_eq!(stop == Stop::Idle, nobody);
+                            // The window is full for who would go, or it is what
+                            // the first waits for.
+                            let cause = match leader {
+                                Some(_) => Stop::Window,
+                                None => cause.unwrap_or(Stop::Idle),
+                            };
+                            assert!(stop == Stop::Depth || stop == cause, "{stop:?}");
                             // Something is there whose end moves the others on.
                             if matches!(stop, Stop::Window | Stop::Depth) {
                                 assert_ne!(pieces, 0);

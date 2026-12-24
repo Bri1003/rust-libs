@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::block::{Arena, Block};
 use crate::engine::{Core, Engine};
 use crate::error::Error;
+use crate::heap;
 use crate::memory::Memory;
 use crate::os;
 use crate::plan::{self, PAGE, Rank};
@@ -31,7 +32,8 @@ pub struct Config {
     /// [`Config::LEAST_ARENA`]. An eighth of it is kept for urgent reads.
     pub arena: usize,
     /// Reads there can be between [`submit`](Hauler::submit) and
-    /// [`next`](Hauler::next): each costs some 320 bytes, from the start.
+    /// [`next`](Hauler::next), under 2^29: each costs some 420 bytes, from the
+    /// start.
     pub queue: usize,
     /// Bytes on the disk at a time.
     pub window: Window,
@@ -73,7 +75,9 @@ impl Default for Config {
 }
 
 /// How many bytes are on the disk at a time. The urgent reads have as many for
-/// themselves: they wait for each other, not for the rest.
+/// themselves: they wait for each other, not for the rest. Whatever it is, there
+/// may be one read of each of the two kinds; but the last eighth of the reads the
+/// system takes together (4 of 32 with threads) is for the urgent alone.
 ///
 /// A read that has been there while the disk gave four windows of others is late:
 /// it does not count any more, since it may never end.
@@ -85,8 +89,8 @@ pub enum Window {
     #[default]
     Measured,
     /// These. No clock is read, so what is read, and in which order, depends on
-    /// the calls and on when reads end, not on how long they take; but for a long
-    /// read that has waited for memory until nothing else can be read.
+    /// the calls and on when reads end, not on how long they take; but while a
+    /// place in the arena is kept for a read, and no other can start.
     Fixed(usize),
 }
 
@@ -124,6 +128,7 @@ pub struct Read {
 
 /// The outcome of a [`Read`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Done {
     /// Of the read.
     pub tag: u64,
@@ -211,6 +216,10 @@ pub struct Stats {
 /// Any thread may call it, and collect the outcomes: they come in the order the
 /// disk gives them.
 ///
+/// One is enough for a disk, whatever the files and the threads: two do not know
+/// of each other, and each reads as if the disk were its own. For another disk
+/// another is better, or the quick one waits for the slow one.
+///
 /// When it is dropped, what waits and what is on the disk is given up, and the
 /// drop waits for the system to be done with the memory. The [`Block`]s that are
 /// out stay good.
@@ -236,7 +245,7 @@ impl Hauler {
     ///
     /// # Errors
     /// The system has no memory or no thread for it, or the numbers are past
-    /// what it can count.
+    /// what it can count: then it is [`InvalidInput`](io::ErrorKind).
     pub fn new(config: Config) -> io::Result<Self> {
         let bytes = config.arena.max(Config::LEAST_ARENA);
         Self::on_first(config, bytes, os::SYSTEMS)
@@ -261,7 +270,7 @@ impl Hauler {
     /// A hauler on a system, with an arena of any size.
     pub(crate) fn on(config: Config, arena: usize, (door, make): Parts) -> io::Result<Self> {
         let pages = u32::try_from(arena.div_ceil(PAGE)).map_err(|_| io::ErrorKind::InvalidInput)?;
-        if config.queue > i32::MAX as usize {
+        if config.queue > heap::MOST {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let wake = {
@@ -291,9 +300,9 @@ impl Hauler {
 
     /// Opens a file, that stays open as long as the hauler or until
     /// [`close_file`](Self::close_file). The system may take its time, an
-    /// antivirus more: files are to be opened once, ahead of when they are needed. Others may write it, replace it and delete it meanwhile;
-    /// if they read it through the cache of the system, reads past that cost
-    /// more.
+    /// antivirus more: files are to be opened once, ahead of when they are needed.
+    /// Others may write it, replace it and delete it meanwhile; if they read it
+    /// through the cache of the system, reads past that cost more.
     ///
     /// # Errors
     /// Those of the system.
@@ -344,15 +353,15 @@ impl Hauler {
     }
 
     /// The next outcome, waited for; `None` after [`close`](Self::close), once
-    /// all are collected.
+    /// every read has had its own and all are collected.
     ///
     /// A read needs memory in a row for all its bytes. While the [`Block`]s the
     /// program keeps leave none to the first read, shorter ones go before it, as
     /// far as there is for them; then nothing is read, and this waits: a thread
     /// that keeps blocks and waits here for others may wait for ever.
     /// [`Stats::wanted`] tells. Of those that wait none is forgotten: after an
-    /// eighth of the arena went to others a place is kept for the first, and it
-    /// goes when the blocks that were there are gone.
+    /// eighth of the arena went to others a place is kept for the first, at once
+    /// if it is urgent, and it goes when the blocks that were there are gone.
     pub fn next(&self) -> Option<Done> {
         self.core.next()
     }
@@ -379,8 +388,9 @@ impl Hauler {
     }
 
     /// Takes no more reads and cancels those that wait; those on the disk end as
-    /// they would. So the threads in [`next`](Self::next) come to an end. The files
-    /// stay open until it is dropped.
+    /// they would. The threads in [`next`](Self::next) come to an end once every
+    /// read has its outcome: not to wait for one the disk may never end, that is
+    /// to be cancelled too. The files stay open until it is dropped.
     pub fn close(&self) {
         self.core.close(false);
     }

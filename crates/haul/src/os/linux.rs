@@ -20,6 +20,9 @@ use crate::system::{Door, Ended, System};
 /// Reads the ring has at a time: enough for small ones on the quickest disks.
 const DEPTH: u32 = 512;
 
+/// Places in the ring: for those, the bell and the request to end early.
+const ENTRIES: u32 = 2 * DEPTH;
+
 /// The most the system registers as one buffer.
 const CHUNK: usize = 1 << 30;
 
@@ -87,7 +90,16 @@ struct Ring {
 /// The ring, where the system has it and lets it be used: in many containers,
 /// and on machines set so, it does not.
 pub(super) fn system() -> io::Result<Parts> {
-    let (ring, disabled) = ring()?;
+    on(ring()?)
+}
+
+/// The same with the ring of the systems before Linux 6.1.
+#[cfg(test)]
+pub(super) fn plain() -> io::Result<Parts> {
+    on((IoUring::new(ENTRIES)?, false))
+}
+
+fn on((ring, disabled): (IoUring, bool)) -> io::Result<Parts> {
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
     // Without the second a wait would not end when it is to.
@@ -120,16 +132,15 @@ pub(super) fn system() -> io::Result<Parts> {
 fn ring() -> io::Result<(IoUring, bool)> {
     // What one thread asks for and waits for costs less, since Linux 6.1; the
     // thread is the one that enables it.
-    let entries = 2 * DEPTH;
     let ring = IoUring::builder()
         .setup_single_issuer()
         .setup_defer_taskrun()
         .setup_taskrun_flag()
         .setup_r_disabled()
-        .build(entries);
+        .build(ENTRIES);
     match ring {
         Ok(ring) => Ok((ring, true)),
-        Err(_) => Ok((IoUring::new(entries)?, false)),
+        Err(_) => Ok((IoUring::new(ENTRIES)?, false)),
     }
 }
 
@@ -358,12 +369,18 @@ mod tests {
     use crate::memory::Memory;
     use crate::tests::soon;
 
+    /// The ring there is, and the plainer one of older systems; none where they are
+    /// forbidden.
+    fn rings() -> impl Iterator<Item = (IoUring, bool)> {
+        let plain = IoUring::new(ENTRIES).map(|ring| (ring, false));
+        [ring(), plain].into_iter().flatten()
+    }
+
     /// The reads of a pipe end only when something is written, and give what is
-    /// there. None where the ring is forbidden.
-    fn pending() -> Option<(PipeWriter, Box<dyn System>)> {
+    /// there.
+    fn pending((ring, disabled): (IoUring, bool)) -> (PipeWriter, Box<dyn System>) {
         let (out, into): (PipeReader, PipeWriter) = std::io::pipe().unwrap();
         let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
-        let (ring, disabled) = ring().ok()?;
         if disabled {
             ring.submitter().register_enable_rings().unwrap();
         }
@@ -382,16 +399,17 @@ mod tests {
         };
         // SAFETY: the page is in the memory, and nobody else has it.
         unsafe { ring.start(&[piece]) };
-        Some((into, Box::new(ring)))
+        (into, Box::new(ring))
     }
 
-    /// Requirement: the ring that costs less is used where there is one. Where
-    /// `HAUL_RING` is set there is.
+    /// Requirement: the ring that costs less is used where there is one, and the
+    /// other can be. Where `HAUL_RING` is set there is one.
     #[test]
     fn the_ring_is_the_one_there_should_be() {
         let ring = ring();
         if let Ok(known) = std::env::var("HAUL_RING") {
             assert_eq!(known, if ring.unwrap().1 { "deferred" } else { "plain" });
+            assert!(plain().is_ok());
         }
     }
 
@@ -400,19 +418,18 @@ mod tests {
     #[test]
     fn a_read_in_parts_is_one_read() {
         soon(|| {
-            let Some((mut into, mut ring)) = pending() else {
-                return;
-            };
-            let mut ended = Vec::with_capacity(1);
-            for part in [100, 250] {
-                into.write_all(&vec![7; part]).unwrap();
-                ring.wait(&mut ended, 20_000_000);
-                assert!(ended.is_empty());
+            for (mut into, mut ring) in rings().map(pending) {
+                let mut ended = Vec::with_capacity(1);
+                for part in [100, 250] {
+                    into.write_all(&vec![7; part]).unwrap();
+                    ring.wait(&mut ended, 20_000_000);
+                    assert!(ended.is_empty());
+                }
+                drop(into);
+                ring.wait(&mut ended, u64::MAX);
+                let got = Ok(350);
+                assert_eq!(ended, [Ended { id: 0, got }]);
             }
-            drop(into);
-            ring.wait(&mut ended, u64::MAX);
-            let got = Ok(350);
-            assert_eq!(ended, [Ended { id: 0, got }]);
         });
     }
 
@@ -421,19 +438,18 @@ mod tests {
     #[test]
     fn a_read_called_back_ends() {
         soon(|| {
-            let Some((_into, mut ring)) = pending() else {
-                return;
-            };
-            let mut ended = Vec::with_capacity(1);
-            ring.wait(&mut ended, 0);
-            assert!(ended.is_empty());
-            ring.abort();
-            // The bell is called back too, and may be heard before.
-            while ended.is_empty() {
-                ring.wait(&mut ended, u64::MAX);
+            for (_into, mut ring) in rings().map(pending) {
+                let mut ended = Vec::with_capacity(1);
+                ring.wait(&mut ended, 0);
+                assert!(ended.is_empty());
+                ring.abort();
+                // The bell is called back too, and may be heard before.
+                while ended.is_empty() {
+                    ring.wait(&mut ended, u64::MAX);
+                }
+                let got = Err(libc::ECANCELED);
+                assert_eq!(ended, [Ended { id: 0, got }]);
             }
-            let got = Err(libc::ECANCELED);
-            assert_eq!(ended, [Ended { id: 0, got }]);
         });
     }
 
@@ -442,7 +458,7 @@ mod tests {
     fn a_drop_does_not_wait_for_who_never_ends() {
         soon(|| {
             // Were it gone, the read would end.
-            if let Some((_into, ring)) = pending() {
+            for (_into, ring) in rings().map(pending) {
                 drop(ring);
             }
         });

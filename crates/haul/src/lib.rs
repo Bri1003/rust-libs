@@ -17,9 +17,10 @@
 //!   them that nobody asked for.
 //! - **The bytes stay where the disk put them.** They come past the system's
 //!   cache, where it can be gone around, into the arena, and a [`Block`] is a part
-//!   of it: nothing is copied and nothing is allocated. When blocks are not let go the arena fills and haul
-//!   stops reading, but for the urgent, which have an eighth of it to themselves.
-//!   A graphics API can import the [`Arena`] and copy from there.
+//!   of it: nothing is copied and nothing is allocated. When blocks are not let go
+//!   the arena fills and haul stops reading, but for the urgent, which have an
+//!   eighth of it to themselves. A graphics API can import the [`Arena`] and copy
+//!   from there.
 //!
 //! ```no_run
 //! use haul::{Config, Hauler, Rank, Read};

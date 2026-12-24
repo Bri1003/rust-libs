@@ -12,13 +12,15 @@ still change:
 - **The order is the program's.** Each read has a rank: urgent or not, then a
   number (the lower goes first), then who came first. While it waits it can be
   given another, or be cancelled, and then it never goes to the disk. Urgent
-  reads do not wait for the others: they have a limit of their own, as large.
+  reads do not wait for the others: they have a limit of their own, as large. When
+  that is full the others still have one read at a time on the disk, unless the
+  urgent have seven eighths of the reads the system takes together: 28 with threads.
 - **The limit is measured**: four times the bandwidth of the disk by the latency
   of a read with little beside it, between 512 KiB and half of the arena. To know
   that latency now and then less is started for a moment, and the disk is never
-  empty for it. With a limit you fix yourself no clock is read, but where a
-  long read waits for memory and nothing else can go: the same calls and the same
-  ends of reads give the same reads.
+  empty for it. With a limit you fix yourself no clock is read, but while a place
+  in memory is kept for a read, as said below, and no other can go: the same calls
+  and the same ends of reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
   between them that nobody asked for. If it goes wrong each is read again by
   itself, and only those that cannot be read have the error. Those longer than that
@@ -34,9 +36,9 @@ still change:
 - **Long reads and short ones do not stop each other.** A read needs its memory in a
   row. While there is none for the first, those of a shorter class (up to 16, 64
   and 256 KiB, and longer) go before it; once they have had an eighth of the arena,
-  a place is kept for it, that nobody else gets. If the place is all that is left
-  and nothing is read for a quarter of a second, it is given up until twice as much
-  has gone by.
+  a place is kept for it, that nobody else gets; for an urgent one it is kept at
+  once. If the place is all that is left and no read ends for a quarter of a second,
+  it is given up until twice as much has gone by.
 - **From the disk to the GPU in one copy**: the arena is memory of the process,
   aligned to 4 KiB, that a graphics API can import
   (`VK_EXT_external_memory_host`); `Block::offset` is where to copy from.
@@ -58,7 +60,8 @@ One thread starts the reads and is told when they end: by a completion port on
 Windows, by io_uring on Linux. Where io_uring is missing, as before Linux 5.11, or
 forbidden, as in many containers, and on the other unixes, 32 threads wait for a
 read each. `Hauler::system` says which it is, and `Hauler::stats` what it is doing
-and what it has measured.
+and what it has measured. One `Hauler` is for one disk: two on the same do not know
+of each other, and each fills it as if it were its own.
 
 ## When it is of no use
 
@@ -119,7 +122,8 @@ Not taken yet on a quiet machine. The programs that take them:
   most the limit of the others and that of the urgent.
 - A read that does not end holds its memory, and its part of the limit until the
   disk has read four times the limit without it. If as many as fill the limit stop
-  at the same time, those of their kind, urgent or not, wait until one ends.
+  at the same time, those of their kind, urgent or not, wait until one ends or the
+  others have read as much.
 - A read is as long as half of the arena at most (`Error::TooLong` past that).
 - It is to be the only one that reads its files. Windows keeps pages of a file that
   another program, or this one, has read the ordinary way, and with them there each
@@ -142,6 +146,6 @@ Not taken yet on a quiet machine. The programs that take them:
   and for a file that cannot be opened so, they go through the cache like any
   other; on Linux and Android also for one that opens and then refuses the reads.
 - Windows is the platform it is made for, and the one it is to be measured on. CI
-  runs its tests there, on Linux, with io_uring and without, and on macOS. On the
-  other unixes it only compiles.
+  runs its tests there, on Linux, by the ring of today, by the plainer one older
+  kernels have and by threads, and on macOS. On the other unixes it only compiles.
 - Rust 1.93 or later.

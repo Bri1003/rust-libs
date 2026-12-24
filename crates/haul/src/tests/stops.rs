@@ -145,11 +145,143 @@ fn reads_that_never_end_do_not_stop_the_others() {
     }
 }
 
+/// Requirement: urgent reads that never end, with others that wait behind them,
+/// stop only the urgent.
+#[test]
+fn urgent_reads_that_never_end_do_not_stop_the_others() {
+    let (pages, count) = if cfg!(miri) {
+        (64 << 5, 20)
+    } else {
+        (64 << 7, 100)
+    };
+    for window in WINDOWS {
+        let mut world = World::new(1);
+        world.stuck = 1;
+        let mut rig = Rig::new(world, pages, 500, window);
+        let file = rig.open(1 << 50);
+        let each = |i: u64| urgent(file, (1 << 40) + (i << 20), 256 << 10, 1000 + i);
+        rig.submit(&(0..20).map(each).collect::<Vec<_>>());
+        rig.engine.turn();
+        assert!(rig.core.stats().queued > 0);
+        rig.world().stuck = 0;
+        rig.submit(&far(file, count, LEN, 0));
+        rig.run();
+        let done = rig.collect();
+        let others = done.iter().filter(|done| done.tag < 1000).count();
+        assert_eq!(others as u64, count, "{window:?}");
+    }
+}
+
+/// Requirement: a thread that goes on late, on a machine with much else to do, has
+/// a window as much larger: the disk is at full speed all the same.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn a_thread_that_is_late_does_not_keep_the_window_small() {
+    const BANDWIDTH: u64 = 5_500_000_000;
+    const TIME: u64 = 200 * MILLI;
+    for len in [128 << 10, LEN] {
+        for late in [0, MILLI / 5, MILLI] {
+            let mut world = World::new(1);
+            (world.bandwidth, world.latency, world.late) = (BANDWIDTH, 90_000, late);
+            let mut rig = Rig::new(world, 64 << 8, 5000, Window::Measured);
+            let file = rig.open(1 << 50);
+            rig.submit(&far(file, 4000, len, 0));
+            let (mut next, mut before) = (4000, 0);
+            for round in 1..=2 {
+                before = rig.core.stats().bytes;
+                while rig.world().clock < round * TIME {
+                    rig.engine.turn();
+                    for _ in rig.collect() {
+                        rig.submit(&far(file, 1, len, next));
+                        next += 1;
+                    }
+                }
+            }
+            let read = rig.core.stats().bytes - before;
+            let most = BANDWIDTH / 1000 * (TIME / MILLI);
+            assert!(read >= most / 100 * 85, "{len}, {late}: {read} of {most}");
+        }
+    }
+}
+
+/// Requirement: what is read in bursts, with the disk idle between them, says as
+/// much of the disk: the window becomes what they need.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn the_window_is_found_from_bursts_too() {
+    let mut world = World::new(1);
+    (world.bandwidth, world.latency) = (5_500_000_000, 90_000);
+    let mut rig = Rig::new(world, 64 << 8, 100, Window::Measured);
+    let file = rig.open(1 << 50);
+    rig.engine.turn();
+    let first = rig.core.stats().window;
+    for burst in 0..30 {
+        // Not more than two of the windows it starts with.
+        rig.submit(&far(file, 16, 128 << 10, burst * 16));
+        while rig.core.stats().queued + rig.core.stats().flying > 0 {
+            rig.engine.turn();
+            rig.collect();
+        }
+        rig.world().clock += 10 * MILLI;
+    }
+    let last = rig.core.stats().window;
+    assert!(last >= 2 * first, "{first}, {last}");
+}
+
+/// Requirement: files are closed one at a turn, after the reads that start at it:
+/// none of them waits for thousands of files. And all are closed, though nothing
+/// else happens, and at the end too.
+#[test]
+fn files_to_close_do_not_hold_the_reads() {
+    let mut rig = Rig::new(World::new(1), 256, 100, Window::Fixed(1 << 20));
+    let files: Vec<FileId> = (0..20).map(|_| rig.open(1 << 50)).collect();
+    for file in &files[1..] {
+        rig.core.close_file(*file).unwrap();
+    }
+    rig.submit(&far(files[0], 10, 100, 0));
+    for turn in 1..20 {
+        rig.engine.turn();
+        assert_eq!(rig.world().closed, vec![10; turn]);
+    }
+    rig.run();
+    assert_eq!((rig.collect().len(), rig.core.stats().files), (10, 1));
+    for closed in [false, true] {
+        for _ in 0..5 {
+            rig.core.close_file(rig.open(1 << 50)).unwrap();
+        }
+        if closed {
+            rig.core.close(false);
+            while rig.engine.turn() {}
+        } else {
+            rig.run();
+        }
+        assert_eq!(rig.core.stats().files, 1);
+    }
+}
+
+/// Requirement: once nothing more is taken, who waits for outcomes is let go when
+/// every read has its own, though one that was cancelled never ends.
+#[test]
+fn a_read_that_never_ends_does_not_hold_who_waits() {
+    let mut world = World::new(1);
+    world.stuck = 1;
+    let mut rig = Rig::new(world, 64, 9, Window::Fixed(1 << 20));
+    let file = rig.open(1 << 50);
+    let tickets = rig.submit(&far(file, 2, 100, 0));
+    rig.run();
+    rig.core.close(false);
+    rig.core.cancel(&tickets).unwrap();
+    rig.run();
+    assert_eq!((rig.collect().len(), rig.world().flying()), (2, 2));
+    let core = rig.core.clone();
+    soon(move || assert!(core.next().is_none()));
+}
+
 /// Requirement: if from some time on no read ends there is still a window of them
 /// on the disk, also when it happens while less is started to know the latency.
 #[test]
 fn a_disk_that_stops_has_a_window_of_reads() {
-    for turns in 0..100 {
+    for turns in (0..100).step_by(if cfg!(miri) { 50 } else { 1 }) {
         let mut rig = Rig::new(World::new(1), 64 << 5, 500, Window::Measured);
         let file = rig.open(1 << 50);
         rig.submit(&far(file, 500, LEN, 0));
@@ -174,10 +306,17 @@ fn a_disk_that_stops_has_a_window_of_reads() {
 /// that is first now does not wait for all those that were.
 #[test]
 fn the_urgent_are_in_order_too() {
-    let mut rig = Rig::new(World::new(1), 64 << 8, 5000, Window::Measured);
+    // Those that wait, how long the disk has been at work, and the urgent.
+    let (count, long, many) = if cfg!(miri) {
+        (200, 6, 40)
+    } else {
+        (2000, 60, 400)
+    };
+    let pages = if cfg!(miri) { 64 << 5 } else { 64 << 8 };
+    let mut rig = Rig::new(World::new(1), pages, 5000, Window::Measured);
     let file = rig.open(1 << 50);
-    rig.submit(&far(file, 2000, LEN, 0));
-    while rig.world().clock < 60 * MILLI {
+    rig.submit(&far(file, count, LEN, 0));
+    while rig.world().clock < long * MILLI {
         rig.engine.turn();
         rig.collect();
     }
@@ -189,7 +328,7 @@ fn the_urgent_are_in_order_too() {
         },
         ..read(file, (1 << 40) + (i << 20), LEN, 10_000 + i)
     };
-    rig.submit(&(0..400).map(later).collect::<Vec<_>>());
+    rig.submit(&(0..many).map(later).collect::<Vec<_>>());
     for _ in 0..30 {
         rig.engine.turn();
         rig.collect();
@@ -229,100 +368,146 @@ fn a_long_urgent_read_does_not_stop_the_short_ones() {
 /// stop shorter ones; and it goes when there is.
 #[test]
 fn memory_in_pieces_stops_only_the_long() {
-    let mut rig = Rig::new(World::new(1), 64 << 8, 5000, Window::Measured);
+    // The MiB of the arena; what is not kept for the urgent has so many reads.
+    let arena = if cfg!(miri) { 8 } else { 64 };
+    let count = 7 * arena;
+    let mut rig = Rig::new(World::new(1), (arena as u32) << 8, 5000, Window::Measured);
     let file = rig.open(1 << 50);
-    rig.submit(&far(file, 448, 128 << 10, 0));
+    rig.submit(&far(file, count as u64, 128 << 10, 0));
     let mut done = Vec::new();
-    while done.len() < 448 {
+    while done.len() < count {
         rig.engine.turn();
         done.extend(rig.collect());
     }
     done.sort_by_key(|done| done.data.as_ref().unwrap().offset());
     // One MiB, in eight blocks far from each other.
-    let kept = done.into_iter().enumerate().filter(|(i, _)| i % 56 == 28);
+    let each = count / 8;
+    let kept = done.into_iter().enumerate();
+    let kept = kept.filter(|(i, _)| i % each == each / 2);
     let kept: Vec<_> = kept.collect();
-    rig.submit(&[read(file, 1 << 40, 10 << 20, 5000)]);
+    let long = arena * (10 << 20) / 64;
+    rig.submit(&[read(file, 1 << 40, long as u32, 5000)]);
     assert_eq!(rig.core.stats().wanted, 0);
     rig.submit(&far(file, 100, 4096, 6000));
     rig.run();
     assert_eq!((kept.len(), rig.collect().len()), (8, 100));
     let stats = rig.core.stats();
-    assert_eq!((stats.wanted, stats.free), (10 << 20, 63 << 20));
+    assert_eq!((stats.wanted, stats.free), (long, (arena - 1) << 20));
     drop(kept);
     rig.run();
     assert_eq!((rig.collect().len(), rig.core.stats().wanted), (1, 0));
 }
 
 /// Requirement: a long read does not wait for ever while shorter ones go before
-/// it, whatever blocks are kept for long and however soon the others go: after
-/// as much as the arena is long has gone by a few times.
+/// it, whatever blocks are kept for long and however soon the others go, and
+/// however slow the disk is: after as much as the arena is long has gone by a few
+/// times.
 #[test]
 fn a_long_read_is_not_passed_for_ever() {
-    for seed in 0..if cfg!(miri) { 2 } else { 40 } {
+    for seed in 0..if cfg!(miri) { 1 } else { 40 } {
         let _seed = Seed(seed);
-        let mut rng = Rng::new(seed);
-        let mut rig = Rig::new(World::new(seed), 256, 400, Window::Measured);
-        let file = rig.open(1 << 50);
-        rig.submit(&far(file, 150, 3 * PAGE as u32, 0));
-        let mut next = 150;
-        let mut kept = Vec::new();
-        let mut from = u64::MAX;
-        let long = 100 + rng.below(28) as u32;
-        loop {
-            rig.engine.turn();
-            let read = rig.core.stats().bytes;
-            assert!(!rig.world().blocked, "{long} pages");
-            if from == u64::MAX && kept.len() == 24 {
-                // Two are kept for good.
-                rig.submit(&[read_first(file, long)]);
-                from = read;
+        for slow in 0..if cfg!(miri) { 1 } else { 2 } {
+            let mut world = World::new(seed);
+            if slow == 1 {
+                // One of the others ends every 40 ms.
+                world.bandwidth = 300_000;
             }
-            let done = rig.collect();
-            if done.iter().any(|done| done.tag == u64::MAX) {
-                break;
-            }
-            let arenas = read.saturating_sub(from) / (256 * PAGE as u64);
-            assert!(arenas < 8, "{long} pages");
-            for done in done {
-                kept.push(done.data.unwrap());
-                rig.submit(&far(file, 1, 3 * PAGE as u32, next));
-                next += 1;
-            }
-            while kept.len() > 24 {
-                let one = 2 + rng.below(kept.len() as u64 - 2) as usize;
-                kept.swap_remove(one);
-            }
+            let rig = Rig::new(world, 256, 400, Window::Measured);
+            long_read_goes(rig, &mut Rng::new(seed));
+        }
+    }
+}
+
+/// A program that has some blocks at a time, two of them for good, with a long
+/// read: fails if it is not among the first to go.
+fn long_read_goes(mut rig: Rig, rng: &mut Rng) {
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 150, 3 * PAGE as u32, 0));
+    let mut next = 150;
+    let mut kept = Vec::new();
+    let mut from = u64::MAX;
+    let long = 100 + rng.below(28) as u32;
+    loop {
+        rig.engine.turn();
+        let read = rig.core.stats().bytes;
+        assert!(!rig.world().blocked, "{long} pages");
+        if from == u64::MAX && kept.len() == 24 {
+            rig.submit(&[read_first(file, long)]);
+            from = read;
+        }
+        let done = rig.collect();
+        if done.iter().any(|done| done.tag == u64::MAX) {
+            break;
+        }
+        let arenas = read.saturating_sub(from) / (256 * PAGE as u64);
+        assert!(arenas < 8, "{long} pages");
+        for done in done {
+            kept.push(done.data.unwrap());
+            rig.submit(&far(file, 1, 3 * PAGE as u32, next));
+            next += 1;
+        }
+        while kept.len() > 24 {
+            let one = 2 + rng.below(kept.len() as u64 - 2) as usize;
+            kept.swap_remove(one);
         }
     }
 }
 
 /// Requirement: a program that keeps blocks until it has others, too many for a
-/// long read it has asked for, goes on having the others.
+/// long read it has asked for, goes on having the others, also with some on the
+/// disk that never end.
 #[test]
 fn a_long_read_that_cannot_be_does_not_stop_the_others() {
-    for window in WINDOWS {
-        let mut rig = Rig::new(World::new(1), 256, 400, window);
-        let file = rig.open(1 << 50);
-        rig.submit(&far(file, 150, 3 * PAGE as u32, 0));
-        rig.submit(&[read_first(file, 128)]);
-        let mut kept = std::collections::VecDeque::new();
-        let (mut next, mut turns) = (150, 0);
-        while next < 1000 {
-            rig.engine.turn();
-            turns += 1;
-            assert!(turns < 100_000, "{window:?}: {next}");
-            assert!(!rig.world().blocked, "{window:?}: {next}");
-            for done in rig.collect() {
-                assert_ne!(done.tag, u64::MAX);
-                kept.push_back(done.data.unwrap());
-                rig.submit(&far(file, 1, 3 * PAGE as u32, next));
-                next += 1;
-            }
-            while kept.len() > 60 {
-                kept.pop_front();
+    let (seeds, count) = if cfg!(miri) { (1, 200) } else { (20, 1000) };
+    for seed in 0..seeds {
+        let _seed = Seed(seed);
+        for window in WINDOWS {
+            for stuck in [0, 400] {
+                let mut world = World::new(seed);
+                world.stuck = stuck;
+                let rig = Rig::new(world, 256, 400, window);
+                assert!(keeps_until_it_has(rig, count, false), "{window:?}, {stuck}");
             }
         }
+        // Then the first has no window, and it is not for memory that it waits.
+        let rig = Rig::new(World::new(seed), 256, 400, Window::Fixed(8 * PAGE));
+        assert!(keeps_until_it_has(rig, count, true));
     }
+}
+
+/// Whether a program that keeps 60 blocks until it has others comes to so many,
+/// with a long read there is never memory for; and if `filled`, with urgent ones,
+/// from when a place is kept, that fill their window and never end.
+fn keeps_until_it_has(mut rig: Rig, count: u64, mut filled: bool) -> bool {
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 150, 3 * PAGE as u32, 0));
+    rig.submit(&[read_first(file, 128)]);
+    let mut kept = std::collections::VecDeque::new();
+    let mut next = 150;
+    for _ in 0..100_000 {
+        rig.engine.turn();
+        if next >= count || rig.world().blocked {
+            break;
+        }
+        if filled && rig.store.pages().keeps_place() {
+            filled = false;
+            rig.world().stuck = 1;
+            let each = |i: u64| urgent(file, (1 << 40) + (i << 20), 3 * PAGE as u32, count + i);
+            rig.submit(&(0..3).map(each).collect::<Vec<_>>());
+            rig.engine.turn();
+            rig.world().stuck = 0;
+        }
+        for done in rig.collect() {
+            assert_ne!(done.tag, u64::MAX);
+            kept.push_back(done.data.unwrap());
+            rig.submit(&far(file, 1, 3 * PAGE as u32, next));
+            next += 1;
+        }
+        while kept.len() > 60 {
+            kept.pop_front();
+        }
+    }
+    next >= count
 }
 
 /// Requirement: an urgent read that comes while a place is kept for another has
@@ -465,6 +650,18 @@ fn what_is_of_another_is_refused() {
     assert_eq!(core.cancel(&tickets[..1]), Ok(()));
     assert_eq!((core.stats().queued, rigs[1].core.stats().queued), (0, 1));
 }
+
+/// Requirement: numbers past what can be counted are an error, not a panic.
+#[test]
+fn numbers_that_are_too_large_are_refused() {
+    let config = Config::new();
+    let queue = config.queue(crate::heap::MOST + 1);
+    for (config, arena) in [(queue, PAGE), (config, usize::MAX)] {
+        let error = Hauler::on(config, arena, crate::pool::threads(1)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
 /// A system that breaks: where it waits, or by giving back what it never had,
 /// so that it is the plan that finds it out.
 struct Breaks(bool);
@@ -523,8 +720,10 @@ fn what_had_ended_is_told_though_the_thread_breaks() {
     let kept = rig.collect();
     // There is no memory for the first of these. At the end of the other the
     // engine asks what time it is, for the place it keeps.
-    rig.world().timeless = true;
     rig.submit(&[one(1, 30), one(2, 8)]);
+    rig.world().heard();
+    rig.engine.turn();
+    rig.world().timeless = true;
     let turns = std::panic::AssertUnwindSafe(|| while rig.engine.turn() {});
     assert!(std::panic::catch_unwind(turns).is_err());
     let Rig { engine, core, .. } = rig;

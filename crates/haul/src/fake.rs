@@ -28,6 +28,9 @@ pub(crate) struct World {
     pub(crate) jitter: u64,
     /// Bytes per second, of one read after the other.
     pub(crate) bandwidth: u64,
+    /// Nanoseconds after which the thread goes on, when what it waited for is
+    /// there.
+    pub(crate) late: u64,
     /// One read in so many fails; 0 for none.
     pub(crate) broken: u64,
     /// One in so many gives less than it should.
@@ -36,6 +39,8 @@ pub(crate) struct World {
     pub(crate) stuck: u64,
     /// Bytes of each file that is open.
     pub(crate) files: Vec<Option<u64>>,
+    /// Reads started before each file was closed.
+    pub(crate) closed: Vec<usize>,
     /// Every read started.
     pub(crate) started: Vec<Piece>,
     /// Those that did not give what is in the file.
@@ -98,10 +103,12 @@ impl World {
             latency: 320_000,
             jitter: 10,
             bandwidth: 1_530_000_000,
+            late: 0,
             broken: 0,
             short: 0,
             stuck: 0,
             files: Vec::new(),
+            closed: Vec::new(),
             started: Vec::new(),
             wronged: Vec::new(),
             blocked: false,
@@ -198,6 +205,8 @@ impl Door for Call {
         let mut world = self.0.lock().unwrap();
         assert!(world.flying.iter().all(|flying| flying.piece.file != file));
         assert!(world.files[file as usize].take().is_some());
+        let started = world.started.len();
+        world.closed.push(started);
     }
 
     fn close_all(&self) {
@@ -244,8 +253,9 @@ unsafe impl System for Disk {
         world.blocked = !woken && next.is_none();
         if let Some(next) = next
             && !woken
+            && next > world.clock
         {
-            world.clock = world.clock.max(next);
+            world.clock = next + world.late;
         }
         world.clock += 1_000;
         let mut over: Vec<Flying> = world

@@ -46,12 +46,12 @@ impl Drop for Told {
     }
 }
 
-/// The system there is here, and the threads that are there everywhere.
-fn systems() -> [Parts; 2] {
-    [
-        crate::os::SYSTEMS[0]().unwrap_or_else(|_| threads()),
-        threads(),
-    ]
+/// The system there is here, the threads that are there everywhere, and what only
+/// older systems come to.
+fn systems() -> impl Iterator<Item = Parts> {
+    let first = crate::os::SYSTEMS[0]().unwrap_or_else(|_| threads());
+    let older = crate::os::OLDER.iter().filter_map(|older| older().ok());
+    [first, threads()].into_iter().chain(older)
 }
 
 fn threads() -> Parts {
@@ -66,7 +66,6 @@ fn haulers(arena: usize, window: Window) -> Vec<Hauler> {
         window,
     };
     systems()
-        .into_iter()
         .map(|system| {
             let hauler = Hauler::on(config, arena, system).unwrap();
             hauler.arena().0.guard();
@@ -658,7 +657,7 @@ fn a_file_that_is_not_there_is_an_error() {
 #[test]
 #[cfg_attr(miri, ignore = "it knows no such reads")]
 fn an_open_file_can_be_replaced() {
-    for which in 0..2 {
+    for which in 0..systems().count() {
         let (told, new) = (Told::new(5000), Told::new(3));
         let hauler = haulers(4 << 20, Window::Measured).swap_remove(which);
         let file = hauler.open(&told.0).unwrap();

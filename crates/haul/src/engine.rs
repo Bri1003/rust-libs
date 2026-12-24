@@ -22,9 +22,9 @@ const BATCH: usize = 32;
 /// Reads that have ended told at a time.
 const ENDED: usize = 64;
 
-/// Nanoseconds for which nothing may be read for the sake of the place kept for a
-/// long read. A program that is done with its blocks in a few frames has let them
-/// go by then; one that keeps them until it has others never would.
+/// Nanoseconds in which no read may end for the sake of the place kept for one
+/// that waits. A program that is done with its blocks in a few frames has let
+/// them go by then; one that keeps them until it has others never would.
 const STALL: u64 = 250_000_000;
 
 /// What the thread that reads and the others share.
@@ -256,12 +256,13 @@ impl Core {
 pub(crate) struct Engine {
     core: Arc<Core>,
     system: Box<dyn System>,
-    /// None with a fixed window: then no clock is read.
+    /// None with a fixed window: then there is nothing to measure.
     gauge: Option<Gauge>,
     window: usize,
     /// Nanoseconds in the calls that start reads.
     starting: u64,
-    /// Since when nothing is read but for a place that is kept.
+    /// Since when no read has ended, with none that can start but for a place that
+    /// is kept.
     stalled: Option<u64>,
     /// Those started at a turn, those ended before it and their outcomes: with
     /// room for all from the start.
@@ -331,6 +332,7 @@ impl Engine {
         let now = self.now();
         let core = &*self.core;
         let mut desk = core.desk();
+        let still = self.ended.is_empty();
         for Ended { id, got } in self.ended.drain(..) {
             if let Some(gauge) = &mut self.gauge {
                 gauge.ended(now, id, got.unwrap_or(0));
@@ -368,16 +370,19 @@ impl Engine {
             latency: gauge.and_then(Gauge::latency).unwrap_or(0),
             starting: self.starting,
         };
-        let mut patience = match stop {
-            None => 0,
-            Some(_) => gauge.map_or(u64::MAX, |gauge| gauge.patience(now)),
+        let gone = desk.plan.gone();
+        // One file at a turn: there may be others, and reads to start before.
+        let more = stop.is_none() || gone.is_some();
+        let mut patience = match gauge {
+            _ if more => 0,
+            Some(gauge) => gauge.patience(now),
+            None => u64::MAX,
         };
-        let stalled = stop == Some(Stop::Memory)
-            && desk.plan.flying() == 0
-            && core.store.pages().keeps_place();
-        if stalled {
+        if stop.is_some() && core.store.pages().keeps_place() {
             let now = self.system.now();
-            let since = *self.stalled.get_or_insert(now);
+            // What is on the disk may never end.
+            let since = self.stalled.filter(|_| still).unwrap_or(now);
+            self.stalled = Some(since);
             let left = STALL.saturating_sub(now - since);
             if left == 0 {
                 core.store.pages().give_way();
@@ -387,21 +392,20 @@ impl Engine {
         } else {
             self.stalled = None;
         }
-        let mut gone = desk.plan.gone();
-        let over = desk.closed && desk.plan.is_empty();
+        let over = desk.closed && desk.plan.is_empty() && gone.is_none();
+        let told = desk.closed && desk.plan.owes_nothing();
         let abort = std::mem::take(&mut desk.abort);
         // A call from here on is seen by the wait below.
-        desk.asleep = stop.is_some();
+        desk.asleep = !more;
         drop(desk);
 
         if !self.done.is_empty() {
             let mut outbox = core.outbox.putting();
             self.done.drain(..).for_each(|done| outbox.put(done));
         }
-        while let Some(file) = gone {
-            core.door.close(file);
-            core.files.fetch_sub(1, Relaxed);
-            gone = core.desk().plan.gone();
+        if told {
+            // What is still on the disk may never end: nobody waits for it.
+            core.outbox.finish();
         }
         if over {
             return false;
@@ -416,6 +420,11 @@ impl Engine {
         }
         if abort {
             self.system.abort();
+        }
+        if let Some(file) = gone {
+            // It may take the system a while.
+            core.door.close(file);
+            core.files.fetch_sub(1, Relaxed);
         }
         self.system.wait(&mut self.ended, patience);
         true
