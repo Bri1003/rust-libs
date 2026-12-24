@@ -113,6 +113,7 @@ reads here went at a tenth of their speed or less.
 | Way | Threads | MB/s | p99 of the urgent, µs | CPU a read, µs |
 | --- | --- | --- | --- | --- |
 | `haul` | 1 | - | - | - |
+| `haul`, through the cache | 1 | - | - | - |
 | completion port, 64 at a time | 0 | - | - | - |
 | `compio`, 64 at a time | 1 | - | - | - |
 | `orr_io`, 64 at a time | 1 | - | - | - |

@@ -56,11 +56,15 @@ const fn way(name: &'static str, threads: usize, make: fn(&Path, u32) -> Box<dyn
     }
 }
 
-const HAUL: Way = way("haul", 1, |path, _| Box::new(Haul::new(path)));
+const HAUL: Way = way("haul", 1, |path, _| Box::new(Haul::new(path, false)));
+
+/// Of files opened through the cache of the system.
+const HAUL_CACHE: Way = way("haul-cache", 1, |path, _| Box::new(Haul::new(path, true)));
 
 /// Those with many reads at a time.
 const FULL: &[Way] = &[
     HAUL,
+    HAUL_CACHE,
     #[cfg(windows)]
     way("port-16", 0, |path, len| {
         Box::new(port::Port::new(path, 16, len))
@@ -87,6 +91,7 @@ const FULL: &[Way] = &[
 /// Those with one at a time.
 const ONE: &[Way] = &[
     HAUL,
+    HAUL_CACHE,
     way("pread", 0, |path, len| {
         Box::new(pools::InPlace::new(path, true, len))
     }),
@@ -116,10 +121,17 @@ struct Haul {
 }
 
 impl Haul {
-    fn new(path: &Path) -> Self {
+    fn new(path: &Path, cache: bool) -> Self {
         let hauler = Hauler::new(Config::default()).unwrap();
-        let file = hauler.open(path).unwrap();
-        Self { hauler, file }
+        let file = if cache {
+            hauler.open_cached(path)
+        } else {
+            hauler.open(path)
+        };
+        Self {
+            hauler,
+            file: file.unwrap(),
+        }
     }
 }
 
@@ -237,7 +249,7 @@ fn rows(args: &Args) -> Vec<Row> {
     if args.only.is_empty() {
         return rows;
     }
-    // `raw` is all the `raw-`, and `raw-1` that one only.
+    // `raw` is all the `raw-`, and `raw-1` that one only; `haul` both of its ways.
     let is = |row: &Row, only: &str| {
         let rest = row.name.strip_prefix(only);
         rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
