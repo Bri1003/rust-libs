@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::block::Block;
 use crate::error::Error;
-use crate::gauge::Gauge;
+use crate::gauge::{Gauge, WAIT};
 use crate::hauler::{Config, Done, FileId, Read, Refused, Stats, Ticket, Window};
 use crate::locks::lock;
 use crate::outbox::Outbox;
@@ -385,7 +385,15 @@ impl Engine {
         }
         if desk.plan.queued() > 0 {
             // Then others may go, though nothing ends.
-            patience = patience.min(desk.plan.until_late(window));
+            let late = match &self.gauge {
+                // The window will be the least there is, soon after it is known that
+                // nothing does.
+                Some(gauge) if stop == Some(Stop::Window) => {
+                    desk.plan.until_late(gauge.least()).max(WAIT)
+                }
+                _ => desk.plan.until_late(window),
+            };
+            patience = patience.min(late);
         }
         let over = desk.closed && desk.plan.is_empty() && gone.is_none();
         let told = desk.closed && desk.plan.owes_nothing();

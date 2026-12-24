@@ -388,7 +388,9 @@ fn all_that_have_ended_are_told_at_once() {
             // It may be only now that the system hears of them.
             system.wait(&mut ended, 0);
             std::thread::sleep(std::time::Duration::from_millis(millis));
-            system.wait(&mut ended, u64::MAX);
+            if ended.len() < count as usize {
+                system.wait(&mut ended, u64::MAX);
+            }
             let all = ended.len() == count as usize;
             while ended.len() < count as usize {
                 system.wait(&mut ended, u64::MAX);

@@ -218,7 +218,7 @@ impl Port {
             self.out -= 1;
             ended.push(Ended { id, got });
         }
-        count == TAKEN
+        count == room
     }
 }
 

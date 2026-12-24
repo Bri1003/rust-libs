@@ -24,7 +24,7 @@
 /// Nanoseconds the disk takes to read a window: a quarter of a frame at 60 Hz. Of the
 /// SSDs it was measured on, the one that needs most for its bandwidth gives 97% with
 /// what it reads in 3.2 ms, and 88% with half of that.
-const WAIT: u64 = 4_000_000;
+pub(crate) const WAIT: u64 = 4_000_000;
 
 #[derive(Debug)]
 pub(crate) struct Gauge {
@@ -56,6 +56,11 @@ impl Gauge {
             bytes: 0,
             full: false,
         }
+    }
+
+    /// The fewest bytes it is ever for.
+    pub(crate) fn least(&self) -> usize {
+        2 * self.longest as usize
     }
 
     /// Bytes to have on the disk.

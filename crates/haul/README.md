@@ -143,8 +143,9 @@ reads here went at a tenth of their speed or less.
   most the limit of the others and that of the urgent.
 - A read that does not end holds its memory, and its part of the limit until the
   disk has read four times the limit without it, and for a second at least if the
-  limit is measured. If as many as fill the limit stop at the same time, those of their
-  kind, urgent or not, wait until one ends or the others have read as much.
+  limit is measured: then 2 MiB are enough once nothing else ends. If as many as fill
+  the limit stop at the same time, those of their kind, urgent or not, wait until one
+  ends or the others have read as much.
 - A read is as long as half of the arena at most (`Error::TooLong` past that).
 - It is to be the only one that reads its files, and to open each always the same way.
   Windows keeps pages of a file that another program, or this one, has read the
