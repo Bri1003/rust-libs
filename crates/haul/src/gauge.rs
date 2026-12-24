@@ -289,6 +289,22 @@ mod tests {
         }
     }
 
+    /// Requirement: a disk found with nothing left can do what it did, or more: it is
+    /// told where nothing is known yet, and does not take from what is.
+    #[test]
+    fn an_idle_disk_is_as_fast_as_it_was_seen_to_be() {
+        let mut gauge = Gauge::new(LONGEST, MOST);
+        let mut clock = 0;
+        gauge.held(clock, true);
+        for (millis, known) in [(8, 125), (80, 125), (4, 250)] {
+            gauge.ended(1_000_000);
+            clock += millis * MILLI;
+            gauge.turn(clock, true);
+            gauge.held(clock, true);
+            assert_eq!(gauge.bandwidth(), known * 1_000_000, "{millis} ms");
+        }
+    }
+
     /// Requirement: when a disk that took longer to answer than an urgent read may wait
     /// does not any more, the window is soon right.
     #[test]
