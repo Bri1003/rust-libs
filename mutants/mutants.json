@@ -10,8 +10,8 @@
   "name": "W: a full system is little to read",
   "test": "lib",
   "file": "src/engine.rs",
-  "from": "Some(Stop::Window | Stop::Depth)",
-  "to": "Some(Stop::Window)"
+  "from": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));",
+  "to": "let held = matches!(stop, None | Some(Stop::Window));"
  },
  {
   "name": "W: a round begins at each turn",
@@ -710,8 +710,8 @@
   "name": "a full arena is a full disk",
   "test": "lib",
   "file": "src/engine.rs",
-  "from": "Some(Stop::Window | Stop::Depth)",
-  "to": "Some(Stop::Window | Stop::Depth | Stop::Memory)"
+  "from": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));",
+  "to": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth | Stop::Memory));"
  },
  {
   "name": "one is called for all",
@@ -1054,15 +1054,15 @@
   "name": "e1",
   "test": "lib",
   "file": "src/engine.rs",
-  "from": "Stop::Window | Stop::Depth",
-  "to": "Stop::Window"
+  "from": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));",
+  "to": "let held = matches!(stop, None | Some(Stop::Window));"
  },
  {
   "name": "e2",
   "test": "lib",
   "file": "src/engine.rs",
-  "from": "Stop::Window | Stop::Depth",
-  "to": "Stop::Window | Stop::Depth | Stop::Memory"
+  "from": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));",
+  "to": "let held = matches!(stop, None | Some(Stop::Window | Stop::Depth | Stop::Memory));"
  },
  {
   "name": "e4",
