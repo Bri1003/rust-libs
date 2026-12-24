@@ -91,12 +91,14 @@ fn the_measured_window_is_enough_for_every_disk() {
                     };
                     rig.submit(&(0..5000).map(each).collect::<Vec<_>>());
                     let mut next = 5000;
-                    let long = 30 * latency + 30 * MILLI;
+                    let ends = [50 * latency + 30 * MILLI, 70 * latency + 60 * MILLI];
                     let mut before = 0;
-                    for round in 1..=2 {
+                    for end in ends {
                         before = rig.core.stats().bytes;
-                        while rig.world().clock < round * long {
+                        while rig.world().clock < end {
                             rig.engine.turn();
+                            // Not even while a light read is made.
+                            assert_eq!(rig.core.stats().late, 0);
                             for _ in rig.collect() {
                                 rig.submit(&[each(next)]);
                                 next += 1;
@@ -204,28 +206,107 @@ fn a_thread_that_is_late_does_not_keep_the_window_small() {
     }
 }
 
+/// Requirement: when a disk gives much less for a while, since others use it, once or
+/// again and again, an urgent read waits no longer for it than what is on the disk
+/// then takes, and half more than before once it is over; nine tenths of what the
+/// disk could give are read meanwhile, and all but a twentieth after.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn a_disk_that_is_slow_for_a_while_does_not_open_the_window() {
+    for (high, low, latency) in [
+        (5500, 800, 90_000),
+        (1500, 300, 300_000),
+        (520, 150, 150_000),
+    ] {
+        for times in [1, 5] {
+            let mut world = World::new(1);
+            world.latency = latency;
+            let mut rig = Rig::new(world, 256 << 8, 5000, Window::Measured);
+            let file = rig.open(1 << 50);
+            rig.submit(&far(file, 2000, 128 << 10, 0));
+            let (mut next, mut asked) = (2000, None);
+            // Before, during and after: the slowest urgent read, and the bytes read of
+            // those there could be.
+            let mut parts = [(0, 0, 0.0); 3];
+            let mut last = 0;
+            loop {
+                let clock = rig.world().clock;
+                let part = match clock / MILLI {
+                    0..50 => None,
+                    50..100 => Some(0),
+                    ms if ms < 100 + 100 * times => Some(1),
+                    ms if ms < 200 + 100 * times => Some(2),
+                    _ => break,
+                };
+                let slow = part == Some(1) && (clock / (50 * MILLI)).is_multiple_of(2);
+                let bandwidth = if slow { low } else { high } * 1_000_000;
+                rig.world().bandwidth = bandwidth;
+                if asked.is_none() {
+                    asked = Some(clock);
+                    rig.submit(&[urgent(file, (1 << 43) + (clock << 12), LEN, u64::MAX)]);
+                }
+                rig.engine.turn();
+                let now = rig.world().clock;
+                let mut bytes = 0;
+                for done in rig.collect() {
+                    bytes += done.data.as_ref().unwrap().len();
+                    if done.tag == u64::MAX {
+                        let waited = now - asked.take().unwrap();
+                        if let Some(part) = part {
+                            parts[part].0 = parts[part].0.max(waited);
+                        }
+                    } else {
+                        rig.submit(&far(file, 1, 128 << 10, next));
+                        next += 1;
+                    }
+                }
+                if let Some(part) = part {
+                    parts[part].1 += bytes;
+                    parts[part].2 += (now - last) as f64 * bandwidth as f64 / 1e9;
+                }
+                last = now;
+            }
+            let [before, during, after] = parts;
+            let of = |(_, bytes, could): (u64, usize, f64)| bytes as f64 / could;
+            let all = format!("{high}, {low}, {times}: {parts:?}");
+            assert!(of(during) >= 0.9 && of(after) >= 0.95, "{all}");
+            // What was on the disk when it became slow is read as slowly as that.
+            assert!(during.0 <= 2 * before.0 * high / low, "{all}");
+            assert!(after.0 <= before.0 * 3 / 2, "{all}");
+        }
+    }
+}
+
 /// Requirement: what is read in bursts, with the disk idle between them, says as
-/// much of the disk: the window becomes what they need.
+/// much of the disk: the window becomes what they need, and they take no longer than
+/// without one, but for a tenth.
 #[test]
 #[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
 fn the_window_is_found_from_bursts_too() {
-    let mut world = World::new(1);
-    (world.bandwidth, world.latency) = (5_500_000_000, 90_000);
-    let mut rig = Rig::new(world, 64 << 8, 100, Window::Measured);
-    let file = rig.open(1 << 50);
-    rig.engine.turn();
-    let first = rig.core.stats().window;
-    for burst in 0..30 {
-        // Not more than two of the windows it starts with.
-        rig.submit(&far(file, 16, 128 << 10, burst * 16));
-        while rig.core.stats().queued + rig.core.stats().flying > 0 {
-            rig.engine.turn();
-            rig.collect();
-        }
-        rig.world().clock += 10 * MILLI;
+    // Not more than two of the windows it starts with, and many.
+    for reads in [16, 100] {
+        let times = [Window::Measured, Window::Fixed(1 << 30)].map(|window| {
+            let mut world = World::new(1);
+            (world.bandwidth, world.latency) = (12_000_000_000, 90_000);
+            let mut rig = Rig::new(world, 64 << 8, 100, window);
+            let file = rig.open(1 << 50);
+            let mut took = 0;
+            for burst in 0..60 {
+                let start = rig.world().clock;
+                rig.submit(&far(file, reads, 128 << 10, burst * reads));
+                while rig.core.stats().queued + rig.core.stats().flying > 0 {
+                    rig.engine.turn();
+                    rig.collect();
+                }
+                if burst >= 30 {
+                    took += rig.world().clock - start;
+                }
+                rig.world().clock += 10 * MILLI;
+            }
+            took
+        });
+        assert!(times[0] * 10 <= times[1] * 11, "{reads}: {times:?}");
     }
-    let last = rig.core.stats().window;
-    assert!(last >= 2 * first, "{first}, {last}");
 }
 
 /// Requirement: files are closed one at a turn, after the reads that start at it:

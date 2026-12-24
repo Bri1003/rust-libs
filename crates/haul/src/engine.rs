@@ -367,7 +367,7 @@ impl Engine {
         desk.seen = Seen {
             window: gauge.map_or(self.window, Gauge::target),
             bandwidth: gauge.map_or(0, Gauge::bandwidth),
-            latency: gauge.and_then(Gauge::latency).unwrap_or(0),
+            latency: gauge.map_or(0, Gauge::latency),
             starting: self.starting,
         };
         let gone = desk.plan.gone();

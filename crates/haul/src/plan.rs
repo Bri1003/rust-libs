@@ -101,6 +101,8 @@ pub(crate) struct Share {
     pub(crate) all: usize,
     /// Of the urgent.
     pub(crate) urgent: usize,
+    /// But when a light read is made: what says that a read is late.
+    pub(crate) window: usize,
 }
 
 impl Share {
@@ -108,6 +110,7 @@ impl Share {
         Self {
             all: window,
             urgent: window,
+            window,
         }
     }
 }
@@ -580,7 +583,7 @@ impl Plan {
     /// waits for memory, those of a shorter class, and what has begun, since it
     /// has its own and will give it back.
     pub(crate) fn next(&mut self, share: Share, mut room: impl Room) -> Result<Piece, Stop> {
-        self.leave_late(share.urgent);
+        self.leave_late(share.window);
         if self.keeps && self.waiter == NONE {
             room.wait(None);
             self.keeps = false;
@@ -1153,6 +1156,7 @@ mod tests {
         let share = Share {
             all: 0,
             urgent: 48 * PAGE,
+            window,
         };
         assert!(plan.next(share, |_, _| Some(0)).is_ok());
         // Two urgent ones wait. Of the others there is always one.
@@ -1325,6 +1329,7 @@ mod tests {
         let share = |pages| Share {
             all: WIDE,
             urgent: pages * PAGE,
+            window: WIDE,
         };
         assert_eq!(plan.next(share(50), &mut room), Err(Stop::Window));
         assert_eq!(room.1, []);

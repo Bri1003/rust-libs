@@ -84,8 +84,9 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Window {
-    /// Four times the bandwidth of the disk by its latency, measured as it
-    /// reads, and between 512 KiB and half of the arena.
+    /// Four times the bandwidth of the disk by the latency of a read with little
+    /// beside it, both measured as it reads, and between 512 KiB and half of the
+    /// arena.
     #[default]
     Measured,
     /// These. No clock is read, so what is read, and in which order, depends on
@@ -184,8 +185,8 @@ pub struct Stats {
     pub wanted: usize,
     /// Bytes there may be on the disk.
     pub window: usize,
-    /// Bytes per second of the disk; 0 before it is known, and with a fixed
-    /// window.
+    /// Bytes per second of the disk, the last time it had a whole window to read;
+    /// 0 before it is known, and with a fixed window.
     pub bandwidth: u64,
     /// Of a read with little beside it on the disk; zero as above.
     pub latency: Duration,
@@ -359,9 +360,11 @@ impl Hauler {
     /// program keeps leave none to the first read, shorter ones go before it, as
     /// far as there is for them; then nothing is read, and this waits: a thread
     /// that keeps blocks and waits here for others may wait for ever.
-    /// [`Stats::wanted`] tells. Of those that wait none is forgotten: after an
-    /// eighth of the arena went to others a place is kept for the first, at once
-    /// if it is urgent, and it goes when the blocks that were there are gone.
+    /// [`Stats::wanted`] tells. For the first of those that wait a place is kept,
+    /// after an eighth of the arena went to others, or at once if it is urgent, and it
+    /// goes when the blocks that were there are gone. The urgent go before it: while
+    /// there are always tens of them in the queue and no memory is left, a long one
+    /// that is not urgent does not go.
     pub fn next(&self) -> Option<Done> {
         self.core.next()
     }

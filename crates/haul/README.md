@@ -17,10 +17,13 @@ still change:
   urgent have seven eighths of the reads the system takes together: 28 with threads.
 - **The limit is measured**: four times the bandwidth of the disk by the latency
   of a read with little beside it, between 512 KiB and half of the arena. To know
-  that latency now and then less is started for a moment, and the disk is never
-  empty for it. With a limit you fix yourself no clock is read, but while a place
-  in memory is kept for a read, as said below, and no other can go: the same calls
-  and the same ends of reads give the same reads.
+  that latency now and then no other read is started until there has been such a
+  one: it costs about a hundredth of what the disk can give. The urgent go on
+  meanwhile, but at the start and where they are so many that there never is one. When others use
+  the disk too, or the thread that reads runs late, the limit follows. With a limit
+  you fix yourself no clock is read, but while a place in memory is kept for a
+  read, as said below, and no other can go: the same calls and the same ends of
+  reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
   between them that nobody asked for. If it goes wrong each is read again by
   itself, and only those that cannot be read have the error. Those longer than that
@@ -139,6 +142,13 @@ Not taken yet on a quiet machine. The programs that take them:
   be read within the call that starts the read: then one goes at a time.
   `Stats::starting` is the time in those calls, some microseconds each when all is
   well.
+- The measured limit takes a read that a cache answers for one of the disk. Now and
+  then does no harm. With a disk of a network that answers after some milliseconds,
+  and a quarter of the reads or more from its cache, the limit may be far too small:
+  there a fixed one is better.
+- The urgent go before the others for memory too: with the arena always full, and
+  tens of urgent reads always in the queue, a long one that is not urgent waits
+  until they are fewer.
 - Who keeps blocks and waits for the next outcome waits for ever if the reads that
   are left have no memory: blocks are to be let go for the reads to go on.
 - Reads go past the cache with `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on
