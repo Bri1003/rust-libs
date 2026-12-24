@@ -376,8 +376,10 @@ mod tests {
     #[test]
     fn what_is_refused_past_the_cache_goes_through_it() {
         for never in [false, true] {
-            let direct = Cell::new(true);
+            let (direct, calls) = (Cell::new(true), Cell::new(0));
             let got = fill(&mut [0; PAGE], &direct, |_, into| {
+                calls.set(calls.get() + 1);
+                assert!(calls.get() <= 2);
                 if direct.get() || never {
                     return Err(io::Error::from_raw_os_error(EINVAL));
                 }

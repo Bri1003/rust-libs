@@ -15,8 +15,8 @@ still change:
   reads do not wait for the others: they have a limit of their own, as large.
 - **The limit is measured**: four times the bandwidth of the disk by the latency
   of a read with little beside it, between 512 KiB and half of the arena. To know
-  that latency now and then a little less is started for a moment, and the disk is
-  never empty for it. With a limit you fix yourself no clock is read, but where a
+  that latency now and then less is started for a moment, and the disk is never
+  empty for it. With a limit you fix yourself no clock is read, but where a
   long read waits for memory and nothing else can go: the same calls and the same
   ends of reads give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB

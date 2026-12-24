@@ -494,7 +494,8 @@ mod tests {
             }
             // Nothing ends from here on.
             let window = line.gauge.target();
-            assert!(line.gauge.share().all <= window / 8);
+            // Less, but not nothing.
+            assert_eq!(line.gauge.share().all, window / 8);
             let known = line.gauge.latency();
             let patience = line.gauge.patience(line.clock);
             let round = window as u64 * 1_000_000_000 / line.bandwidth;

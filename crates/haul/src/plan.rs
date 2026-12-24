@@ -1248,8 +1248,8 @@ mod tests {
             }
         }
         let far = |i: u64, pages| ask(i * 100, pages, LATER);
-        // The third is as long as the first, or nearly: it would never wait.
-        let asks = [far(0, 60), far(1, 20), far(2, 17), far(3, 15), far(4, 3)];
+        // The second is as long as the first, or nearly: it would never wait.
+        let asks = [far(0, 60), far(1, 17), far(2, 20), far(3, 15), far(4, 3)];
         let (mut plan, tickets) = plan(&asks);
         let mut room = Little(17, Vec::new());
         let mut next = |plan: &mut Plan, pages| {
@@ -1266,11 +1266,11 @@ mod tests {
         assert_eq!(next(&mut plan, 17), (Err(Stop::Memory), vec![]));
         // Its place is ready.
         assert_eq!((next(&mut plan, 0), plan.wants()), ((Ok(0), vec![]), 0));
-        let second = vec![None, Some((20, false))];
+        let second = vec![None, Some((17, false))];
         assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), second));
         plan.cancel(tickets[1], |_| ());
         assert_eq!(plan.wants(), 0);
-        assert_eq!(next(&mut plan, 17), (Ok(200), vec![None]));
+        assert_eq!(next(&mut plan, 20), (Ok(200), vec![None]));
         assert_eq!(next(&mut plan, 17), (Err(Stop::Idle), vec![]));
         // One that comes before who waits has the place at once, if it is ready.
         plan.add(&far(5, 60), no_event);
@@ -1332,6 +1332,21 @@ mod tests {
         assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 64);
         assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 128);
         assert_eq!(plan.next(Share::of(WIDE), none), Err(Stop::Memory));
+    }
+
+    /// Requirement: the ticket of a read that has its outcome does nothing to the
+    /// one that has its place in the queue.
+    #[test]
+    fn a_ticket_is_of_one_read() {
+        let (mut plan, _) = plan(&[]);
+        let old = plan.add(&ask(0, 1, LATER), no_event);
+        plan.cancel(old, |_| ());
+        let new = plan.add(&ask(100, 1, LATER), no_event);
+        assert_eq!(new.slot, old.slot);
+        plan.add(&ask(200, 1, LATER), no_event);
+        plan.rerank(old, Rank { order: 99, ..LATER });
+        plan.cancel(old, no_event);
+        assert_eq!(all(&mut plan, WIDE).0, [(100, 1), (200, 1)]);
     }
 
     /// Requirement: of the reads cancelled while they wait none goes to the disk.

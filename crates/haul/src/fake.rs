@@ -44,6 +44,8 @@ pub(crate) struct World {
     pub(crate) blocked: bool,
     /// Whether anybody asked what time it is.
     pub(crate) asked_time: bool,
+    /// Who asks what time it is breaks.
+    pub(crate) timeless: bool,
     flying: Vec<Flying>,
     /// When the last byte given a time goes by.
     busy: u64,
@@ -104,6 +106,7 @@ impl World {
             wronged: Vec::new(),
             blocked: false,
             asked_time: false,
+            timeless: false,
             flying: Vec::new(),
             busy: 0,
             woken: false,
@@ -274,6 +277,10 @@ unsafe impl System for Disk {
     fn now(&self) -> u64 {
         let mut world = self.world();
         world.asked_time = true;
-        world.clock
+        let (clock, timeless) = (world.clock, world.timeless);
+        // The world does not break with who asks.
+        drop(world);
+        assert!(!timeless, "made to break");
+        clock
     }
 }

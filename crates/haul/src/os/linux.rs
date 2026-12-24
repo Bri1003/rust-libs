@@ -356,6 +356,7 @@ mod tests {
 
     use super::*;
     use crate::memory::Memory;
+    use crate::tests::soon;
 
     /// The reads of a pipe end only when something is written, and give what is
     /// there. None where the ring is forbidden.
@@ -384,8 +385,6 @@ mod tests {
         Some((into, Box::new(ring)))
     }
 
-    const LONG: u64 = 60_000_000_000;
-
     /// Requirement: the ring that costs less is used where there is one. Where
     /// `HAUL_RING` is set there is.
     #[test]
@@ -400,60 +399,52 @@ mod tests {
     /// up to the end of what there is.
     #[test]
     fn a_read_in_parts_is_one_read() {
-        let Some((mut into, mut ring)) = pending() else {
-            return;
-        };
-        let mut ended = Vec::with_capacity(1);
-        for part in [100, 250] {
-            into.write_all(&vec![7; part]).unwrap();
-            ring.wait(&mut ended, 20_000_000);
-            assert!(ended.is_empty());
-        }
-        drop(into);
-        ring.wait(&mut ended, LONG);
-        assert_eq!(
-            ended,
-            [Ended {
-                id: 0,
-                got: Ok(350)
-            }]
-        );
+        soon(|| {
+            let Some((mut into, mut ring)) = pending() else {
+                return;
+            };
+            let mut ended = Vec::with_capacity(1);
+            for part in [100, 250] {
+                into.write_all(&vec![7; part]).unwrap();
+                ring.wait(&mut ended, 20_000_000);
+                assert!(ended.is_empty());
+            }
+            drop(into);
+            ring.wait(&mut ended, u64::MAX);
+            let got = Ok(350);
+            assert_eq!(ended, [Ended { id: 0, got }]);
+        });
     }
 
     /// Requirement: what is called back ends, though the system would not have
     /// ended it.
     #[test]
     fn a_read_called_back_ends() {
-        let Some((_into, mut ring)) = pending() else {
-            return;
-        };
-        let mut ended = Vec::with_capacity(1);
-        ring.wait(&mut ended, 0);
-        assert!(ended.is_empty());
-        ring.abort();
-        // The bell is called back too, and may be heard before.
-        for _ in 0..2 {
-            if ended.is_empty() {
-                ring.wait(&mut ended, LONG);
+        soon(|| {
+            let Some((_into, mut ring)) = pending() else {
+                return;
+            };
+            let mut ended = Vec::with_capacity(1);
+            ring.wait(&mut ended, 0);
+            assert!(ended.is_empty());
+            ring.abort();
+            // The bell is called back too, and may be heard before.
+            while ended.is_empty() {
+                ring.wait(&mut ended, u64::MAX);
             }
-        }
-        let got = Err(libc::ECANCELED);
-        assert_eq!(ended, [Ended { id: 0, got }]);
+            let got = Err(libc::ECANCELED);
+            assert_eq!(ended, [Ended { id: 0, got }]);
+        });
     }
 
     /// Requirement: the drop of the ring calls back the reads it waits for.
     #[test]
     fn a_drop_does_not_wait_for_who_never_ends() {
-        let (tells, over) = std::sync::mpsc::channel();
-        let (gives, into) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (into, ring) = pending().unzip();
-            gives.send(into).unwrap();
-            drop(ring);
-            tells.send(()).unwrap();
+        soon(|| {
+            // Were it gone, the read would end.
+            if let Some((_into, ring)) = pending() {
+                drop(ring);
+            }
         });
-        // Were it gone, the read would end.
-        let _into = into.recv().unwrap();
-        assert!(over.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 }

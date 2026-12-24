@@ -318,6 +318,7 @@ mod tests {
 
     use super::*;
     use crate::memory::Memory;
+    use crate::tests::soon;
 
     static PIPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -372,31 +373,27 @@ mod tests {
     /// ended it; and until then a wait ends when it said.
     #[test]
     fn a_read_called_back_ends() {
-        let (_into, mut port) = pending();
-        let mut ended = Vec::with_capacity(1);
-        port.wait(&mut ended, 0);
-        port.wait(&mut ended, 20_000_000);
-        assert!(ended.is_empty());
-        port.abort();
-        port.wait(&mut ended, 60_000_000_000);
-        let got = Err(ERROR_OPERATION_ABORTED as i32);
-        assert_eq!(ended, [Ended { id: 0, got }]);
+        soon(|| {
+            let (_into, mut port) = pending();
+            let mut ended = Vec::with_capacity(1);
+            port.wait(&mut ended, 0);
+            port.wait(&mut ended, 20_000_000);
+            assert!(ended.is_empty());
+            port.abort();
+            port.wait(&mut ended, u64::MAX);
+            let got = Err(ERROR_OPERATION_ABORTED as i32);
+            assert_eq!(ended, [Ended { id: 0, got }]);
+        });
     }
 
     /// Requirement: the drop of the port calls back the reads it waits for.
     #[test]
     fn a_drop_does_not_wait_for_who_never_ends() {
-        let (tells, over) = std::sync::mpsc::channel();
-        let (gives, into) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (into, port) = pending();
-            gives.send(into).unwrap();
+        soon(|| {
+            // Were it gone, the read would end.
+            let (_into, port) = pending();
             drop(port);
-            tells.send(()).unwrap();
         });
-        // Were it gone, the read would end.
-        let _into = into.recv().unwrap();
-        assert!(over.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 
     /// Requirement: a file that cannot be read past the cache is read through it,

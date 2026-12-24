@@ -145,6 +145,31 @@ fn reads_that_never_end_do_not_stop_the_others() {
     }
 }
 
+/// Requirement: if from some time on no read ends there is still a window of them
+/// on the disk, also when it happens while less is started to know the latency.
+#[test]
+fn a_disk_that_stops_has_a_window_of_reads() {
+    for turns in 0..100 {
+        let mut rig = Rig::new(World::new(1), 64 << 5, 500, Window::Measured);
+        let file = rig.open(1 << 50);
+        rig.submit(&far(file, 500, LEN, 0));
+        for _ in 0..turns {
+            rig.engine.turn();
+            rig.collect();
+        }
+        rig.world().stuck = 1;
+        while !rig.world().blocked {
+            rig.engine.turn();
+            rig.collect();
+        }
+        let stats = rig.core.stats();
+        assert!(
+            stats.flying_bytes + 64 * PAGE > stats.window,
+            "{turns}: {stats:?}"
+        );
+    }
+}
+
 /// Requirement: of many urgent reads only a window is on the disk, so the one
 /// that is first now does not wait for all those that were.
 #[test]
@@ -281,9 +306,11 @@ fn a_long_read_that_cannot_be_does_not_stop_the_others() {
         rig.submit(&far(file, 150, 3 * PAGE as u32, 0));
         rig.submit(&[read_first(file, 128)]);
         let mut kept = std::collections::VecDeque::new();
-        let mut next = 150;
+        let (mut next, mut turns) = (150, 0);
         while next < 1000 {
             rig.engine.turn();
+            turns += 1;
+            assert!(turns < 100_000, "{window:?}: {next}");
             assert!(!rig.world().blocked, "{window:?}: {next}");
             for done in rig.collect() {
                 assert_ne!(done.tag, u64::MAX);
@@ -412,13 +439,7 @@ fn a_drop_calls_the_reads_back() {
     while hauler.stats().flying == 0 {
         std::thread::yield_now();
     }
-    let (tells, over) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        drop(hauler);
-        tells.send(()).unwrap();
-    });
-    let long = std::time::Duration::from_secs(60);
-    assert!(over.recv_timeout(long).is_ok(), "it waits for ever");
+    soon(move || drop(hauler));
 }
 
 /// Requirement: files and tickets of another hauler are refused, and nothing is
@@ -488,6 +509,31 @@ impl Door for Nothing {
     fn name(&self) -> &'static str {
         "broken"
     }
+}
+
+/// Requirement: a read that had ended when the thread broke has the outcome it
+/// had.
+#[test]
+fn what_had_ended_is_told_though_the_thread_breaks() {
+    let mut rig = Rig::new(World::new(1), 64, 9, Window::Fixed(1 << 20));
+    let file = rig.open(1 << 50);
+    let one = |tag: u64, pages: u32| read(file, tag << 30, pages * PAGE as u32, tag);
+    rig.submit(&[one(0, 30)]);
+    rig.run();
+    let kept = rig.collect();
+    // There is no memory for the first of these. At the end of the other the
+    // engine asks what time it is, for the place it keeps.
+    rig.world().timeless = true;
+    rig.submit(&[one(1, 30), one(2, 8)]);
+    let turns = std::panic::AssertUnwindSafe(|| while rig.engine.turn() {});
+    assert!(std::panic::catch_unwind(turns).is_err());
+    let Rig { engine, core, .. } = rig;
+    drop(engine);
+    let told: Vec<_> = std::iter::from_fn(|| core.next())
+        .map(|done| (done.tag, done.data.map(|block| block.len())))
+        .collect();
+    assert_eq!(told, [(2, Ok(8 * PAGE)), (1, Err(Error::Broken))]);
+    drop(kept);
 }
 
 /// Requirement: if the thread that reads breaks, every read taken has an outcome

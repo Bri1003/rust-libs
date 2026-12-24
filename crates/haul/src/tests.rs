@@ -22,6 +22,17 @@ use crate::store::Store;
 /// Seeds of the tests with everything at random.
 const SEEDS: u64 = if cfg!(miri) { 6 } else { 10_000 };
 
+/// Fails if it does not end, instead of never ending.
+pub(crate) fn soon(test: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::spawn(test);
+    let from = std::time::Instant::now();
+    while !thread.is_finished() {
+        assert!(from.elapsed().as_secs() < 60, "it waits for ever");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    thread.join().unwrap();
+}
+
 struct Rig {
     world: Arc<Mutex<World>>,
     engine: Engine,
