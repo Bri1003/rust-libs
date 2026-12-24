@@ -216,6 +216,7 @@ mod tests {
     /// Requirement: from nothing, the window is soon what the disk reads in the time an
     /// urgent read may wait, but for what there is to be at least and at most.
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
     fn the_window_is_what_is_read_in_a_while() {
         let slow = (100_000_000, 500_000);
         let fast = (64_000_000_000, 50_000);
