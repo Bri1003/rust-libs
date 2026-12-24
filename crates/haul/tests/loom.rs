@@ -324,7 +324,24 @@ fn a_file_closed_on_its_way_is_closed_once() {
     });
 }
 
-/// Requirement: at the end all who wait for an outcome are let go.
+/// Requirement: at the end all who wait for an outcome are let go, though it is told
+/// only once.
+#[test]
+fn the_end_is_told_to_all() {
+    check(3, || {
+        let outbox = Arc::new(outbox::Outbox::<()>::new(1));
+        let others = [(); 2].map(|()| {
+            let outbox = outbox.clone();
+            thread::spawn(move || assert!(outbox.next().is_none()))
+        });
+        outbox.finish();
+        for other in others {
+            other.join().unwrap();
+        }
+    });
+}
+
+/// Requirement: a close is the end for all who wait.
 #[test]
 fn all_who_wait_are_let_go_at_the_end() {
     check(3, || {
