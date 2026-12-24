@@ -13,8 +13,11 @@ pub enum Error {
         /// Bytes of the read that are in the file.
         got: u32,
     },
-    /// Longer than the arena can hold: at most seven eighths of it.
+    /// Longer than half of the arena.
     TooLong,
+    /// The thread that reads is gone, by a defect of haul or of what it runs on;
+    /// what it had to say was printed.
+    Broken,
     /// The code the system gave: `GetLastError` on Windows, `errno` elsewhere.
     Os(i32),
 }
@@ -24,7 +27,8 @@ impl fmt::Display for Error {
         match self {
             Self::Cancelled => write!(f, "the read was cancelled"),
             Self::Short { got } => write!(f, "the file ends after {got} bytes of the read"),
-            Self::TooLong => write!(f, "the read is longer than the arena can hold"),
+            Self::TooLong => write!(f, "the read is longer than half of the arena"),
+            Self::Broken => write!(f, "the thread that reads is gone"),
             Self::Os(code) => io::Error::from_raw_os_error(*code).fmt(f),
         }
     }
@@ -36,7 +40,7 @@ impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         let kind = match error {
             // Not `Interrupted`, which std's own loops try again.
-            Error::Cancelled => io::ErrorKind::Other,
+            Error::Cancelled | Error::Broken => io::ErrorKind::Other,
             Error::Short { .. } => io::ErrorKind::UnexpectedEof,
             Error::TooLong => io::ErrorKind::InvalidInput,
             Error::Os(code) => return Self::from_raw_os_error(code),

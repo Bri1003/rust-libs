@@ -6,12 +6,14 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::hauler::{Make, Parts};
+use crate::locks::{lock, wait, wait_for};
 use crate::plan::{Limits, PAGE, Piece};
+use crate::shelf::Shelf;
 use crate::store::Store;
-use crate::sync::{self, Builder, Condvar, JoinHandle, Mutex, RwLock};
+use crate::sync::{self, Builder, Condvar, JoinHandle, Mutex};
 use crate::system::{Door, Ended, System};
 
 /// As many reads at a time: small ones need some thirty for the disk to go at
@@ -22,7 +24,7 @@ const STACK: usize = 64 << 10;
 
 #[derive(Debug, Default)]
 pub(crate) struct Files {
-    files: RwLock<Vec<Arc<File>>>,
+    files: Shelf<Arc<File>>,
     work: Mutex<Work>,
     /// There is a read to do, or no other ever.
     some: Condvar,
@@ -46,19 +48,20 @@ pub(crate) struct Pool {
 
 impl Door for Files {
     fn open(&self, path: &Path) -> io::Result<u32> {
-        let file = open(path)?;
-        let mut files = self.files.write().unwrap();
-        files.push(Arc::new(file));
-        Ok(files.len() as u32 - 1)
+        open(path).map(|file| self.files.put(Arc::new(file)))
+    }
+
+    fn close(&self, file: u32) {
+        self.files.close(file);
+    }
+
+    fn close_all(&self) {
+        self.files.close_all();
     }
 
     fn wake(&self) {
-        self.work.lock().unwrap().woken = true;
+        lock(&self.work).woken = true;
         self.ready.notify_one();
-    }
-
-    fn shut(&self) {
-        self.files.write().unwrap().clear();
     }
 
     fn name(&self) -> &'static str {
@@ -80,7 +83,7 @@ pub(crate) fn threads(count: u32) -> Parts {
 impl Pool {
     fn new(files: Arc<Files>, store: &sync::Arc<Store>, count: u32) -> io::Result<Self> {
         {
-            let mut work = files.work.lock().unwrap();
+            let mut work = lock(&files.work);
             work.pieces.reserve(count as usize);
             work.ended.reserve(count as usize);
         }
@@ -108,27 +111,26 @@ impl Pool {
 
 impl Files {
     fn serve(&self, store: &Store) {
-        let mut work = self.work.lock().unwrap();
+        let mut work = lock(&self.work);
         loop {
             let Some(piece) = work.pieces.pop_front() else {
                 if work.over {
                     return;
                 }
-                work = self.some.wait(work).unwrap();
+                work = wait(&self.some, work);
                 continue;
             };
             drop(work);
-            let file = self.files.read().unwrap()[piece.file as usize].clone();
+            let file = self.files.open().get(piece.file).clone();
             // SAFETY: the pages are in the arena and of this piece alone, by
             // the caller of `start`; the memory was zeroed when it was made.
             let into = unsafe {
                 let at = store.as_ptr().as_ptr().add(piece.page as usize * PAGE);
                 std::slice::from_raw_parts_mut(at, piece.len as usize)
             };
-            let got = fill(into, |from, into| {
-                read_at(&file, piece.at + from as u64, into)
-            });
-            work = self.work.lock().unwrap();
+            let read = |from, into: &mut [u8]| read_at(&file, piece.at + from as u64, into);
+            let got = fill(into, &*file, read);
+            work = lock(&self.work);
             work.ended.push_back(Ended {
                 id: piece.id,
                 got: got.map_err(|error| error.raw_os_error().unwrap_or(0)),
@@ -138,25 +140,50 @@ impl Files {
     }
 }
 
+/// How a file is read, for [`fill`].
+trait Cache {
+    /// See [`is_direct`].
+    fn is_direct(&self) -> bool;
+
+    /// See [`through_cache`].
+    fn through_cache(&self);
+}
+
+impl Cache for File {
+    fn is_direct(&self) -> bool {
+        is_direct(self)
+    }
+
+    fn through_cache(&self) {
+        through_cache(self);
+    }
+}
+
 /// Reads until `into` is full or the file ends: the system may give a read in
 /// parts.
 fn fill(
     into: &mut [u8],
+    file: &impl Cache,
     mut read: impl FnMut(usize, &mut [u8]) -> io::Result<usize>,
 ) -> io::Result<u32> {
     let mut got = 0;
+    let mut refused = false;
     while got < into.len() {
         match read(got, &mut into[got..]) {
             Ok(0) => break,
             Ok(n) => {
                 got += n;
-                // Only the end of the file is not on a page: a read from there
-                // would be refused.
-                if !got.is_multiple_of(PAGE) {
+                // Past the cache only the end of the file is not on a page, and
+                // a read from there would be refused.
+                if !got.is_multiple_of(PAGE) && file.is_direct() {
                     break;
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && !refused => {
+                refused = true;
+                file.through_cache();
+            }
             Err(error) => return Err(error),
         }
     }
@@ -178,7 +205,7 @@ unsafe impl System for Pool {
         if pieces.is_empty() {
             return;
         }
-        let mut work = self.files.work.lock().unwrap();
+        let mut work = lock(&self.files.work);
         work.pieces.extend(pieces);
         drop(work);
         for _ in pieces {
@@ -186,10 +213,20 @@ unsafe impl System for Pool {
         }
     }
 
-    fn wait(&mut self, ended: &mut Vec<Ended>, block: bool) {
-        let mut work = self.files.work.lock().unwrap();
-        while block && !work.woken && work.ended.is_empty() {
-            work = self.files.ready.wait(work).unwrap();
+    fn wait(&mut self, ended: &mut Vec<Ended>, most: u64) {
+        let mut work = lock(&self.files.work);
+        let from = (most != u64::MAX).then(Instant::now);
+        while !work.woken && work.ended.is_empty() {
+            work = match from {
+                None => wait(&self.files.ready, work),
+                Some(from) => {
+                    let left = Duration::from_nanos(most).saturating_sub(from.elapsed());
+                    if left.is_zero() {
+                        break;
+                    }
+                    wait_for(&self.files.ready, work, left)
+                }
+            };
         }
         work.woken = false;
         let room = ended.capacity() - ended.len();
@@ -200,7 +237,7 @@ unsafe impl System for Pool {
     /// A read a thread is in cannot be called back; one that waits for a
     /// thread can.
     fn abort(&mut self) {
-        let mut work = self.files.work.lock().unwrap();
+        let mut work = lock(&self.files.work);
         while let Some(piece) = work.pieces.pop_front() {
             work.ended.push_back(Ended {
                 id: piece.id,
@@ -222,9 +259,7 @@ pub(crate) const CANCELLED: i32 = windows_sys::Win32::Foundation::ERROR_OPERATIO
 impl Drop for Pool {
     fn drop(&mut self) {
         // What is started is read to the end: its pages are given to it.
-        if let Ok(mut work) = self.files.work.lock() {
-            work.over = true;
-        }
+        lock(&self.files.work).over = true;
         self.files.some.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -249,16 +284,39 @@ fn read_at(file: &File, at: u64, into: &mut [u8]) -> io::Result<usize> {
 }
 
 #[cfg(all(unix, not(miri)))]
-use crate::os::open;
+use crate::os::{is_direct, open, through_cache};
 
 #[cfg(any(windows, miri))]
 fn open(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+#[cfg(any(windows, miri))]
+fn is_direct(_: &File) -> bool {
+    false
+}
+
+#[cfg(any(windows, miri))]
+fn through_cache(_: &File) {}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    /// Whether it is read past the cache.
+    impl Cache for Cell<bool> {
+        fn is_direct(&self) -> bool {
+            self.get()
+        }
+
+        fn through_cache(&self) {
+            self.set(false);
+        }
+    }
+
+    const EINVAL: i32 = if cfg!(windows) { 87 } else { 22 };
 
     /// Requirement: a read given in parts, or stopped by a signal, goes on from
     /// where it is, and ends with the file or with the error.
@@ -268,7 +326,7 @@ mod tests {
         for refused in [None, Some(2 * PAGE)] {
             let mut calls = 0;
             let mut into = vec![0; 5 * PAGE];
-            let got = fill(&mut into, |from, into| {
+            let got = fill(&mut into, &Cell::new(true), |from, into| {
                 calls += 1;
                 assert!(from.is_multiple_of(PAGE), "the disk refuses it");
                 if calls % 2 == 1 {
@@ -294,7 +352,43 @@ mod tests {
     #[test]
     fn a_read_ends_with_the_file() {
         let mut parts = [PAGE, 0].into_iter();
-        let got = fill(&mut [0; 2 * PAGE], |_, _| Ok(parts.next().unwrap()));
+        let got = fill(&mut [0; 2 * PAGE], &Cell::new(true), |_, _| {
+            Ok(parts.next().unwrap())
+        });
         assert_eq!(got.unwrap() as usize, PAGE);
+    }
+
+    /// Requirement: a part that ends inside a page is the end of the file only
+    /// past the cache: through it, as from a network, more may come.
+    #[test]
+    fn a_part_may_end_anywhere() {
+        for (direct, whole) in [(true, 100), (false, 350)] {
+            let mut parts = [100, 250, 0].into_iter();
+            let got = fill(&mut [0; PAGE], &Cell::new(direct), |_, _| {
+                Ok(parts.next().unwrap())
+            });
+            assert_eq!(got.unwrap(), whole);
+        }
+    }
+
+    /// Requirement: a read the file system refuses past the cache goes through
+    /// it; one it refuses there too is an error, and is not tried for ever.
+    #[test]
+    fn what_is_refused_past_the_cache_goes_through_it() {
+        for never in [false, true] {
+            let direct = Cell::new(true);
+            let got = fill(&mut [0; PAGE], &direct, |_, into| {
+                if direct.get() || never {
+                    return Err(io::Error::from_raw_os_error(EINVAL));
+                }
+                Ok(into.len())
+            });
+            assert!(!direct.get());
+            if never {
+                assert_eq!(got.unwrap_err().raw_os_error(), Some(EINVAL));
+            } else {
+                assert_eq!(got.unwrap() as usize, PAGE);
+            }
+        }
     }
 }

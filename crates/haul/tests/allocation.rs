@@ -29,7 +29,7 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 /// Requirement: reads of all lengths, reranked, cancelled and collected, with
-/// blocks that are kept a while, allocate nothing.
+/// blocks that are kept a while and files that are closed, allocate nothing.
 #[test]
 fn reading_allocates_nothing() {
     const READS: usize = 200;
@@ -37,13 +37,10 @@ fn reading_allocates_nothing() {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("haul-allocation");
     std::fs::write(&path, vec![7; FILE]).unwrap();
     for window in [Window::Measured, Window::Fixed(1 << 20)] {
-        let hauler = Hauler::new(Config {
-            arena: 8 << 20,
-            queue: READS,
-            window,
-        })
-        .unwrap();
+        let config = Config::new().arena(8 << 20).queue(READS).window(window);
+        let hauler = Hauler::new(config).unwrap();
         let file = hauler.open(&path).unwrap();
+        let mut others: Vec<_> = (0..9).map(|_| hauler.open(&path).unwrap()).collect();
         let mut reads = Vec::with_capacity(READS);
         let mut tickets = Vec::with_capacity(READS);
         let mut kept: [Option<Block>; 4] = [const { None }; 4];
@@ -51,6 +48,11 @@ fn reading_allocates_nothing() {
         for round in 0..300 {
             if round == 20 {
                 before = ALLOCATIONS.load(Relaxed);
+            }
+            if round > 20
+                && let Some(other) = others.pop()
+            {
+                hauler.close_file(other).unwrap();
             }
             reads.clear();
             tickets.clear();
@@ -73,8 +75,9 @@ fn reading_allocates_nothing() {
                 }
             }));
             hauler.submit(&reads, &mut tickets).unwrap();
-            hauler.rerank(&[(tickets[READS - 1], Rank::default())]);
-            hauler.cancel(&tickets[READS / 2..READS / 2 + 20]);
+            let last = (tickets[READS - 1], Rank::default());
+            hauler.rerank(&[last]).unwrap();
+            hauler.cancel(&tickets[READS / 2..READS / 2 + 20]).unwrap();
             for i in 0..READS {
                 kept[i % 4] = hauler.next().unwrap().data.ok();
             }

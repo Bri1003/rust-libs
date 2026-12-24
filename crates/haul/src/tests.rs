@@ -2,6 +2,7 @@
 //! one thread: a seed that fails fails again the same way.
 
 mod disk;
+mod stops;
 mod store;
 
 use std::collections::HashMap;
@@ -12,9 +13,9 @@ use crate::block::Block;
 use crate::engine::{Core, Engine};
 use crate::error::Error;
 use crate::fake::{ABORTED, BROKEN, Call, World, byte, disk, places};
-use crate::hauler::{Config, Done, FileId, Read, Refused, Window};
+use crate::hauler::{Config, Done, FileId, Read, Refused, Ticket, Window};
 use crate::memory::Memory;
-use crate::plan::{Limits, PAGE, Piece, Rank, Ticket};
+use crate::plan::{Limits, PAGE, Piece, Rank};
 use crate::rng::{Rng, Seed};
 use crate::store::Store;
 
@@ -58,7 +59,7 @@ impl Rig {
 
     fn open(&self, bytes: u64) -> FileId {
         let path = bytes.to_string();
-        FileId(self.core.open(Path::new(&path)).unwrap())
+        self.core.open(Path::new(&path)).unwrap()
     }
 
     fn submit(&self, reads: &[Read]) -> Vec<Ticket> {
@@ -112,7 +113,7 @@ fn is_right(read: &Read, block: &Block) {
     assert_eq!(block.offset() % PAGE, (read.at % PAGE as u64) as usize);
     for at in places(read.at, read.len.into()) {
         let there = block[(at - read.at) as usize];
-        assert_eq!(there, byte(read.file.0, at), "{at} of {read:?}");
+        assert_eq!(there, byte(read.file.number, at), "{at} of {read:?}");
     }
 }
 
@@ -124,6 +125,7 @@ struct Program {
     rig: Rig,
     rng: Rng,
     files: Vec<(FileId, u64)>,
+    closed_files: Vec<(FileId, u64)>,
     longest: u32,
     /// Reads without an outcome, and whether they were cancelled.
     open: HashMap<u64, (Read, Ticket, bool)>,
@@ -164,6 +166,7 @@ impl Program {
         });
         Self {
             files: files.collect(),
+            closed_files: Vec::new(),
             longest: rig.store.longest(),
             rig,
             rng,
@@ -251,13 +254,37 @@ impl Program {
             }
         }
         let tickets: Vec<Ticket> = some.into_iter().map(|(_, ticket)| ticket).collect();
-        self.rig.core.cancel(&tickets);
+        self.rig.core.cancel(&tickets).unwrap();
+    }
+
+    /// Closes a file, with whatever is asked of it, and opens another.
+    fn change_file(&mut self) {
+        let one = self.rng.below(self.files.len() as u64) as usize;
+        let (file, bytes) = self.files[one];
+        assert_eq!(self.rig.core.close_file(file), Ok(()));
+        assert_eq!(self.rig.core.close_file(file), Err(Refused::FileClosed));
+        let mut tickets = Vec::new();
+        let late = self.rig.core.submit(&[read(file, 0, 1, 0)], &mut tickets);
+        let refused = if self.closed {
+            Refused::Closed
+        } else {
+            Refused::FileClosed
+        };
+        assert_eq!((late, tickets.len()), (Err(refused), 0));
+        self.closed_files.push((file, bytes));
+        let bytes = self.rng.below(300 * PAGE as u64);
+        self.files[one] = (self.rig.open(bytes), bytes);
+        assert!(
+            self.closed_files
+                .iter()
+                .all(|(file, _)| *file != self.files[one].0)
+        );
     }
 
     fn rerank(&mut self) {
         let some = self.some_tickets();
         let changes: Vec<_> = some.into_iter().map(|(_, t)| (t, self.rank())).collect();
-        self.rig.core.rerank(&changes);
+        self.rig.core.rerank(&changes).unwrap();
     }
 
     /// One outcome for each read, and the right one.
@@ -271,7 +298,8 @@ impl Program {
                 tag,
                 data.as_ref().map(|b| b.offset() as u32).map_err(|e| *e),
             ));
-            let bytes = self.files.iter().find(|f| f.0 == read.file).unwrap().1;
+            let mut files = self.files.iter().chain(&self.closed_files);
+            let bytes = files.find(|f| f.0 == read.file).unwrap().1;
             let there = bytes.saturating_sub(read.at).min(read.len.into()) as u32;
             let first = read.at / PAGE as u64;
             let last = read.at.saturating_add(u64::from(read.len.max(1)) - 1) / PAGE as u64;
@@ -279,9 +307,17 @@ impl Program {
             // A read that went wrong, of pages this one was of.
             let wronged = |world: &World| {
                 world.wronged.iter().any(|piece| {
-                    piece.file == read.file.0
+                    piece.file == read.file.number
                         && piece.at < (last + 1) * PAGE as u64
                         && piece.at + u64::from(piece.len) > first * PAGE as u64
+                })
+            };
+            // The same, of no others but it.
+            let wronged_alone = |world: &World| {
+                world.wronged.iter().any(|piece| {
+                    piece.file == read.file.number
+                        && piece.at >= first * PAGE as u64
+                        && piece.at + u64::from(piece.len) <= (last + 1) * PAGE as u64
                 })
             };
             match data {
@@ -291,6 +327,7 @@ impl Program {
                     self.blocks.push((read, block));
                 }
                 Err(Error::Cancelled) => assert!(cancelled || self.closed),
+                Err(Error::Broken) => unreachable!("the thread is this one"),
                 Err(Error::TooLong) => assert!(too_long && read.at < 1 << 51),
                 Err(Error::Short { got }) => {
                     // Even no bytes are not there, past the end of a file.
@@ -300,9 +337,10 @@ impl Program {
                 }
                 Err(Error::Os(code)) => {
                     assert!(code == BROKEN || code == ABORTED && self.closed);
-                    // What was near it may have been in the same read.
                     let world = self.rig.world();
-                    assert!(code == ABORTED || !world.wronged.is_empty());
+                    // At the end nothing is read again.
+                    let alone = wronged_alone(&world) || self.closed && wronged(&world);
+                    assert!(code == ABORTED || alone);
                 }
             }
         }
@@ -320,6 +358,9 @@ impl Program {
     }
 
     fn step(&mut self) {
+        if self.rng.one_in(40) {
+            self.change_file();
+        }
         match self.rng.below(12) {
             0..=2 => self.submit(),
             3 => self.cancel(),
@@ -354,6 +395,11 @@ impl Program {
             self.rig.engine.turn();
             self.blocks.clear();
             assert_eq!(self.rig.unused(), self.rig.store.len());
+            let stats = self.rig.core.stats();
+            assert_eq!((stats.wanted, stats.late), (0, 0));
+            // Those closed are, and only those.
+            let open = self.rig.world().files.iter().flatten().count();
+            assert_eq!((open, stats.files), (self.files.len(), open));
         }
         self.closed = true;
         self.rig.core.close(true);
@@ -501,7 +547,7 @@ fn what_is_cancelled_on_the_disk_keeps_its_memory() {
     let tickets = rig.submit(&far(file, 14, 4 * PAGE as u32, 0));
     rig.run();
     assert_eq!((rig.world().flying(), rig.unused()), (14, 8 * PAGE));
-    rig.core.cancel(&tickets);
+    rig.core.cancel(&tickets).unwrap();
     let done = rig.collect();
     assert_eq!(done.len(), 14);
     assert!(done.iter().all(|d| matches!(d.data, Err(Error::Cancelled))));
@@ -543,7 +589,7 @@ fn none_of_the_cancelled_is_started() {
     let mut rig = Rig::new(World::new(1), 256, 4000, Window::Fixed(1 << 20));
     let file = rig.open(1 << 50);
     let tickets = rig.submit(&far(file, count, 100, 0));
-    rig.core.cancel(&tickets);
+    rig.core.cancel(&tickets).unwrap();
     rig.run();
     assert_eq!(rig.world().started, []);
     assert_eq!(rig.collect().len(), count as usize);
@@ -580,7 +626,7 @@ fn a_place_is_taken_until_the_outcome_is_collected() {
     let rig = Rig::new(World::new(1), 64, 3, Window::Measured);
     let file = rig.open(1 << 50);
     let tickets = rig.submit(&far(file, 3, 100, 0));
-    rig.core.cancel(&tickets);
+    rig.core.cancel(&tickets).unwrap();
     let one = far(file, 1, 100, 9);
     let mut tickets = Vec::new();
     assert_eq!(rig.core.submit(&one, &mut tickets), Err(Refused::Full));

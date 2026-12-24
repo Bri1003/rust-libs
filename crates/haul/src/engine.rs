@@ -5,10 +5,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::block::Block;
+use crate::error::Error;
 use crate::gauge::Gauge;
-use crate::hauler::{Config, Done, Read, Refused, Stats, Window};
+use crate::hauler::{Config, Done, FileId, Read, Refused, Stats, Ticket, Window};
+use crate::locks::lock;
 use crate::outbox::Outbox;
-use crate::plan::{Ask, Event, FILES, PAGE, Piece, Plan, Rank, Stop, Ticket};
+use crate::plan::{Ask, Event, FILES, PAGE, Piece, Plan, Rank, Share, Stop};
 use crate::store::Store;
 use crate::sync::{Arc, AtomicUsize, Mutex, MutexGuard, Ordering::Relaxed};
 use crate::system::{Door, Ended, System};
@@ -20,8 +22,15 @@ const BATCH: usize = 32;
 /// Reads that have ended told at a time.
 const ENDED: usize = 64;
 
+/// Nanoseconds for which nothing may be read for the sake of the place kept for a
+/// long read. A program that is done with its blocks in a few frames has let them
+/// go by then; one that keeps them until it has others never would.
+const STALL: u64 = 250_000_000;
+
 /// What the thread that reads and the others share.
 pub(crate) struct Core {
+    /// In its files and tickets: no other hauler of the process has it.
+    id: u32,
     desk: Mutex<Desk>,
     outbox: Outbox<Done>,
     store: Arc<Store>,
@@ -30,6 +39,7 @@ pub(crate) struct Core {
     /// Reads taken in whose outcome is not collected: no more than `queue`, so
     /// neither the plan nor the outbox ever needs more room.
     pending: AtomicUsize,
+    /// Those that are open.
     files: AtomicUsize,
 }
 
@@ -55,7 +65,7 @@ struct Seen {
 
 impl Core {
     fn desk(&self) -> MutexGuard<'_, Desk> {
-        self.desk.lock().unwrap()
+        lock(&self.desk)
     }
 
     /// Lets the desk go after a change the thread that reads has to see.
@@ -81,28 +91,48 @@ impl Core {
         Some(Done { tag, data })
     }
 
-    pub(crate) fn open(&self, path: &Path) -> io::Result<u32> {
-        let file = self.door.open(path)?;
-        assert!(file < FILES, "no system has so many files open");
-        // From here on reads may name it.
-        self.files.fetch_max(file as usize + 1, Relaxed);
-        Ok(file)
+    pub(crate) fn open(&self, path: &Path) -> io::Result<FileId> {
+        let number = self.door.open(path)?;
+        assert!(number < FILES, "no system has so many files open");
+        self.files.fetch_add(1, Relaxed);
+        Ok(FileId {
+            hauler: self.id,
+            number,
+            turn: self.desk().plan.open(number),
+        })
+    }
+
+    pub(crate) fn close_file(&self, file: FileId) -> Result<(), Refused> {
+        self.own([file.hauler])?;
+        let mut desk = self.desk();
+        if !desk.plan.is_open(file.number, file.turn) {
+            return Err(Refused::FileClosed);
+        }
+        desk.plan.shut(file.number);
+        self.call(desk);
+        Ok(())
     }
 
     /// Closes the files, once the thread that reads is gone: a block that is
     /// still out keeps the memory, not them.
-    pub(crate) fn shut(&self) {
-        self.door.shut();
+    pub(crate) fn close_files(&self) {
+        self.door.close_all();
+    }
+
+    fn own(&self, haulers: impl IntoIterator<Item = u32>) -> Result<(), Refused> {
+        let own = haulers.into_iter().all(|id| id == self.id);
+        own.then_some(()).ok_or(Refused::Foreign)
     }
 
     pub(crate) fn submit(&self, reads: &[Read], tickets: &mut Vec<Ticket>) -> Result<(), Refused> {
-        let files = self.files.load(Relaxed);
-        for read in reads {
-            assert!((read.file.0 as usize) < files, "a file of another hauler");
-        }
+        self.own(reads.iter().map(|read| read.file.hauler))?;
         let mut desk = self.desk();
         if desk.closed {
             return Err(Refused::Closed);
+        }
+        let is_open = |read: &Read| desk.plan.is_open(read.file.number, read.file.turn);
+        if !reads.iter().all(is_open) {
+            return Err(Refused::FileClosed);
         }
         // Without the desk it only goes down.
         if reads.len() > self.queue - self.pending.load(Relaxed) {
@@ -112,41 +142,49 @@ impl Core {
         tickets.reserve(reads.len());
         for read in reads {
             let ask = Ask {
-                file: read.file.0,
+                file: read.file.number,
                 at: read.at,
                 len: read.len,
                 rank: read.rank,
                 tag: read.tag,
             };
-            tickets.push(desk.plan.add(&ask, |event| {
+            let request = desk.plan.add(&ask, |event| {
                 if let Some(done) = self.outcome(event) {
                     self.outbox.putting().put(done);
                 }
-            }));
+            });
+            tickets.push(Ticket {
+                hauler: self.id,
+                request,
+            });
         }
         self.call(desk);
         Ok(())
     }
 
-    pub(crate) fn rerank(&self, changes: &[(Ticket, Rank)]) {
+    pub(crate) fn rerank(&self, changes: &[(Ticket, Rank)]) -> Result<(), Refused> {
+        self.own(changes.iter().map(|(ticket, _)| ticket.hauler))?;
         let mut desk = self.desk();
         for (ticket, rank) in changes {
-            desk.plan.rerank(*ticket, *rank);
+            desk.plan.rerank(ticket.request, *rank);
         }
         self.call(desk);
+        Ok(())
     }
 
-    pub(crate) fn cancel(&self, tickets: &[Ticket]) {
+    pub(crate) fn cancel(&self, tickets: &[Ticket]) -> Result<(), Refused> {
+        self.own(tickets.iter().map(|ticket| ticket.hauler))?;
         let mut desk = self.desk();
         let mut outbox = self.outbox.putting();
         for ticket in tickets {
-            desk.plan.cancel(*ticket, |event| {
+            desk.plan.cancel(ticket.request, |event| {
                 if let Some(done) = self.outcome(event) {
                     outbox.put(done);
                 }
             });
         }
         self.call(desk);
+        Ok(())
     }
 
     /// Takes no more reads, and drops those that wait; if `abort`, those on the
@@ -156,7 +194,7 @@ impl Core {
         desk.closed = true;
         desk.abort |= abort;
         let mut outbox = self.outbox.putting();
-        desk.plan.clear(|event| {
+        desk.plan.clear(abort, |event| {
             if let Some(done) = self.outcome(event) {
                 outbox.put(done);
             }
@@ -196,7 +234,9 @@ impl Core {
             queued: plan.queued(),
             flying: plan.pieces(),
             flying_bytes: plan.flying(),
+            late: plan.late(),
             free,
+            wanted: plan.wants() as usize * PAGE,
             window: seen.window,
             bandwidth: seen.bandwidth,
             latency: Duration::from_nanos(seen.latency),
@@ -206,6 +246,7 @@ impl Core {
             failed: totals.failed,
             reads: totals.reads,
             bytes: totals.bytes,
+            files: self.files.load(Relaxed),
             starting: Duration::from_nanos(seen.starting),
         }
     }
@@ -220,6 +261,8 @@ pub(crate) struct Engine {
     window: usize,
     /// Nanoseconds in the calls that start reads.
     starting: u64,
+    /// Since when nothing is read but for a place that is kept.
+    stalled: Option<u64>,
     /// Those started at a turn, those ended before it and their outcomes: with
     /// room for all from the start.
     batch: Vec<Piece>,
@@ -234,6 +277,7 @@ impl Engine {
         door: std::sync::Arc<dyn Door>,
         system: Box<dyn System>,
     ) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let limits = system.limits();
         let plan = Plan::new(config.queue, store.longest(), limits);
         let (gauge, window) = match config.window {
@@ -244,6 +288,7 @@ impl Engine {
             }
         };
         let core = Core {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             desk: Mutex::new(Desk {
                 plan,
                 asleep: false,
@@ -264,6 +309,7 @@ impl Engine {
             gauge,
             window,
             starting: 0,
+            stalled: None,
             batch: Vec::with_capacity(BATCH),
             ended: Vec::with_capacity(ENDED),
             done: Vec::with_capacity(config.queue),
@@ -292,22 +338,28 @@ impl Engine {
             desk.plan
                 .end(id, got, |event| self.done.extend(core.outcome(event)));
         }
-        let before = desk.plan.pieces();
-        let window = self.gauge.as_ref().map_or(self.window, Gauge::window);
+        if let Some(gauge) = &mut self.gauge {
+            gauge.turn(now);
+        }
+        let share = self.gauge.as_ref();
+        let share = share.map_or(Share::of(self.window), Gauge::share);
+        core.store.pages().look_again();
         let stop = loop {
             if self.batch.len() == BATCH {
                 break None;
             }
-            let take = |pages, urgent| core.store.pages().take(pages, urgent);
-            match desk.plan.next(window, take) {
-                Ok(piece) => self.batch.push(piece),
+            match desk.plan.next(share, &*core.store) {
+                Ok(piece) => {
+                    if let Some(gauge) = &mut self.gauge {
+                        gauge.started(now, piece.id, piece.len, desk.plan.flying());
+                    }
+                    self.batch.push(piece);
+                }
                 Err(stop) => break Some(stop),
             }
         };
         if let Some(gauge) = &mut self.gauge {
-            let id = self.batch.first().map_or(0, |piece| piece.id);
-            let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));
-            gauge.started(now, id, self.batch.len(), before, held);
+            gauge.held(matches!(stop, None | Some(Stop::Window | Stop::Depth)));
         }
         let gauge = self.gauge.as_ref();
         desk.seen = Seen {
@@ -316,6 +368,26 @@ impl Engine {
             latency: gauge.and_then(Gauge::latency).unwrap_or(0),
             starting: self.starting,
         };
+        let mut patience = match stop {
+            None => 0,
+            Some(_) => gauge.map_or(u64::MAX, |gauge| gauge.patience(now)),
+        };
+        let stalled = stop == Some(Stop::Memory)
+            && desk.plan.flying() == 0
+            && core.store.pages().keeps_place();
+        if stalled {
+            let now = self.system.now();
+            let since = *self.stalled.get_or_insert(now);
+            let left = STALL.saturating_sub(now - since);
+            if left == 0 {
+                core.store.pages().give_way();
+                self.stalled = None;
+            }
+            patience = patience.min(left);
+        } else {
+            self.stalled = None;
+        }
+        let mut gone = desk.plan.gone();
         let over = desk.closed && desk.plan.is_empty();
         let abort = std::mem::take(&mut desk.abort);
         // A call from here on is seen by the wait below.
@@ -325,6 +397,11 @@ impl Engine {
         if !self.done.is_empty() {
             let mut outbox = core.outbox.putting();
             self.done.drain(..).for_each(|done| outbox.put(done));
+        }
+        while let Some(file) = gone {
+            core.door.close(file);
+            core.files.fetch_sub(1, Relaxed);
+            gone = core.desk().plan.gone();
         }
         if over {
             return false;
@@ -340,15 +417,25 @@ impl Engine {
         if abort {
             self.system.abort();
         }
-        self.system.wait(&mut self.ended, stop.is_some());
+        self.system.wait(&mut self.ended, patience);
         true
     }
 }
 
 impl Drop for Engine {
     /// The program must not wait for outcomes that will not come, however the
-    /// thread ends.
+    /// thread ends: each read that has none has one here.
     fn drop(&mut self) {
-        self.core.outbox.finish();
+        let core = &*self.core;
+        let mut desk = core.desk();
+        desk.closed = true;
+        let mut outbox = core.outbox.putting();
+        self.done.drain(..).for_each(|done| outbox.put(done));
+        desk.plan.abandon(|tag| {
+            let data = Err(Error::Broken);
+            outbox.put(Done { tag, data });
+        });
+        drop((desk, outbox));
+        core.outbox.finish();
     }
 }

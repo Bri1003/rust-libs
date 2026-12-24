@@ -7,8 +7,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr;
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, INVALID_HANDLE_VALUE,
@@ -28,6 +28,7 @@ use windows_sys::Win32::System::WindowsProgramming::{
 
 use crate::hauler::{Make, Parts};
 use crate::plan::{Limits, PAGE, Piece};
+use crate::shelf::Shelf;
 use crate::store::Store;
 use crate::system::{Door, Ended, System};
 
@@ -38,7 +39,7 @@ const DEPTH: u32 = 512;
 const TAKEN: usize = 64;
 
 pub(crate) struct Files {
-    files: RwLock<Vec<File>>,
+    files: Shelf<File>,
     port: OwnedHandle,
 }
 
@@ -47,6 +48,23 @@ fn open(path: &Path, flags: u32) -> io::Result<File> {
         .read(true)
         .custom_flags(FILE_FLAG_OVERLAPPED | flags)
         .open(path)
+}
+
+/// What `open` gives with the flag to go past the cache, or without where that
+/// is refused: some disks of a network cannot do it.
+fn past_cache<T>(mut open: impl FnMut(u32) -> io::Result<T>) -> io::Result<T> {
+    match open(FILE_FLAG_NO_BUFFERING) {
+        Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => open(0),
+        other => other,
+    }
+}
+
+/// Calls until it is done: what the system has no memory for now it may have
+/// in a while.
+fn insist(mut call: impl FnMut() -> bool) {
+    while !call() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 impl Files {
@@ -59,7 +77,7 @@ impl Files {
             }
             OwnedHandle::from_raw_handle(port)
         };
-        let files = RwLock::default();
+        let files = Shelf::default();
         Ok(Arc::new(Self { files, port }))
     }
 
@@ -76,33 +94,28 @@ impl Files {
                 return Err(io::Error::last_os_error());
             }
         }
-        let mut files = self.files.write().unwrap();
-        files.push(file);
-        Ok(files.len() as u32 - 1)
+        Ok(self.files.put(file))
     }
 }
 
 impl Door for Files {
     fn open(&self, path: &Path) -> io::Result<u32> {
-        self.add(match open(path, FILE_FLAG_NO_BUFFERING) {
-            // Some disks of a network cannot do without the cache.
-            Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
-                open(path, 0)
-            }
-            other => other,
-        }?)
+        self.add(past_cache(|flags| open(path, flags))?)
+    }
+
+    fn close(&self, file: u32) {
+        self.files.close(file);
+    }
+
+    fn close_all(&self) {
+        self.files.close_all();
     }
 
     fn wake(&self) {
-        // SAFETY: the port is open, and nothing names any memory. It fails only
-        // when the system has no memory for it.
-        let sent =
-            unsafe { PostQueuedCompletionStatus(self.port.as_raw_handle(), 0, 0, ptr::null_mut()) };
-        assert_ne!(sent, 0, "{}", io::Error::last_os_error());
-    }
-
-    fn shut(&self) {
-        self.files.write().unwrap().clear();
+        let port = self.port.as_raw_handle();
+        // SAFETY: the port is open, and nothing names any memory: it fails only
+        // when the system has none for it.
+        insist(|| unsafe { PostQueuedCompletionStatus(port, 0, 0, ptr::null_mut()) } != 0);
     }
 
     fn name(&self) -> &'static str {
@@ -152,8 +165,14 @@ impl Port {
     }
 
     /// Adds to `ended` what the port has to tell, as far as there is room; waits
-    /// for something if `block`.
-    fn take(&mut self, ended: &mut Vec<Ended>, block: bool) {
+    /// for something so many nanoseconds.
+    fn take(&mut self, ended: &mut Vec<Ended>, most: u64) {
+        let millis = if most == u64::MAX {
+            INFINITE
+        } else {
+            // Less than one is one, not none.
+            most.div_ceil(1_000_000).min(u64::from(INFINITE - 1)) as u32
+        };
         let mut entries = [OVERLAPPED_ENTRY::default(); TAKEN];
         let room = (ended.capacity() - ended.len()).min(TAKEN);
         let mut count = 0;
@@ -164,13 +183,14 @@ impl Port {
                 entries.as_mut_ptr(),
                 room as u32,
                 &raw mut count,
-                if block { INFINITE } else { 0 },
+                millis,
                 0,
             )
         };
-        // Without waiting there may be nothing; with it, only a port that is
-        // broken gives none.
-        assert!(some != 0 || !block, "{}", io::Error::last_os_error());
+        // In some time nothing may happen; for ever, only a port that is broken
+        // gives nothing.
+        let broken = some == 0 && millis == INFINITE;
+        assert!(!broken, "{}", io::Error::last_os_error());
         for entry in &entries[..if some == 0 { 0 } else { count as usize }] {
             let read = entry
                 .lpOverlapped
@@ -211,7 +231,7 @@ unsafe impl System for Port {
         if pieces.is_empty() {
             return;
         }
-        let files = self.files.files.read().unwrap();
+        let files = self.files.files.open();
         for piece in pieces {
             let read = self.reads[piece.id as usize].get();
             let at = OVERLAPPED_0_0 {
@@ -229,7 +249,7 @@ unsafe impl System for Port {
                 };
                 let to = self.store.as_ptr().as_ptr();
                 ReadFile(
-                    files[piece.file as usize].as_raw_handle(),
+                    files.get(piece.file).as_raw_handle(),
                     to.add(piece.page as usize * PAGE),
                     piece.len,
                     ptr::null_mut(),
@@ -252,16 +272,16 @@ unsafe impl System for Port {
         }
     }
 
-    fn wait(&mut self, ended: &mut Vec<Ended>, block: bool) {
+    fn wait(&mut self, ended: &mut Vec<Ended>, most: u64) {
         let room = ended.capacity() - ended.len();
         ended.extend(self.over.drain(..room.min(self.over.len())));
         if ended.len() < ended.capacity() {
-            self.take(ended, block && ended.is_empty());
+            self.take(ended, if ended.is_empty() { most } else { 0 });
         }
     }
 
     fn abort(&mut self) {
-        for file in &*self.files.files.read().unwrap() {
+        for file in self.files.files.open().iter() {
             // SAFETY: an open handle; without a read, all those of the file. If
             // there are none it fails, and nothing is to be done.
             unsafe { CancelIoEx(file.as_raw_handle(), ptr::null()) };
@@ -281,7 +301,7 @@ impl Drop for Port {
         }
         let mut ended = Vec::with_capacity(TAKEN);
         while self.out > 0 {
-            self.take(&mut ended, true);
+            self.take(&mut ended, u64::MAX);
             ended.clear();
         }
         std::mem::forget(or_abort);
@@ -292,16 +312,20 @@ impl Drop for Port {
 mod tests {
     use std::io::Write;
 
+    use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 
     use super::*;
     use crate::memory::Memory;
 
+    static PIPES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
     /// Both ends of a pipe: of the files a test can make, the one whose reads
     /// are over at once, if there is something in it.
     fn pipe() -> (File, File) {
-        let name = format!(r"\\.\pipe\haul-test-{}", std::process::id());
+        let one = PIPES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(r"\\.\pipe\haul-test-{}-{one}", std::process::id());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let (ends, room) = (1, 1 << 16);
         // SAFETY: the name ends with a zero, and the pipe is of nobody else.
@@ -321,6 +345,83 @@ mod tests {
             File::from_raw_handle(pipe)
         };
         (into, open(name.as_ref(), 0).unwrap())
+    }
+
+    /// A port with a read that nothing will end but a call back, and the other end
+    /// of its pipe.
+    fn pending() -> (File, Port) {
+        let files = Files::new().unwrap();
+        let (into, out) = pipe();
+        let file = files.add(out).unwrap();
+        let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
+        let mut port = Port::new(files, store);
+        let piece = Piece {
+            id: 0,
+            file,
+            at: 0,
+            len: PAGE as u32,
+            page: 0,
+        };
+        // SAFETY: the page is in the memory, and nobody else has it.
+        unsafe { port.start(&[piece]) };
+        assert_eq!((port.out, port.over.len()), (1, 0));
+        (into, port)
+    }
+
+    /// Requirement: what is called back ends, though the system would not have
+    /// ended it; and until then a wait ends when it said.
+    #[test]
+    fn a_read_called_back_ends() {
+        let (_into, mut port) = pending();
+        let mut ended = Vec::with_capacity(1);
+        port.wait(&mut ended, 0);
+        port.wait(&mut ended, 20_000_000);
+        assert!(ended.is_empty());
+        port.abort();
+        port.wait(&mut ended, 60_000_000_000);
+        let got = Err(ERROR_OPERATION_ABORTED as i32);
+        assert_eq!(ended, [Ended { id: 0, got }]);
+    }
+
+    /// Requirement: the drop of the port calls back the reads it waits for.
+    #[test]
+    fn a_drop_does_not_wait_for_who_never_ends() {
+        let (tells, over) = std::sync::mpsc::channel();
+        let (gives, into) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (into, port) = pending();
+            gives.send(into).unwrap();
+            drop(port);
+            tells.send(()).unwrap();
+        });
+        // Were it gone, the read would end.
+        let _into = into.recv().unwrap();
+        assert!(over.recv_timeout(Duration::from_secs(60)).is_ok());
+    }
+
+    /// Requirement: a file that cannot be read past the cache is read through it,
+    /// and any other error is told.
+    #[test]
+    fn where_the_cache_is_needed_it_is_used() {
+        for (code, whole) in [(ERROR_INVALID_PARAMETER, Ok(0)), (5, Err(Some(5)))] {
+            let got = past_cache(|flags| match flags {
+                0 => Ok(flags),
+                _ => Err(io::Error::from_raw_os_error(code as i32)),
+            });
+            assert_eq!(got.map_err(|error| error.raw_os_error()), whole);
+        }
+        assert_eq!(past_cache(Ok).unwrap(), FILE_FLAG_NO_BUFFERING);
+    }
+
+    /// Requirement: a call the system has no memory for is made again.
+    #[test]
+    fn a_call_is_not_lost() {
+        let mut left = 3;
+        insist(|| {
+            left -= 1;
+            left == 0
+        });
+        assert_eq!(left, 0);
     }
 
     /// Requirement: reads that are over within their own call, with their bytes
@@ -354,7 +455,7 @@ mod tests {
         let mut got = [None; 4];
         for _ in 0..4 {
             let mut ended = Vec::with_capacity(1);
-            port.wait(&mut ended, true);
+            port.wait(&mut ended, u64::MAX);
             let ended = ended[0];
             assert_eq!(got[ended.id as usize].replace(ended.got), None);
         }

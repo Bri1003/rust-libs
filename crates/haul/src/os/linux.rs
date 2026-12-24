@@ -5,14 +5,15 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use io_uring::types::{CancelBuilder, Fd};
+use io_uring::types::{CancelBuilder, Fd, SubmitArgs, Timespec};
 use io_uring::{IoUring, Probe, opcode, squeue};
 
 use crate::hauler::{Make, Parts};
 use crate::plan::{Limits, PAGE, Piece};
+use crate::shelf::Shelf;
 use crate::store::Store;
 use crate::system::{Door, Ended, System};
 
@@ -28,17 +29,22 @@ const BELL: u64 = u64::MAX;
 const ABORT: u64 = u64::MAX - 1;
 
 pub(crate) struct Files {
-    files: RwLock<Vec<File>>,
+    files: Shelf<File>,
     /// Counts the calls the thread that reads has not seen.
     bell: OwnedFd,
 }
 
 impl Door for Files {
     fn open(&self, path: &Path) -> io::Result<u32> {
-        let file = super::open(path)?;
-        let mut files = self.files.write().unwrap();
-        files.push(file);
-        Ok(files.len() as u32 - 1)
+        super::open(path).map(|file| self.files.put(file))
+    }
+
+    fn close(&self, file: u32) {
+        self.files.close(file);
+    }
+
+    fn close_all(&self) {
+        self.files.close_all();
     }
 
     fn wake(&self) {
@@ -46,10 +52,6 @@ impl Door for Files {
         // SAFETY: eight bytes, as an event wants. It fails only when the count
         // is at its end, and then it wakes all the same.
         unsafe { libc::write(self.bell.as_raw_fd(), (&raw const one).cast(), 8) };
-    }
-
-    fn shut(&self) {
-        self.files.write().unwrap().clear();
     }
 
     fn name(&self) -> &'static str {
@@ -63,6 +65,8 @@ struct Flight {
     fd: Fd,
     /// Bytes that are there already: the system may give a read in parts.
     got: u32,
+    /// The file system refused it past the cache.
+    refused: bool,
 }
 
 struct Ring {
@@ -83,22 +87,11 @@ struct Ring {
 /// The ring, where the system has it and lets it be used: in many containers,
 /// and on machines set so, it does not.
 pub(super) fn system() -> io::Result<Parts> {
-    // What one thread asks for and waits for costs less, since Linux 6.1; the
-    // thread is the one that enables it.
-    let entries = 2 * DEPTH;
-    let ring = IoUring::builder()
-        .setup_single_issuer()
-        .setup_defer_taskrun()
-        .setup_taskrun_flag()
-        .setup_r_disabled()
-        .build(entries);
-    let (ring, disabled) = match ring {
-        Ok(ring) => (ring, true),
-        Err(_) => (IoUring::new(entries)?, false),
-    };
+    let (ring, disabled) = ring()?;
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
-    if !probe.is_supported(opcode::Read::CODE) {
+    // Without the second a wait would not end when it is to.
+    if !probe.is_supported(opcode::Read::CODE) || !ring.params().is_feature_ext_arg() {
         return Err(io::ErrorKind::Unsupported.into());
     }
     // SAFETY: the call makes a new file, which is of nobody else.
@@ -110,7 +103,7 @@ pub(super) fn system() -> io::Result<Parts> {
         OwnedFd::from_raw_fd(bell)
     };
     let files = Arc::new(Files {
-        files: RwLock::default(),
+        files: Shelf::default(),
         bell,
     });
     let door = files.clone();
@@ -121,6 +114,23 @@ pub(super) fn system() -> io::Result<Parts> {
         Ok(Box::new(Ring::new(ring, files, store.clone())))
     });
     Ok((door, make))
+}
+
+/// A ring, and whether the thread that is to use it has to enable it.
+fn ring() -> io::Result<(IoUring, bool)> {
+    // What one thread asks for and waits for costs less, since Linux 6.1; the
+    // thread is the one that enables it.
+    let entries = 2 * DEPTH;
+    let ring = IoUring::builder()
+        .setup_single_issuer()
+        .setup_defer_taskrun()
+        .setup_taskrun_flag()
+        .setup_r_disabled()
+        .build(entries);
+    match ring {
+        Ok(ring) => Ok((ring, true)),
+        Err(_) => Ok((IoUring::new(entries)?, false)),
+    }
 }
 
 impl Ring {
@@ -159,7 +169,7 @@ impl Ring {
     }
 
     /// Asks for what is not there yet of a piece.
-    fn read(&mut self, Flight { piece, fd, got }: Flight) {
+    fn read(&mut self, Flight { piece, fd, got, .. }: Flight) {
         let at = piece.page as usize * PAGE + got as usize;
         let len = piece.len - got;
         let to = self.store.as_ptr().as_ptr().wrapping_add(at);
@@ -175,10 +185,19 @@ impl Ring {
         self.push(&entry.user_data(piece.id.into()));
     }
 
-    /// Starts what was put in the ring, and waits for `count` things to end.
-    fn enter(&mut self, count: usize) {
-        if let Err(error) = self.ring.submit_and_wait(count) {
+    /// Starts what was put in the ring, and waits for something to end, for so
+    /// many nanoseconds.
+    fn enter(&mut self, most: u64) {
+        let entered = if most == 0 || most == u64::MAX {
+            self.ring.submit_and_wait((most > 0).into())
+        } else {
+            let most = Timespec::from(Duration::from_nanos(most));
+            let args = SubmitArgs::new().timespec(&most);
+            self.ring.submitter().submit_with_args(1, &args)
+        };
+        if let Err(error) = entered {
             match error.raw_os_error() {
+                Some(libc::ETIME) => {}
                 // A signal, or the system out of memory for now: whoever called
                 // looks at what has ended and comes back.
                 Some(libc::EINTR | libc::EAGAIN | libc::EBUSY | libc::ENOMEM) => {
@@ -217,6 +236,12 @@ impl Ring {
                         self.again(flight);
                         continue;
                     }
+                    if -error == libc::EINVAL && !flight.refused && !self.aborted {
+                        super::through_cache(&flight.fd.0);
+                        flight.refused = true;
+                        self.again(flight);
+                        continue;
+                    }
                     Err(-error)
                 }
                 more => {
@@ -224,7 +249,11 @@ impl Ring {
                     // Less than asked, and not where only the end of the file
                     // can be: there may be more.
                     let whole = (flight.got as usize).is_multiple_of(PAGE);
-                    if more > 0 && flight.got < flight.piece.len && whole && !self.aborted {
+                    if more > 0
+                        && flight.got < flight.piece.len
+                        && !self.aborted
+                        && (whole || !super::is_direct(&flight.fd.0))
+                    {
                         self.again(flight);
                         continue;
                     }
@@ -257,17 +286,19 @@ unsafe impl System for Ring {
 
     unsafe fn start(&mut self, pieces: &[Piece]) {
         for piece in pieces {
-            let fd = Fd(self.files.files.read().unwrap()[piece.file as usize].as_raw_fd());
+            let fd = Fd(self.files.files.open().get(piece.file).as_raw_fd());
             self.out += 1;
             self.again(Flight {
                 piece: *piece,
                 fd,
                 got: 0,
+                refused: false,
             });
         }
     }
 
-    fn wait(&mut self, ended: &mut Vec<Ended>, block: bool) {
+    fn wait(&mut self, ended: &mut Vec<Ended>, most: u64) {
+        let from = self.now();
         loop {
             if !self.armed {
                 let bell = Fd(self.files.bell.as_raw_fd());
@@ -275,9 +306,14 @@ unsafe impl System for Ring {
                 self.push(&look.user_data(BELL));
                 self.armed = true;
             }
-            self.enter(block.into());
+            let passed = if most == u64::MAX {
+                0
+            } else {
+                self.now() - from
+            };
+            self.enter(most.saturating_sub(passed));
             let called = self.reap(ended);
-            if called || !ended.is_empty() || !block {
+            if called || !ended.is_empty() || passed >= most {
                 return;
             }
         }
@@ -305,10 +341,119 @@ impl Drop for Ring {
         }
         let mut ended = Vec::with_capacity(DEPTH as usize);
         while self.out > 0 {
-            self.enter(1);
+            self.enter(u64::MAX);
             self.reap(&mut ended);
             ended.clear();
         }
         std::mem::forget(or_abort);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{PipeReader, PipeWriter, Write};
+    use std::os::fd::OwnedFd;
+
+    use super::*;
+    use crate::memory::Memory;
+
+    /// The reads of a pipe end only when something is written, and give what is
+    /// there. None where the ring is forbidden.
+    fn pending() -> Option<(PipeWriter, Box<dyn System>)> {
+        let (out, into): (PipeReader, PipeWriter) = std::io::pipe().unwrap();
+        let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
+        let (ring, disabled) = ring().ok()?;
+        if disabled {
+            ring.submitter().register_enable_rings().unwrap();
+        }
+        // SAFETY: the call makes a new file, which is of nobody else.
+        let bell = unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK)) };
+        let files = Shelf::default();
+        let file = files.put(File::from(OwnedFd::from(out)));
+        let files = Arc::new(Files { files, bell });
+        let mut ring = Ring::new(ring, files, store);
+        let piece = Piece {
+            id: 0,
+            file,
+            at: 0,
+            len: PAGE as u32,
+            page: 0,
+        };
+        // SAFETY: the page is in the memory, and nobody else has it.
+        unsafe { ring.start(&[piece]) };
+        Some((into, Box::new(ring)))
+    }
+
+    const LONG: u64 = 60_000_000_000;
+
+    /// Requirement: the ring that costs less is used where there is one. Where
+    /// `HAUL_RING` is set there is.
+    #[test]
+    fn the_ring_is_the_one_there_should_be() {
+        let ring = ring();
+        if let Ok(known) = std::env::var("HAUL_RING") {
+            assert_eq!(known, if ring.unwrap().1 { "deferred" } else { "plain" });
+        }
+    }
+
+    /// Requirement: a read that comes in parts, wherever they end, is one read,
+    /// up to the end of what there is.
+    #[test]
+    fn a_read_in_parts_is_one_read() {
+        let Some((mut into, mut ring)) = pending() else {
+            return;
+        };
+        let mut ended = Vec::with_capacity(1);
+        for part in [100, 250] {
+            into.write_all(&vec![7; part]).unwrap();
+            ring.wait(&mut ended, 20_000_000);
+            assert!(ended.is_empty());
+        }
+        drop(into);
+        ring.wait(&mut ended, LONG);
+        assert_eq!(
+            ended,
+            [Ended {
+                id: 0,
+                got: Ok(350)
+            }]
+        );
+    }
+
+    /// Requirement: what is called back ends, though the system would not have
+    /// ended it.
+    #[test]
+    fn a_read_called_back_ends() {
+        let Some((_into, mut ring)) = pending() else {
+            return;
+        };
+        let mut ended = Vec::with_capacity(1);
+        ring.wait(&mut ended, 0);
+        assert!(ended.is_empty());
+        ring.abort();
+        // The bell is called back too, and may be heard before.
+        for _ in 0..2 {
+            if ended.is_empty() {
+                ring.wait(&mut ended, LONG);
+            }
+        }
+        let got = Err(libc::ECANCELED);
+        assert_eq!(ended, [Ended { id: 0, got }]);
+    }
+
+    /// Requirement: the drop of the ring calls back the reads it waits for.
+    #[test]
+    fn a_drop_does_not_wait_for_who_never_ends() {
+        let (tells, over) = std::sync::mpsc::channel();
+        let (gives, into) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (into, ring) = pending().unzip();
+            gives.send(into).unwrap();
+            drop(ring);
+            tells.send(()).unwrap();
+        });
+        // Were it gone, the read would end.
+        let _into = into.recv().unwrap();
+        assert!(over.recv_timeout(Duration::from_secs(60)).is_ok());
     }
 }

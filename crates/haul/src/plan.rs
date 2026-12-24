@@ -8,11 +8,16 @@
 //! is a *load*, pages of one file in a row for a run of the arena. A load goes
 //! to the system as one *piece*, or, for a request longer than a piece, as
 //! several, each in its turn.
+//!
+//! The order is strict but for memory: requests are in classes by their length,
+//! and one there is no room for is passed by those of the shorter classes, that
+//! may find some. So that they do not take it all, for ever, [`Room`] keeps a
+//! place for the first that waits.
 
 #![forbid(unsafe_code)]
 
 use crate::error::Error;
-use crate::heap::{Heap, Key};
+use crate::heap::{CLASSES, Heaps, Key};
 use crate::index::{Index, NONE};
 
 /// Reads start at a multiple of this and are as long as one, on the disk and
@@ -25,6 +30,14 @@ const END: u64 = 1 << 52;
 /// Files a plan tells apart.
 pub(crate) const FILES: u32 = 1 << 24;
 
+/// Pages of the longest request of each class but the last: 16, 64 and 256 KiB.
+const CLASS: [u32; CLASSES - 1] = [4, 16, 64];
+
+/// How many windows the system reads before a piece that was there already is
+/// late: it does not count any more, or those that never end would take the
+/// window for themselves.
+const LATE: u64 = 4;
+
 /// One over the part of the depth, and of the arena, that only urgent reads
 /// may take.
 pub(crate) const RESERVE: u32 = 8;
@@ -32,17 +45,16 @@ pub(crate) const RESERVE: u32 = 8;
 /// Which reads go first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rank {
-    /// Goes before all that is not, does not wait for the window, and has
-    /// memory kept for it.
+    /// Goes before all that is not, has a window of its own, and memory kept
+    /// for it.
     pub urgent: bool,
     /// The lower goes first; of equals, the one that came first.
     pub order: u64,
 }
 
-/// A read asked for, to change it or cancel it. One whose outcome is out does
-/// nothing.
+/// A request, until its outcome is out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ticket {
+pub(crate) struct Ticket {
     slot: u32,
     turn: u32,
 }
@@ -81,6 +93,35 @@ pub(crate) struct Piece {
     pub(crate) page: u32,
 }
 
+/// Bytes there may be with the system.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Share {
+    /// Of all, when one that is not urgent starts.
+    pub(crate) all: usize,
+    /// Of the urgent.
+    pub(crate) urgent: usize,
+}
+
+impl Share {
+    pub(crate) const fn of(window: usize) -> Self {
+        Self {
+            all: window,
+            urgent: window,
+        }
+    }
+}
+
+/// The arena, for the reads that need some of it.
+pub(crate) trait Room {
+    /// The first of some pages in a row, if there are, for an urgent read or for
+    /// another; `waited` if it is the one of [`wait`](Self::wait).
+    fn take(&mut self, pages: u32, urgent: bool, waited: bool) -> Option<u32>;
+
+    /// The first that has to wait for its pages, and whether it is urgent: the
+    /// others are not to have them all. None if there is no such read any more.
+    fn wait(&mut self, _: Option<(u32, bool)>) {}
+}
+
 /// Why there is no other read now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stop {
@@ -90,7 +131,8 @@ pub(crate) enum Stop {
     Window,
     /// The pieces are.
     Depth,
-    /// The arena has no room for the first in the queue.
+    /// The arena has no room for the first in the queue, nor for any that may
+    /// pass it.
     Memory,
 }
 
@@ -132,7 +174,7 @@ pub(crate) struct Totals {
 struct Slot {
     at: u64,
     tag: u64,
-    arrival: u64,
+    key: Key,
     len: u32,
     file: u32,
     /// The load it is in, once it has begun.
@@ -141,7 +183,8 @@ struct Slot {
     next_to: [u32; 2],
     /// Odd while the slot has a request; a ticket has the number of its own.
     turn: u32,
-    urgent: bool,
+    /// What it was read with had an error: it goes by itself.
+    alone: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,6 +214,22 @@ struct Flight {
     /// Bytes from the start of the load.
     skip: u64,
     len: u32,
+    urgent: bool,
+    late: bool,
+    /// Bytes the system had read when it started.
+    since: u64,
+    /// The ones that started before it and after it, of those not late.
+    next_to: [u32; 2],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct File {
+    /// How many times its number was given to a file.
+    turn: u32,
+    /// Requests that have not begun, and loads.
+    users: u32,
+    /// Others may ask for it.
+    open: bool,
 }
 
 /// Requests that go together: from one to another in the index.
@@ -193,14 +252,28 @@ pub(crate) struct Plan {
     flights: Vec<Flight>,
     free_flights: Vec<u32>,
     /// The requests with something still to be given to the system.
-    queue: Heap,
+    queue: Heaps,
     /// Those of them that have not begun.
     index: Index,
     /// The others.
     halves: Vec<u32>,
     arrivals: u64,
-    /// Bytes the system has.
-    flying: usize,
+    /// Bytes the system has, but for the late: of the others, and of the urgent.
+    flying: [usize; 2],
+    /// Pieces that are late.
+    late: usize,
+    /// Bytes the system has read.
+    read: u64,
+    /// Of the pieces that are not late, the first that started and the last.
+    ends: [u32; 2],
+    /// The request [`Room`] keeps a place for; and whether it keeps any.
+    waiter: u32,
+    keeps: bool,
+    files: Vec<File>,
+    /// Those to be closed.
+    gone: Vec<u32>,
+    /// What goes wrong from here on is not tried again.
+    last: bool,
     totals: Totals,
 }
 
@@ -215,6 +288,11 @@ const fn place(file: u32, page: u64) -> u64 {
     ((file as u64) << 40) | page
 }
 
+fn class(pages: u32) -> usize {
+    let class = CLASS.iter().position(|most| pages <= *most);
+    class.unwrap_or(CLASSES - 1)
+}
+
 impl Plan {
     /// For up to `requests` at a time, none of them of more than `longest`
     /// pages.
@@ -223,13 +301,13 @@ impl Plan {
         let slot = Slot {
             at: 0,
             tag: 0,
-            arrival: 0,
+            key: Key::new(false, 0, 0),
             len: 0,
             file: 0,
             load: NONE,
             next_to: [NONE; 2],
             turn: 0,
-            urgent: false,
+            alone: false,
         };
         let load = Load {
             first: NONE,
@@ -246,6 +324,10 @@ impl Plan {
             load: NONE,
             skip: 0,
             len: 0,
+            urgent: false,
+            late: false,
+            since: 0,
+            next_to: [NONE; 2],
         };
         let backwards = |n: usize| (0..n as u32).rev().collect();
         Self {
@@ -258,11 +340,19 @@ impl Plan {
             free_loads: backwards(requests + depth),
             flights: vec![flight; depth],
             free_flights: backwards(depth),
-            queue: Heap::new(requests),
+            queue: Heaps::new(requests),
             index: Index::new(requests),
             halves: Vec::with_capacity(requests),
             arrivals: 0,
-            flying: 0,
+            flying: [0; 2],
+            late: 0,
+            read: 0,
+            ends: [NONE; 2],
+            waiter: NONE,
+            keeps: false,
+            files: Vec::new(),
+            gone: Vec::new(),
+            last: false,
             totals: Totals::default(),
         }
     }
@@ -277,9 +367,64 @@ impl Plan {
         self.flights.len() - self.free_flights.len()
     }
 
-    /// Their bytes.
+    /// Their bytes, but for the late ones.
     pub(crate) fn flying(&self) -> usize {
-        self.flying
+        self.flying[0] + self.flying[1]
+    }
+
+    /// Pieces the system seems to have forgotten.
+    pub(crate) fn late(&self) -> usize {
+        self.late
+    }
+
+    /// Pages in a row the first request without memory waits for; 0 if there is
+    /// none.
+    pub(crate) fn wants(&self) -> u32 {
+        match self.slots.get(self.waiter as usize) {
+            Some(slot) => span(slot.at, slot.len).1,
+            None => 0,
+        }
+    }
+
+    /// A file has this number from here on: which of those that had it.
+    pub(crate) fn open(&mut self, file: u32) -> u32 {
+        if file as usize >= self.files.len() {
+            self.files.resize(file as usize + 1, File::default());
+            // For all at once, later.
+            self.gone.reserve(self.files.len());
+        }
+        let file = &mut self.files[file as usize];
+        file.open = true;
+        file.turn = file.turn.wrapping_add(1);
+        file.turn
+    }
+
+    /// Whether the file that had this number at that turn can be asked for.
+    pub(crate) fn is_open(&self, file: u32, turn: u32) -> bool {
+        let file = self.files.get(file as usize);
+        file.is_some_and(|file| file.open && file.turn == turn)
+    }
+
+    /// Nobody will ask for a file any more: it is `gone` when nobody that did is
+    /// left.
+    pub(crate) fn shut(&mut self, file: u32) {
+        self.files[file as usize].open = false;
+        if self.files[file as usize].users == 0 {
+            self.gone.push(file);
+        }
+    }
+
+    /// A file that is to be closed: the system has no piece of it.
+    pub(crate) fn gone(&mut self) -> Option<u32> {
+        self.gone.pop()
+    }
+
+    fn leave_file(&mut self, file: u32, users: u32) {
+        let left = &mut self.files[file as usize];
+        left.users -= users;
+        if left.users == 0 && !left.open {
+            self.gone.push(file);
+        }
     }
 
     pub(crate) fn totals(&self) -> Totals {
@@ -311,29 +456,35 @@ impl Plan {
         let slot = &mut self.slots[id as usize];
         slot.at = ask.at;
         slot.tag = ask.tag;
-        slot.arrival = self.arrivals;
+        slot.key = Key::new(ask.rank.urgent, ask.rank.order, self.arrivals);
         slot.len = ask.len;
         slot.file = ask.file;
-        slot.load = NONE;
         slot.turn = slot.turn.wrapping_add(1);
-        slot.urgent = ask.rank.urgent;
+        slot.alone = false;
         let turn = slot.turn;
-        self.index.put(id, place(ask.file, ask.at / PAGE as u64));
-        self.queue
-            .put(id, Key::new(ask.rank.urgent, ask.rank.order, self.arrivals));
         self.arrivals += 1;
+        self.enter(id);
         Ticket { slot: id, turn }
+    }
+
+    /// Puts a request in the queue, from its start.
+    fn enter(&mut self, id: u32) {
+        let slot = &mut self.slots[id as usize];
+        slot.load = NONE;
+        let (page, pages) = span(slot.at, slot.len);
+        self.files[slot.file as usize].users += 1;
+        self.index.put(id, place(slot.file, page));
+        self.queue.put(id, class(pages), slot.key);
     }
 
     /// Another rank for a request, as far as the system does not have it yet.
     pub(crate) fn rerank(&mut self, ticket: Ticket, rank: Rank) {
-        if let Some(id) = self.live(ticket)
-            && self.queue.key(id).is_some()
-        {
+        if let Some(id) = self.live(ticket) {
             let slot = &mut self.slots[id as usize];
-            slot.urgent = rank.urgent;
-            self.queue
-                .change(id, Key::new(rank.urgent, rank.order, slot.arrival));
+            slot.key = slot.key.ranked(rank.urgent, rank.order);
+            if self.queue.key(id).is_some() {
+                self.queue.change(id, slot.key);
+            }
         }
     }
 
@@ -345,10 +496,26 @@ impl Plan {
         }
     }
 
-    /// Drops every request the system does not have whole.
-    pub(crate) fn clear(&mut self, mut each: impl FnMut(Event)) {
-        while let Some((_, id)) = self.queue.first() {
+    /// Drops every request the system does not have whole. If `last`, those it
+    /// has are not asked for again, whatever becomes of them.
+    pub(crate) fn clear(&mut self, last: bool, mut each: impl FnMut(Event)) {
+        self.last |= last;
+        while let Some((_, id)) = self.queue.first(CLASSES) {
             self.drop_request(id, &mut each);
+        }
+    }
+
+    /// Tells the tag of each request, and forgets them all. The plan may be
+    /// broken: after this it only counts.
+    pub(crate) fn abandon(&mut self, mut each: impl FnMut(u64)) {
+        self.queue.clear();
+        self.waiter = NONE;
+        for slot in &mut self.slots {
+            if slot.turn % 2 == 1 {
+                slot.turn = slot.turn.wrapping_add(1);
+                self.totals.failed += 1;
+                each(slot.tag);
+            }
         }
     }
 
@@ -364,6 +531,7 @@ impl Plan {
         if slot.load == NONE {
             self.queue.take(id);
             self.index.take(id);
+            self.leave_file(slot.file, 1);
         } else {
             let [before, after] = slot.next_to;
             match before {
@@ -383,49 +551,116 @@ impl Plan {
         let slot = &mut self.slots[id as usize];
         slot.turn = slot.turn.wrapping_add(1);
         self.free_slots.push(id);
+        self.wait_no_more(id);
     }
 
-    /// The next read for the system, with no more than `window` bytes there
-    /// unless it is urgent or alone. `take` gives pages of the arena in a row,
-    /// if it has them, for an urgent read or for another.
+    /// If it was this one that waited for memory, nobody does.
+    fn wait_no_more(&mut self, id: u32) {
+        if self.waiter == id {
+            self.waiter = NONE;
+        }
+    }
+
+    /// The next read for the system.
     ///
     /// The order is strict: while the first in the queue has to wait, so do the
-    /// others. Only for want of memory does what has begun go on before it,
-    /// since it has its own, and will give it back.
-    pub(crate) fn next(
-        &mut self,
-        window: usize,
-        take: impl FnMut(u32, bool) -> Option<u32>,
-    ) -> Result<Piece, Stop> {
-        let (key, mut id) = self.queue.first().ok_or(Stop::Idle)?;
-        let urgent = key.is_urgent();
-        let depth = self.limits.depth;
-        let depth = depth - if urgent { 0 } else { depth / RESERVE };
-        if self.pieces() >= depth as usize {
-            return Err(Stop::Depth);
+    /// others. Only for want of memory do some go before it: those of a shorter
+    /// class, and what has begun, since it has its own and will give it back.
+    pub(crate) fn next(&mut self, share: Share, mut room: impl Room) -> Result<Piece, Stop> {
+        self.leave_late(share.urgent);
+        if self.keeps && self.waiter == NONE {
+            room.wait(None);
+            self.keeps = false;
         }
-        if self.slots[id as usize].load == NONE {
+        // Classes that may go.
+        let mut under = CLASSES;
+        loop {
+            let mut first = self.queue.first(under);
+            if under < CLASSES {
+                let halves = self.halves.iter();
+                let halves = halves.filter_map(|id| Some((self.queue.key(*id)?, *id)));
+                first = first.into_iter().chain(halves).min();
+            }
+            let Some((key, id)) = first else {
+                let idle = under == CLASSES;
+                return Err(if idle { Stop::Idle } else { Stop::Memory });
+            };
+            let urgent = key.is_urgent();
+            let depth = self.limits.depth;
+            let depth = depth - if urgent { 0 } else { depth / RESERVE };
+            if self.pieces() >= depth as usize {
+                return Err(Stop::Depth);
+            }
+            if self.slots[id as usize].load != NONE {
+                return self.send(id, share);
+            }
             // Before looking for neighbours, which takes longer.
-            if !urgent && !self.fits(PAGE, window) {
+            if !self.fits(PAGE, urgent, share) {
                 return Err(Stop::Window);
             }
             let group = self.gather(id);
             let bytes = group.pages.min(self.limits.most) as usize * PAGE;
-            if !urgent && !self.fits(bytes, window) {
+            if !self.fits(bytes, urgent, share) {
                 return Err(Stop::Window);
             }
-            if !self.begin(id, group, take) {
-                let halves = self.halves.iter().copied();
-                id = halves
-                    .min_by_key(|id| self.queue.key(*id))
-                    .ok_or(Stop::Memory)?;
+            if self.begin(id, group, &mut room) {
+                return self.send(id, share);
             }
+            let slot = &self.slots[id as usize];
+            let (_, pages) = span(slot.at, slot.len);
+            if under == CLASSES && self.waiter != id {
+                (self.waiter, self.keeps) = (id, true);
+                room.wait(Some((pages, urgent)));
+                // The place kept for the one before may be what it needs.
+                continue;
+            }
+            under = class(pages);
         }
-        self.send(id, window)
     }
 
-    fn fits(&self, bytes: usize, window: usize) -> bool {
-        self.flying == 0 || self.flying + bytes <= window
+    /// Whether there may be so many bytes more: one read of its kind always.
+    fn fits(&self, bytes: usize, urgent: bool, share: Share) -> bool {
+        let own = self.flying[usize::from(urgent)];
+        let (there, most) = if urgent {
+            (own, share.urgent)
+        } else {
+            (self.flying(), share.all)
+        };
+        own == 0 || there + bytes <= most
+    }
+
+    /// Those that started so long ago that they may never end do not count.
+    fn leave_late(&mut self, window: usize) {
+        let longest = self.limits.most as usize * PAGE;
+        let most = LATE.saturating_mul(window.max(longest) as u64);
+        while let Some(flight) = self.flights.get(self.ends[0] as usize)
+            && self.read - flight.since >= most
+        {
+            let id = self.ends[0];
+            self.count_no_more(id);
+            self.flights[id as usize].late = true;
+            self.late += 1;
+        }
+    }
+
+    /// A piece that was not late is, or has ended.
+    fn count_no_more(&mut self, piece: u32) {
+        let flight = self.flights[piece as usize];
+        self.flying[usize::from(flight.urgent)] -= flight.len as usize;
+        self.link(flight.next_to[0], flight.next_to[1]);
+    }
+
+    /// Makes one piece the next that started after another, or the first, or the
+    /// last.
+    fn link(&mut self, before: u32, after: u32) {
+        match self.flights.get_mut(before as usize) {
+            Some(flight) => flight.next_to[1] = after,
+            None => self.ends[0] = after,
+        }
+        match self.flights.get_mut(after as usize) {
+            Some(flight) => flight.next_to[0] = before,
+            None => self.ends[1] = before,
+        }
     }
 
     /// The request and those next to it that make one piece with it: of its
@@ -438,8 +673,8 @@ impl Plan {
         let joins = |id: u32| {
             let slot = &self.slots[id as usize];
             let (first, pages) = span(slot.at, slot.len);
-            (slot.file == head.file && slot.urgent == head.urgent)
-                .then_some((first, first + u64::from(pages)))
+            let like = slot.file == head.file && slot.key.is_urgent() == head.key.is_urgent();
+            (like && !slot.alone && !head.alone).then_some((first, first + u64::from(pages)))
         };
         let [mut first, mut last] = [id; 2];
         loop {
@@ -476,15 +711,14 @@ impl Plan {
 
     /// Makes a load of a group, or of the request alone if there is no memory
     /// for more; false if there is not even for that.
-    fn begin(
-        &mut self,
-        id: u32,
-        mut group: Group,
-        mut take: impl FnMut(u32, bool) -> Option<u32>,
-    ) -> bool {
+    fn begin(&mut self, id: u32, mut group: Group, room: &mut impl Room) -> bool {
         let head = self.slots[id as usize];
-        let mut run = take(group.pages, head.urgent);
-        if run.is_none() && group.first != group.last {
+        let urgent = head.key.is_urgent();
+        let mut run = None;
+        if group.first != group.last {
+            run = room.take(group.pages, urgent, false);
+        }
+        if run.is_none() {
             let (from, pages) = span(head.at, head.len);
             group = Group {
                 first: id,
@@ -492,11 +726,12 @@ impl Plan {
                 from,
                 pages,
             };
-            run = take(pages, head.urgent);
+            run = room.take(pages, urgent, self.waiter == id);
         }
         let Some(run) = run else {
             return false;
         };
+        let mut requests = 0;
         let load = self.free_loads.pop().expect("one for each request");
         self.loads[load as usize] = Load {
             first: group.first,
@@ -520,6 +755,8 @@ impl Plan {
             let slot = &mut self.slots[at as usize];
             slot.load = load;
             slot.next_to = [before, after];
+            requests += 1;
+            self.wait_no_more(at);
             if group.first != group.last {
                 self.totals.joined += 1;
             }
@@ -528,6 +765,8 @@ impl Plan {
             }
             (before, at) = (at, after);
         }
+        self.files[head.file as usize].users += 1;
+        self.leave_file(head.file, requests);
         if group.pages > self.limits.most {
             self.halves.push(id);
         }
@@ -536,12 +775,13 @@ impl Plan {
 
     /// The next piece of the load of `id`, the one of its requests that is
     /// still in the queue.
-    fn send(&mut self, id: u32, window: usize) -> Result<Piece, Stop> {
+    fn send(&mut self, id: u32, share: Share) -> Result<Piece, Stop> {
         let of = self.slots[id as usize].load;
+        let urgent = self.slots[id as usize].key.is_urgent();
         let load = &self.loads[of as usize];
         let pages = (load.pages - load.sent).min(self.limits.most);
         let bytes = pages as usize * PAGE;
-        if !self.slots[id as usize].urgent && !self.fits(bytes, window) {
+        if !self.fits(bytes, urgent, share) {
             return Err(Stop::Window);
         }
         let load = &mut self.loads[of as usize];
@@ -557,13 +797,19 @@ impl Plan {
             load: of,
             skip: u64::from(load.sent) * PAGE as u64,
             len: piece.len,
+            urgent,
+            late: false,
+            since: self.read,
+            next_to: [NONE; 2],
         };
         load.sent += pages;
         load.out += 1;
         if load.sent == load.pages {
             self.send_no_more(of, id);
         }
-        self.flying += bytes;
+        self.link(self.ends[1], flight);
+        self.link(flight, NONE);
+        self.flying[usize::from(urgent)] += bytes;
         self.totals.reads += 1;
         self.totals.bytes += bytes as u64;
         Ok(piece)
@@ -584,9 +830,20 @@ impl Plan {
     /// The system is done with a piece: `got` bytes of it are there, or its
     /// code says why none.
     pub(crate) fn end(&mut self, piece: u32, got: Result<u32, i32>, each: impl FnMut(Event)) {
-        let Flight { load, skip, len } = self.flights[piece as usize];
+        let Flight {
+            load,
+            skip,
+            len,
+            late,
+            ..
+        } = self.flights[piece as usize];
         self.free_flights.push(piece);
-        self.flying -= len as usize;
+        if late {
+            self.late -= 1;
+        } else {
+            self.count_no_more(piece);
+        }
+        self.read += u64::from(len);
         let of = &mut self.loads[load as usize];
         of.out -= 1;
         let (got, code) = match got {
@@ -607,7 +864,9 @@ impl Plan {
         self.close(load, each);
     }
 
-    /// The outcomes of a load, if the system has given all of it back.
+    /// The outcomes of a load, if the system has given all of it back. An error
+    /// may be of any of its pages: a request that has only some of them is read
+    /// again, by itself.
     fn close(&mut self, id: u32, mut each: impl FnMut(Event)) {
         let load = self.loads[id as usize];
         if load.out > 0 || load.sent < load.pages {
@@ -616,6 +875,13 @@ impl Plan {
         let mut at = load.first;
         while at != NONE {
             let slot = self.slots[at as usize];
+            let own = span(slot.at, slot.len) == (load.from, load.pages);
+            if load.code.is_some() && !own && !self.last {
+                self.slots[at as usize].alone = true;
+                self.enter(at);
+                at = slot.next_to[1];
+                continue;
+            }
             let skip = slot.at - load.from * PAGE as u64;
             let data = if skip + u64::from(slot.len) <= load.good {
                 Ok(View {
@@ -636,6 +902,7 @@ impl Plan {
             at = slot.next_to[1];
         }
         self.free_loads.push(id);
+        self.leave_file(load.file, 1);
         each(Event::Free {
             first: load.run,
             pages: load.pages,
@@ -676,6 +943,13 @@ mod tests {
         }
     }
 
+    /// Pages from anywhere, for who has no arena.
+    impl<F: FnMut(u32, bool) -> Option<u32>> Room for F {
+        fn take(&mut self, pages: u32, urgent: bool, _: bool) -> Option<u32> {
+            self(pages, urgent)
+        }
+    }
+
     fn no_event(event: Event) {
         panic!("{event:?}");
     }
@@ -685,7 +959,7 @@ mod tests {
         let mut memory = 0;
         let mut out = Vec::new();
         loop {
-            let next = plan.next(window, |pages, _| {
+            let next = plan.next(Share::of(window), |pages, _| {
                 memory += pages;
                 Some(memory - pages)
             });
@@ -699,6 +973,9 @@ mod tests {
     fn plan(asks: &[Ask]) -> (Plan, Vec<Ticket>) {
         // With room for some more.
         let mut plan = Plan::new(asks.len() + 9, 1 << 20, LIMITS);
+        for file in 0..2 {
+            assert_eq!(plan.open(file), 1);
+        }
         let tickets = asks.iter().map(|ask| plan.add(ask, no_event)).collect();
         (plan, tickets)
     }
@@ -750,7 +1027,7 @@ mod tests {
 
         let (mut long, _) = plan(&[ask(7, 150, LATER)]);
         let pieces: Vec<Piece> =
-            std::iter::from_fn(|| long.next(WIDE, |_, _| Some(100)).ok()).collect();
+            std::iter::from_fn(|| long.next(Share::of(WIDE), |_, _| Some(100)).ok()).collect();
         let parts = pieces
             .iter()
             .map(|p| (p.at / PAGE as u64, p.len / PAGE as u32, p.page));
@@ -793,12 +1070,12 @@ mod tests {
             let window = 128 * PAGE;
             let take = |_, _| Some(0);
             let pieces = [
-                plan.next(window, take).unwrap(),
-                plan.next(window, take).unwrap(),
+                plan.next(Share::of(window), take).unwrap(),
+                plan.next(Share::of(window), take).unwrap(),
             ];
-            assert_eq!(plan.next(window, take), Err(Stop::Window));
+            assert_eq!(plan.next(Share::of(window), take), Err(Stop::Window));
             plan.end(pieces[1].id, got, no_event);
-            assert_eq!(plan.next(window, take), Err(Stop::Idle));
+            assert_eq!(plan.next(Share::of(window), take), Err(Stop::Idle));
             let mut events = Vec::new();
             plan.end(pieces[0].id, Ok(pieces[0].len), |event| events.push(event));
             let free = Event::Free {
@@ -810,10 +1087,10 @@ mod tests {
         }
     }
 
-    /// Requirement: the urgent do not wait for the window, and what they have on
-    /// the disk is in it for the others.
+    /// Requirement: the urgent do not wait for what the others have on the disk,
+    /// and what they have there is in the window of the others.
     #[test]
-    fn the_urgent_go_past_the_window() {
+    fn the_urgent_go_past_the_others() {
         let far = |i: u64, rank| ask(i * 100, 16, rank);
         let later: Vec<Ask> = (0..10).map(|i| far(i, LATER)).collect();
         let (mut plan, _) = plan(&later);
@@ -826,16 +1103,182 @@ mod tests {
         assert_eq!((reads, stop), (vec![(1000, 16), (1100, 16)], Stop::Window));
         // One of the four ends: three are still too many. Then two, and one more
         // fits.
-        for (piece, reads) in [(0, vec![]), (1, vec![]), (2, vec![(200, 16)])] {
-            plan.end(piece_at(&plan, piece), Ok(0), |_| ());
+        for (piece, reads) in [(2, vec![]), (3, vec![]), (0, vec![(200, 16)])] {
+            plan.end(piece, Ok(0), |_| ());
             assert_eq!(all(&mut plan, window).0, reads);
         }
     }
 
-    /// The number of the piece of the first that is still out, of those from
-    /// `from` on.
-    fn piece_at(plan: &Plan, from: u32) -> u32 {
-        (from..).find(|id| !plan.free_flights.contains(id)).unwrap()
+    /// Requirement: the urgent have as many bytes on the disk as the others may,
+    /// and the rest of them wait in order.
+    #[test]
+    fn the_urgent_have_a_window_too() {
+        let far = |i: u64, order| {
+            let urgent = true;
+            ask(i * 100, 16, Rank { urgent, order })
+        };
+        let (mut plan, _) = plan(&(0..5).map(|i| far(i, 5)).collect::<Vec<_>>());
+        let window = 40 * PAGE;
+        let (reads, stop) = all(&mut plan, window);
+        assert_eq!((reads, stop), (vec![(0, 16), (100, 16)], Stop::Window));
+        plan.add(&far(10, 4), no_event);
+        plan.end(0, Ok(0), |_| ());
+        assert_eq!(all(&mut plan, window).0, [(1000, 16)]);
+        // More for them than for all.
+        let share = Share {
+            all: 0,
+            urgent: 48 * PAGE,
+        };
+        assert!(plan.next(share, |_, _| Some(0)).is_ok());
+    }
+
+    /// Requirement: a piece there while four windows of others were read is late:
+    /// it leaves its place in the window, and ends as any other.
+    #[test]
+    fn what_never_ends_leaves_its_place() {
+        for urgent in [false, true] {
+            let rank = Rank { urgent, order: 0 };
+            let asks: Vec<Ask> = (0..30).map(|i| ask(i * 100, 64, rank)).collect();
+            let (mut plan, _) = plan(&asks);
+            let window = 128 * PAGE;
+            assert_eq!(all(&mut plan, window).0.len(), 2);
+            // The first stays: the others are one at a time.
+            for others in 1..=8 {
+                assert_eq!((plan.late(), plan.flying()), (0, window), "{others}");
+                plan.end(1, Ok(0), |_| ());
+                let more = if others == 8 { 2 } else { 1 };
+                assert_eq!(all(&mut plan, window).0.len(), more, "{others}");
+            }
+            assert_eq!((plan.late(), plan.flying(), plan.pieces()), (1, window, 3));
+            let mut events = Vec::new();
+            plan.end(0, Ok(64 * PAGE as u32), |event| events.push(event));
+            assert_eq!(events.len(), 2);
+            assert_eq!((plan.late(), plan.flying(), plan.pieces()), (0, window, 2));
+        }
+    }
+
+    /// Requirement: an error of reads that went together is of none of them until
+    /// each has been read by itself, and then only of those that have it again;
+    /// but at the end, when nothing is asked for again.
+    #[test]
+    fn an_error_is_of_who_has_it_alone() {
+        for last in [false, true] {
+            let asks = [ask(0, 2, LATER), ask(2, 1, LATER), ask(3, 2, LATER)];
+            let (mut plan, _) = plan(&asks);
+            assert_eq!(all(&mut plan, WIDE).0, [(0, 5)]);
+            if last {
+                plan.clear(true, |_| ());
+            }
+            let mut events = Vec::new();
+            plan.end(0, Err(7), |event| events.push(event));
+            let free = Event::Free { first: 0, pages: 5 };
+            let bad = |tag| Event::Done(tag, Err(Error::Os(7)));
+            if last {
+                assert_eq!(events, [bad(0), bad(2), bad(3), free]);
+                continue;
+            }
+            assert_eq!(events, [free]);
+            assert_eq!(all(&mut plan, WIDE).0, [(0, 2), (2, 1), (3, 2)]);
+            events.clear();
+            let there = (0..LIMITS.depth).filter(|id| !plan.free_flights.contains(id));
+            for piece in there.collect::<Vec<_>>() {
+                let len = plan.flights[piece as usize].len;
+                let got = if len == PAGE as u32 { Err(7) } else { Ok(len) };
+                plan.end(piece, got, |event| events.push(event));
+            }
+            let wrong = events
+                .iter()
+                .filter(|event| matches!(event, Event::Done(_, Err(_))));
+            assert_eq!(wrong.collect::<Vec<_>>(), [&bad(2)]);
+            assert_eq!((events.len(), plan.is_empty()), (6, true));
+        }
+    }
+
+    /// Requirement: one whose span is all that was read has the error at once;
+    /// what else was there does not.
+    #[test]
+    fn an_error_of_a_long_one_is_its_own() {
+        let (mut plan, _) = plan(&[ask(0, 9, LATER), ask(4, 1, LATER)]);
+        assert_eq!(all(&mut plan, WIDE).0, [(0, 9)]);
+        let mut events = Vec::new();
+        plan.end(0, Err(7), |event| events.push(event));
+        assert_eq!(events[0], Event::Done(0, Err(Error::Os(7))));
+        assert_eq!((events.len(), all(&mut plan, WIDE).0), (2, vec![(4, 1)]));
+    }
+
+    /// Requirement: a file is to be closed when nobody asks for it any more and
+    /// the system has nothing of it; its number, given again, is of another.
+    #[test]
+    fn a_file_is_closed_after_its_reads() {
+        let (mut plan, tickets) = plan(&[ask(0, 1, LATER), ask(1, 1, LATER), ask(9, 1, LATER)]);
+        assert_eq!(all(&mut plan, WIDE).0, [(0, 2), (9, 1)]);
+        assert!(plan.is_open(0, 1) && !plan.is_open(0, 2) && !plan.is_open(7, 1));
+        plan.shut(1);
+        assert_eq!((plan.gone(), plan.gone()), (Some(1), None));
+        plan.shut(0);
+        assert!(!plan.is_open(0, 1));
+        // Cancelled or not, they are on the disk; one goes there again.
+        tickets[1..]
+            .iter()
+            .for_each(|ticket| plan.cancel(*ticket, |_| ()));
+        plan.end(0, Err(7), |_| ());
+        plan.end(1, Ok(0), |_| ());
+        assert_eq!(plan.gone(), None);
+        assert_eq!(all(&mut plan, WIDE).0, [(0, 1)]);
+        assert_eq!(plan.gone(), None);
+        plan.end(1, Err(7), |_| ());
+        assert_eq!((plan.gone(), plan.is_empty()), (Some(0), true));
+        assert_eq!(plan.open(0), 2);
+        assert!(plan.is_open(0, 2) && !plan.is_open(0, 1));
+    }
+
+    /// Requirement: a request without memory lets those of the shorter classes
+    /// go, and no other; the first of all is the one that keeps a place, until it
+    /// goes or is given up.
+    #[test]
+    fn only_the_shorter_pass() {
+        struct Little(u32, Vec<Option<(u32, bool)>>);
+        impl Room for &mut Little {
+            fn take(&mut self, pages: u32, _: bool, waited: bool) -> Option<u32> {
+                (pages <= self.0 || waited && self.0 == 0).then_some(0)
+            }
+
+            fn wait(&mut self, first: Option<(u32, bool)>) {
+                self.1.push(first);
+            }
+        }
+        let far = |i: u64, pages| ask(i * 100, pages, LATER);
+        // The third is as long as the first, or nearly: it would never wait.
+        let asks = [far(0, 60), far(1, 20), far(2, 17), far(3, 15), far(4, 3)];
+        let (mut plan, tickets) = plan(&asks);
+        let mut room = Little(17, Vec::new());
+        let mut next = |plan: &mut Plan, pages| {
+            room.0 = pages;
+            let next = plan.next(Share::of(WIDE), &mut room);
+            (
+                next.map(|piece| piece.at / PAGE as u64),
+                std::mem::take(&mut room.1),
+            )
+        };
+        let first = vec![Some((60, false))];
+        assert_eq!(next(&mut plan, 17), (Ok(300), first));
+        assert_eq!((next(&mut plan, 17), plan.wants()), ((Ok(400), vec![]), 60));
+        assert_eq!(next(&mut plan, 17), (Err(Stop::Memory), vec![]));
+        // Its place is ready.
+        assert_eq!((next(&mut plan, 0), plan.wants()), ((Ok(0), vec![]), 0));
+        let second = vec![None, Some((20, false))];
+        assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), second));
+        plan.cancel(tickets[1], |_| ());
+        assert_eq!(plan.wants(), 0);
+        assert_eq!(next(&mut plan, 17), (Ok(200), vec![None]));
+        assert_eq!(next(&mut plan, 17), (Err(Stop::Idle), vec![]));
+        // One that comes before who waits has the place at once, if it is ready.
+        plan.add(&far(5, 60), no_event);
+        let third = vec![Some((60, false))];
+        assert_eq!(next(&mut plan, 2), (Err(Stop::Memory), third));
+        plan.add(&ask(600, 50, URGENT), no_event);
+        let fourth = vec![Some((50, true))];
+        assert_eq!(next(&mut plan, 0), (Ok(600), fourth));
     }
 
     /// Requirement: one read goes even with no window, or the queue would never
@@ -861,7 +1304,7 @@ mod tests {
     }
 
     /// Requirement: with no memory for the neighbours it goes by itself; with
-    /// none for it, what has begun goes on, and nothing else.
+    /// none for any, what has begun goes on.
     #[test]
     fn without_memory_what_has_begun_goes_on() {
         let first = Rank {
@@ -870,23 +1313,25 @@ mod tests {
         };
         let (mut plan, _) = plan(&[ask(0, 150, LATER), ask(200, 2, first), ask(203, 9, first)]);
         let none = |_: u32, _: bool| None;
-        assert_eq!(plan.next(WIDE, none), Err(Stop::Memory));
+        assert_eq!(plan.next(Share::of(WIDE), none), Err(Stop::Memory));
         // Room for the two pages, not for the twelve.
-        let piece = plan
-            .next(WIDE, |pages, _| (pages <= 2).then_some(0))
-            .unwrap();
+        let little = |pages: u32, _: bool| (pages <= 2).then_some(0);
+        let piece = plan.next(Share::of(WIDE), little).unwrap();
         assert_eq!((piece.at / PAGE as u64, piece.len), (200, 2 * PAGE as u32));
         assert_eq!(plan.totals().joined, 0);
         // The long one begins, then something goes before it, for which there
         // is no room.
-        plan.clear(|_| ());
+        plan.clear(false, |_| ());
         plan.add(&ask(0, 150, LATER), no_event);
-        assert_eq!(plan.next(WIDE, |_, _| Some(50)).unwrap().page, 50);
+        assert_eq!(
+            plan.next(Share::of(WIDE), |_, _| Some(50)).unwrap().page,
+            50
+        );
         plan.add(&ask(200, 2, first), no_event);
         plan.add(&ask(300, 2, LATER), no_event);
-        assert_eq!(plan.next(WIDE, none).unwrap().page, 50 + 64);
-        assert_eq!(plan.next(WIDE, none).unwrap().page, 50 + 128);
-        assert_eq!(plan.next(WIDE, none), Err(Stop::Memory));
+        assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 64);
+        assert_eq!(plan.next(Share::of(WIDE), none).unwrap().page, 50 + 128);
+        assert_eq!(plan.next(Share::of(WIDE), none), Err(Stop::Memory));
     }
 
     /// Requirement: of the reads cancelled while they wait none goes to the disk.
@@ -933,8 +1378,9 @@ mod tests {
     }
 
     /// Requirement: whatever is asked, changed and cancelled, the first by rank
-    /// goes first, alone or with its neighbours; only for want of memory does
-    /// something that has begun; and no more is on the disk than there may be.
+    /// goes first, alone or with its neighbours; only for want of memory does the
+    /// first of the shorter ones and of those that have begun; and no more is on
+    /// the disk than there may be.
     #[test]
     fn the_first_by_rank_goes_first() {
         for seed in 0..if cfg!(miri) { 3 } else { 3000 } {
@@ -946,6 +1392,7 @@ mod tests {
                 depth: 1 + rng.below(12) as u32,
             };
             let mut plan = Plan::new(60, 40, limits);
+            plan.open(0);
             // The ones that have something to be sent, with their rank and when
             // they came.
             let mut model: HashMap<u32, (bool, u64, u64)> = HashMap::new();
@@ -987,7 +1434,7 @@ mod tests {
                         let piece = out.swap_remove(rng.below(out.len() as u64) as usize);
                         let got = if rng.one_in(9) { 0 } else { piece.len };
                         plan.end(piece.id, Ok(got), |_| ());
-                        // An error ends the ones that had begun.
+                        // It ends the ones that had begun.
                         model.retain(|slot, _| plan.queue.key(*slot).is_some());
                     }
                     _ => {
@@ -997,32 +1444,53 @@ mod tests {
                         let first = first.map(|(slot, rank)| (*slot, *rank));
                         let begun =
                             first.is_some_and(|(slot, _)| plan.slots[slot as usize].load != NONE);
-                        let half = plan.halves.iter().copied().min_by_key(|slot| model[slot]);
-                        let (flying, pieces) = (plan.flying(), plan.pieces());
+                        // Who goes: there is no memory for those before.
+                        let mut leader = first.map(|(slot, _)| slot);
+                        let pages = |slot: u32| {
+                            let slot = &plan.slots[slot as usize];
+                            span(slot.at, slot.len).1
+                        };
+                        let has_begun = |slot: u32| plan.slots[slot as usize].load != NONE;
+                        while let Some(slot) = leader
+                            && !has_begun(slot)
+                            && pages(slot) > room
+                        {
+                            let shorter = class(pages(slot));
+                            let mut rest: Vec<_> = model.iter().collect();
+                            rest.retain(|(slot, _)| {
+                                has_begun(**slot) || class(pages(**slot)) < shorter
+                            });
+                            let rest = rest.into_iter().min_by_key(|(_, rank)| **rank);
+                            leader = rest.map(|(slot, _)| *slot);
+                        }
+                        let pieces = plan.pieces();
                         let mut refused = false;
-                        let next = plan.next(window, |pages, urgent| {
-                            assert_eq!(urgent, !first.unwrap().1.0);
+                        let next = plan.next(Share::of(window), |pages, _| {
                             refused = pages > room;
                             (!refused).then_some(0)
                         });
                         let Ok(piece) = next else {
                             let stop = next.unwrap_err();
                             assert_eq!(stop == Stop::Idle, first.is_none());
-                            assert_eq!(stop == Stop::Memory, refused && half.is_none());
+                            if matches!(stop, Stop::Idle | Stop::Memory) {
+                                assert_eq!(leader, None);
+                            }
                             // Something is there whose end moves the others on.
                             if matches!(stop, Stop::Window | Stop::Depth) {
                                 assert_ne!(pieces, 0);
                             }
                             continue;
                         };
-                        let (slot, _) = first.unwrap();
                         let load = plan.flights[piece.id as usize].load;
-                        let leader = if refused { half.unwrap() } else { slot };
+                        let leader = leader.unwrap();
                         assert_eq!(plan.slots[leader as usize].load, load);
                         assert!(refused || begun || plan.loads[load as usize].sent <= limits.most);
                         let urgent = !model[&leader].0;
                         let bytes = piece.len as usize;
-                        assert!(urgent || flying == 0 || flying + bytes <= window);
+                        // With it, but for those that are late.
+                        let own = plan.flying[usize::from(urgent)];
+                        let there = if urgent { own } else { plan.flying() };
+                        assert!(own == bytes || there <= window);
                         assert!(bytes <= limits.most as usize * PAGE);
                         assert!(pieces < limits.depth as usize);
                         // Those that went with it are as urgent as it is.
@@ -1038,7 +1506,10 @@ mod tests {
                     }
                 }
                 assert_eq!(plan.queued(), model.len());
-                assert_eq!(plan.flying(), out.iter().map(|p| p.len as usize).sum());
+                let late = |piece: &&Piece| plan.flights[piece.id as usize].late;
+                assert_eq!(plan.late(), out.iter().filter(late).count());
+                let there = out.iter().filter(|piece| !late(piece));
+                assert_eq!(plan.flying(), there.map(|piece| piece.len as usize).sum());
             }
         }
     }

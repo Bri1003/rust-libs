@@ -11,7 +11,8 @@
 //!   speed with a few reads at a time; past those each only waits for the others,
 //!   and none can go before them any more. haul measures the disk and keeps there
 //!   four times its bandwidth by its latency. The rest stays in the queue, where
-//!   the order can still change. The urgent do not wait for that limit.
+//!   the order can still change. The urgent do not wait for the others: they
+//!   have a limit of their own.
 //! - **Reads that are near are one**, up to 256 KiB, with up to two pages between
 //!   them that nobody asked for.
 //! - **The bytes stay where the disk put them.** They come past the system's
@@ -35,7 +36,7 @@
 //! };
 //! let mut tickets = Vec::new();
 //! hauler.submit(&[read(0, false), read(1, false), read(2, true)], &mut tickets)?;
-//! hauler.cancel(&tickets[..1]);
+//! hauler.cancel(&tickets[..1])?;
 //! for _ in 0..3 {
 //!     let done = hauler.next().expect("it is not closed");
 //!     match done.data {
@@ -61,6 +62,7 @@ mod gauge;
 mod hauler;
 mod heap;
 mod index;
+mod locks;
 mod memory;
 mod os;
 mod outbox;
@@ -70,6 +72,7 @@ mod pool;
 #[cfg(test)]
 mod rng;
 mod runs;
+mod shelf;
 mod store;
 mod sync;
 mod system;
@@ -78,5 +81,5 @@ mod tests;
 
 pub use block::{Arena, Block};
 pub use error::Error;
-pub use hauler::{Config, Done, FileId, Hauler, Read, Refused, Stats, Window};
-pub use plan::{Rank, Ticket};
+pub use hauler::{Config, Done, FileId, Hauler, Read, Refused, Stats, Ticket, Window};
+pub use plan::Rank;

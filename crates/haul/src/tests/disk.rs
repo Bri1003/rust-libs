@@ -1,6 +1,8 @@
 //! Real reads, by each system there is here. What is free in the arena cannot be
-//! touched, so a system that wrote where it should not any more would fail, and
-//! so would a look at a block that is gone.
+//! touched, so a look at a block that is gone would fail, and so would a read
+//! that starts where nobody asked for it. Not one that had started before: the
+//! system has its pages, and writes there all the same. That none is left is
+//! what `after_its_drop_a_system_writes_nothing` looks at.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,9 +14,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use super::{BACKGROUND, URGENT, is_right};
 use crate::error::Error;
 use crate::fake::byte;
-use crate::hauler::{Config, Done, FileId, Hauler, Parts, Read, Window};
+use crate::hauler::{Config, Done, FileId, Hauler, Parts, Read, Ticket, Window};
 use crate::memory::Memory;
-use crate::plan::{PAGE, Piece, Rank, Ticket};
+use crate::plan::{PAGE, Piece, Rank};
 use crate::rng::{Rng, Seed};
 use crate::store::Store;
 use crate::sync::Arc;
@@ -46,7 +48,14 @@ impl Drop for Told {
 
 /// The system there is here, and the threads that are there everywhere.
 fn systems() -> [Parts; 2] {
-    [crate::os::system().unwrap(), crate::pool::system().unwrap()]
+    [
+        crate::os::SYSTEMS[0]().unwrap_or_else(|_| threads()),
+        threads(),
+    ]
+}
+
+fn threads() -> Parts {
+    crate::pool::system().unwrap()
 }
 
 /// A hauler on each system, with its free pages shut.
@@ -136,10 +145,10 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
                                 let (tag, ticket) = mine[rng.below(mine.len() as u64) as usize];
                                 if rng.one_in(3) {
                                     cancelled.lock().unwrap().insert(tag, true);
-                                    hauler.cancel(&[ticket]);
+                                    hauler.cancel(&[ticket]).unwrap();
                                 } else {
                                     let rank = if rng.one_in(2) { URGENT } else { BACKGROUND };
-                                    hauler.rerank(&[(ticket, rank)]);
+                                    hauler.rerank(&[(ticket, rank)]).unwrap();
                                 }
                             }
                         }
@@ -201,7 +210,7 @@ fn a_hauler_dropped_half_way_leaves_its_blocks() {
             hauler.submit(&reads, &mut tickets).unwrap();
             let some = rng.below(20);
             let done: Vec<Done> = (0..some).map(|_| hauler.next().unwrap()).collect();
-            hauler.cancel(&tickets[..rng.below(300) as usize]);
+            hauler.cancel(&tickets[..rng.below(300) as usize]).unwrap();
             drop(hauler);
             for done in &done {
                 is_right_or_short(&reads[done.tag as usize], done);
@@ -313,7 +322,7 @@ fn a_call_ends_the_wait() {
             let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
             let mut system = make(&store).unwrap();
             for _ in 0..100 {
-                system.wait(&mut Vec::with_capacity(8), true);
+                system.wait(&mut Vec::with_capacity(8), u64::MAX);
                 told.send(()).unwrap();
             }
         });
@@ -387,6 +396,192 @@ fn an_error_is_of_its_reads_alone() {
     }
 }
 
+/// Requirement: a page that cannot be read spoils only the reads that are of it,
+/// also if others went to the disk with it, or over it.
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn a_page_that_is_bad_is_of_its_reads_alone() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+    let told = Told::new(16 * PAGE as u64);
+    let owner = File::options()
+        .read(true)
+        .write(true)
+        .open(&told.0)
+        .unwrap();
+    // The system refuses the second page to all others.
+    let at = OVERLAPPED_0_0 {
+        Offset: PAGE as u32,
+        OffsetHigh: 0,
+    };
+    let mut at = OVERLAPPED {
+        Anonymous: OVERLAPPED_0 { Anonymous: at },
+        ..OVERLAPPED::default()
+    };
+    let (how, bytes) = (LOCKFILE_EXCLUSIVE_LOCK, PAGE as u32);
+    // SAFETY: the file is open, and the call is over when it returns.
+    let locked = unsafe { LockFileEx(owner.as_raw_handle(), how, 0, bytes, 0, &raw mut at) };
+    assert_ne!(locked, 0);
+    let page = PAGE as u64;
+    let reads = [(0, 4096), (2 * page, 4096), (page + 9, 9), (3 * page, 8000)];
+    let reads: Vec<(u64, u32)> = reads.to_vec();
+    for hauler in haulers(4 << 20, Window::Measured) {
+        let file = hauler.open(&told.0).unwrap();
+        for bad in [false, true] {
+            let reads = (0..).zip(&reads).filter(|(tag, _)| bad || *tag != 2);
+            let reads: Vec<Read> = reads
+                .map(|(tag, (at, len))| super::read(file, *at, *len, tag))
+                .collect();
+            let joined = hauler.stats().joined;
+            hauler.submit(&reads, &mut Vec::new()).unwrap();
+            for _ in &reads {
+                let done = hauler.next().unwrap();
+                let read = reads.iter().find(|read| read.tag == done.tag).unwrap();
+                if read.tag == 2 {
+                    let code = ERROR_LOCK_VIOLATION as i32;
+                    assert_eq!(done.data.unwrap_err(), Error::Os(code));
+                } else {
+                    is_right(read, &done.data.unwrap());
+                }
+            }
+            assert_eq!(hauler.stats().joined, joined + reads.len() as u64);
+        }
+        assert_eq!(hauler.stats().failed, 1);
+    }
+}
+
+/// Requirement: a read the file system refuses past the cache, as one that does
+/// not start with a sector, goes through it.
+#[test]
+#[cfg(all(unix, not(miri)))]
+fn what_is_refused_past_the_cache_is_read() {
+    let told = Told::new(3 * PAGE as u64 + 100);
+    for (door, make) in systems() {
+        let store = Arc::new(Store::new(Memory::new(4).unwrap(), Box::new(|| ())));
+        let file = door.open(&told.0).unwrap();
+        let mut system = make(&store).unwrap();
+        let pieces = [(1, 0), (2 * PAGE as u64 + 1, 2)].map(|(at, page)| Piece {
+            id: page,
+            file,
+            at,
+            len: 2 * PAGE as u32,
+            page,
+        });
+        // SAFETY: the pages are in the memory, and nobody else has them.
+        unsafe { system.start(&pieces) };
+        let mut got = Vec::with_capacity(8);
+        while got.len() < 2 {
+            system.wait(&mut got, u64::MAX);
+        }
+        got.sort_unstable_by_key(|ended| ended.id);
+        let got: Vec<_> = got.iter().map(|ended| ended.got).collect();
+        // The second ends with the file.
+        let whole = [2 * PAGE as u32, PAGE as u32 + 99];
+        assert_eq!(got, whole.map(Ok), "{}", door.name());
+        // SAFETY: the memory of the store: the reads have ended.
+        let bytes = unsafe { std::slice::from_raw_parts(store.as_ptr().as_ptr(), store.len()) };
+        for (piece, len) in pieces.iter().zip(whole) {
+            for i in 0..len as usize {
+                let there = bytes[piece.page as usize * PAGE + i];
+                assert_eq!(there, byte(0, piece.at + i as u64));
+            }
+        }
+    }
+}
+
+/// Requirement: an error of the system is told with its code, and the reads of
+/// other files go on.
+#[test]
+#[cfg(all(unix, not(miri)))]
+fn an_error_is_of_its_file_alone() {
+    let told = Told::new(BYTES);
+    for hauler in haulers(8 << 20, Window::Measured) {
+        let good = hauler.open(&told.0).unwrap();
+        // It is opened as a file, and cannot be read as one.
+        let bad = hauler.open(std::env::temp_dir()).unwrap();
+        let file = |i| if i % 2 == 0 { good } else { bad };
+        let reads: Vec<Read> = (0..60)
+            .map(|i| super::read(file(i), i * 300_000, 9000 * i as u32 + 1, i))
+            .collect();
+        hauler.submit(&reads, &mut Vec::new()).unwrap();
+        for _ in &reads {
+            let done = hauler.next().unwrap();
+            let read = reads[done.tag as usize];
+            if read.file == bad {
+                assert_eq!(done.data.unwrap_err(), Error::Os(libc::EISDIR));
+            } else {
+                is_right(&read, &done.data.unwrap());
+            }
+        }
+        let stats = hauler.stats();
+        assert_eq!((stats.failed, stats.free), (30, hauler.arena().len()));
+    }
+}
+
+/// Requirement: a system that does not start after all leaves its place to the
+/// next; with none, the error is of the last.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn a_system_that_does_not_start_is_not_the_last() {
+    fn broken() -> std::io::Result<Parts> {
+        let (door, _) = crate::pool::system()?;
+        let error = std::io::ErrorKind::Unsupported;
+        Ok((door, Box::new(move |_| Err(error.into()))))
+    }
+    let told = Told::new(100);
+    let config = Config::new().queue(9);
+    let systems = [broken, crate::pool::system];
+    let hauler = Hauler::on_first(config, 4 << 20, &systems).unwrap();
+    assert_eq!(hauler.system(), "threads");
+    let read = super::read(hauler.open(&told.0).unwrap(), 0, 100, 0);
+    hauler.submit(&[read], &mut Vec::new()).unwrap();
+    is_right(&read, &hauler.next().unwrap().data.unwrap());
+    let error = Hauler::on_first(config, 4 << 20, &systems[..1]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+}
+
+/// Requirement: a file is closed before the hauler if it is asked, once its reads
+/// have ended, and others go on; another may have its number.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn a_file_is_closed_when_it_is_asked() {
+    let (one, two) = (Told::new(BYTES), Told::new(BYTES));
+    for hauler in haulers(32 << 20, Window::Measured) {
+        let files = [&one, &two].map(|told| hauler.open(&told.0).unwrap());
+        let each =
+            |file, first| (0..40).map(move |i| super::read(file, i * 9999, 90_000, first + i));
+        let reads: Vec<Read> = each(files[0], 0).chain(each(files[1], 40)).collect();
+        hauler.submit(&reads, &mut Vec::new()).unwrap();
+        hauler.close_file(files[0]).unwrap();
+        for _ in 0..80 {
+            let done = hauler.next().unwrap();
+            // The bytes of the two are the same.
+            let read = Read {
+                file: files[0],
+                ..reads[done.tag as usize]
+            };
+            is_right(&read, &done.data.unwrap());
+        }
+        while hauler.stats().files > 1 {
+            std::thread::yield_now();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let alone = |told: &Told| File::options().read(true).share_mode(0).open(&told.0);
+            assert!(alone(&one).is_ok() && alone(&two).is_err());
+        }
+        let again = hauler.open(&one.0).unwrap();
+        assert_ne!(again, files[0]);
+        let read = super::read(again, 5, 5, 0);
+        hauler.submit(&[read], &mut Vec::new()).unwrap();
+        hauler.next().unwrap().data.unwrap();
+        assert_eq!(hauler.stats().files, 2);
+    }
+}
+
 /// Requirement: of a file that has become shorter there is what is left of it,
 /// and no more, though the pages have the rest of it from before.
 #[test]
@@ -433,7 +628,7 @@ fn threads_read_what_is_asked() {
         .collect();
     let mut tickets = Vec::new();
     hauler.submit(&reads, &mut tickets).unwrap();
-    hauler.cancel(&tickets[3..5]);
+    hauler.cancel(&tickets[3..5]).unwrap();
     let mut done: Vec<Done> = (0..12).map(|_| hauler.next().unwrap()).collect();
     done.sort_by_key(|done| done.tag);
     // On its way when the hauler goes.

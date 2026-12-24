@@ -3,12 +3,20 @@
 //!
 //! That is a few times the bandwidth by the latency, both measured as it works.
 //! The bandwidth is of the best of the last rounds, a round being the time to
-//! read a window. The latency is of a read with the disk to itself: with others
-//! it would say how long the queue is, and the window would feed on itself.
-//! When there has been no such read for a while, the queue is let run dry to
-//! have one.
+//! read a window. The latency is of *light* reads: those that never had with them
+//! on the disk more than it reads in that time, which is as long as they would
+//! take by themselves. With more it would say how long the queue is, and the
+//! window would feed on itself.
+//!
+//! When there has been no such read for a while one is made: for a moment less is
+//! started, and the disk is never empty for it. The urgent go on as always, but
+//! for the first time, when nothing is known. If they are too many, or a read that
+//! was there does not end, the moment is soon over all the same, and what was
+//! known stays.
 
 #![forbid(unsafe_code)]
+
+use crate::plan::Share;
 
 /// How many times the bandwidth by the latency. A disk that reads a while
 /// after it is asked is idle for some of the time with just one; with two it
@@ -16,28 +24,28 @@
 /// the queue is longer.
 const DEPTH: u64 = 4;
 
+/// The part of the window there may be during a probe: half of what the disk
+/// reads in the latency known so far, so that a shorter one shows.
+const PROBE: u64 = 2 * DEPTH;
+
 /// Rounds the bandwidth is the best of, but for one: a round is short by
 /// chance when reads that were late end together.
 const RATES: usize = 8;
 
-/// Reads the latency is the least of: one that was unlucky does not count.
+/// Light reads the latency is the least of, but for one: a cache may have
+/// answered it.
 const LATENCIES: usize = 4;
 
-/// Rounds without a read by itself before one is made. It costs about two
-/// times the latency, and a round lasts four.
+/// Rounds without a light read before one is made. It costs about half of the
+/// latency, and a round lasts four.
 const PROBE_AFTER: u32 = 128;
 
 /// The same, while there has been none.
 const FIRST_PROBE_AFTER: u32 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Probe {
-    No,
-    /// The queue runs dry.
-    Draining,
-    /// A read has started with nothing before it.
-    Alone,
-}
+/// How long a probe may take, in rounds: up to one for what is there to end, one
+/// for the light read, and as many for those that take longer than most.
+const PATIENCE: u64 = 4;
 
 #[derive(Debug)]
 pub(crate) struct Gauge {
@@ -48,15 +56,16 @@ pub(crate) struct Gauge {
     rates: [u64; RATES],
     /// Nanoseconds.
     latencies: [u64; LATENCIES],
-    /// Rounds and reads so far, for where the next goes.
+    /// Rounds and light reads so far, for where the next goes.
     rate_at: usize,
     latency_at: usize,
     round: Round,
-    /// Rounds since a read was by itself.
+    /// Rounds since a read was light, or a probe ended without one.
     since: u32,
-    probe: Probe,
-    /// The read that has the disk to itself so far, and when it started.
-    alone: Option<(u32, u64)>,
+    /// When the probe is over, if there is one.
+    probe: Option<u64>,
+    /// A read that is light so far, and when it started.
+    light: Option<(u32, u64)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,17 +94,22 @@ impl Gauge {
                 full: false,
             },
             since: 0,
-            probe: Probe::No,
-            alone: None,
+            probe: None,
+            light: None,
         }
     }
 
     /// Bytes to have on the disk now.
-    pub(crate) fn window(&self) -> usize {
-        match self.probe {
-            Probe::No => self.window as usize,
-            // One at a time.
-            _ => 0,
+    pub(crate) fn share(&self) -> Share {
+        let low = (self.window / PROBE) as usize;
+        match (self.probe, self.latency()) {
+            (None, _) => Share::of(self.target()),
+            // With nothing known they too may be too few, or too many.
+            (Some(_), None) => Share::of(low),
+            (Some(_), Some(_)) => Share {
+                all: low,
+                urgent: self.target(),
+            },
         }
     }
 
@@ -111,53 +125,74 @@ impl Gauge {
         if rates[1] > 0 { rates[1] } else { rates[0] }
     }
 
-    /// Nanoseconds of a read by itself, if known.
+    /// Nanoseconds of a light read, if known.
     pub(crate) fn latency(&self) -> Option<u64> {
-        self.latencies
-            .iter()
-            .copied()
-            .min()
-            .filter(|l| *l < u64::MAX)
+        let mut latencies = self.latencies;
+        latencies.sort_unstable();
+        let known = |latency: &u64| *latency < u64::MAX;
+        latencies[..2].iter().copied().rfind(known)
     }
 
-    /// Once those that had ended by `now` are told: `count` reads start, the
-    /// first with number `id`, when there are `before`; `held` if there would
-    /// be more but for the window.
-    pub(crate) fn started(&mut self, now: u64, id: u32, count: usize, before: usize, held: bool) {
-        if self.round.bytes >= self.window && now > self.round.from {
-            self.end_round(now);
-        }
-        self.round.full &= held;
-        if count == 0 {
+    /// Nanoseconds from `now` after which to look again, though nothing has
+    /// happened; [`u64::MAX`] for never.
+    pub(crate) fn patience(&self, now: u64) -> u64 {
+        self.probe
+            .map_or(u64::MAX, |until| until.saturating_sub(now).max(1))
+    }
+
+    /// A read has ended: before [`turn`](Self::turn).
+    pub(crate) fn ended(&mut self, now: u64, id: u32, bytes: u32) {
+        let light = self.light.take_if(|(light, _)| *light == id);
+        if bytes == 0 {
+            // An error, or the end of the file: the disk may have done nothing.
             return;
         }
-        self.alone = (count == 1 && before == 0).then_some((id, now));
-        if before == 0 {
-            // The disk was idle: whatever went before is not of this round.
-            self.restart(now, held);
-            if self.probe == Probe::Draining {
-                self.probe = Probe::Alone;
+        self.round.bytes += u64::from(bytes);
+        if let Some((_, start)) = light {
+            self.latencies[self.latency_at % LATENCIES] = (now - start).max(1);
+            self.latency_at += 1;
+            self.set();
+            self.since = 0;
+            if self.probe.is_some() {
+                self.end_probe(now);
             }
         }
     }
 
-    /// A read has ended.
-    pub(crate) fn ended(&mut self, now: u64, id: u32, bytes: u32) {
-        if let Some((_, start)) = self.alone.take_if(|(alone, _)| *alone == id) {
-            self.latencies[self.latency_at % LATENCIES] = (now - start).max(1);
-            self.latency_at += 1;
-            self.since = 0;
-            self.set();
+    /// Before the reads that start now.
+    pub(crate) fn turn(&mut self, now: u64) {
+        match self.probe {
+            Some(until) if now >= until => self.end_probe(now),
+            None if self.round.bytes >= self.window && now > self.round.from => {
+                self.end_round(now);
+            }
+            _ => {}
         }
-        if self.probe == Probe::Alone {
-            // Something urgent may have come in: then it is tried again soon.
-            self.since = self.since.min(PROBE_AFTER - FIRST_PROBE_AFTER);
-            self.probe = Probe::No;
-            // The round it was in says nothing of the disk at full speed.
-            self.restart(now, true);
-            return;
+    }
+
+    /// A read of `len` bytes starts: with it there are `flying` on the disk.
+    pub(crate) fn started(&mut self, now: u64, id: u32, len: u32, flying: usize) {
+        let (len, flying) = (u64::from(len), flying as u64);
+        if flying == len {
+            // The disk was idle: whatever went before is not of this round.
+            self.restart(now);
         }
-        self.round.bytes += u64::from(bytes);
+        let mut most = self.window / DEPTH;
+        if self.probe.is_some() && self.latency().is_none() {
+            // One that is urgent and one that is not.
+            most *= 2;
+        }
+        if flying > most.max(len) {
+            self.light = None;
+        } else if self.light.is_none() {
+            self.light = Some((id, now));
+        }
+    }
+
+    /// After the reads that start now: `held` if there would be more but for the
+    /// window.
+    pub(crate) fn held(&mut self, held: bool) {
+        self.round.full &= held;
     }
 
     fn end_round(&mut self, now: u64) {
@@ -175,17 +210,26 @@ impl Gauge {
             Some(_) => PROBE_AFTER,
             None => FIRST_PROBE_AFTER,
         };
-        if full && self.since >= after && self.probe == Probe::No {
-            self.probe = Probe::Draining;
+        if full && self.since >= after {
+            let round = u128::from(self.window) * 1_000_000_000 / u128::from(rate.max(1));
+            let round = u64::try_from(round).unwrap_or(u64::MAX);
+            self.probe = Some(now.saturating_add(round.saturating_mul(PATIENCE)));
         }
-        self.restart(now, true);
+        self.restart(now);
     }
 
-    fn restart(&mut self, now: u64, full: bool) {
+    fn end_probe(&mut self, now: u64) {
+        self.probe = None;
+        self.since = 0;
+        // The round it was in says nothing of the disk at full speed.
+        self.restart(now);
+    }
+
+    fn restart(&mut self, now: u64) {
         self.round = Round {
             from: now,
             bytes: 0,
-            full,
+            full: true,
         };
     }
 
@@ -219,7 +263,9 @@ mod tests {
         next: u32,
         bandwidth: u64,
         latency: u64,
+        /// Probes, and reads of others that are always there.
         probes: u32,
+        others: usize,
     }
 
     const BYTES: u32 = 128 << 10;
@@ -235,6 +281,7 @@ mod tests {
                 bandwidth,
                 latency,
                 probes: 0,
+                others: 0,
             }
         }
 
@@ -242,19 +289,20 @@ mod tests {
         fn run(&mut self, nanos: u64) {
             let end = self.clock + nanos;
             while self.clock < end {
-                let before = self.flying.len();
-                let first = self.next;
-                while self.flying.is_empty()
-                    || (self.flying.len() + 1) * BYTES as usize <= self.gauge.window()
+                let probing = self.gauge.probe.is_some();
+                self.gauge.turn(self.clock);
+                self.probes += u32::from(!probing && self.gauge.probe.is_some());
+                while self.flying.len() <= self.others
+                    || (self.flying.len() + 1) * BYTES as usize <= self.gauge.share().all
                 {
                     let start = self.busy.max(self.clock + self.latency);
                     self.busy = start + u64::from(BYTES) * 1_000_000_000 / self.bandwidth;
                     self.flying.push_back((self.next, self.busy));
+                    let flying = self.flying.len() * BYTES as usize;
+                    self.gauge.started(self.clock, self.next, BYTES, flying);
                     self.next += 1;
                 }
-                let count = (self.next - first) as usize;
-                self.probes += u32::from(before == 0 && count == 1);
-                self.gauge.started(self.clock, first, count, before, true);
+                self.gauge.held(true);
                 let (id, end) = self.flying.pop_front().unwrap();
                 self.clock = self.clock.max(end);
                 self.gauge.ended(self.clock, id, BYTES);
@@ -340,6 +388,34 @@ mod tests {
         assert_eq!(far.gauge.target(), 64 * MIB);
     }
 
+    /// Requirement: a round that was short by chance is not what the disk can do,
+    /// nor is a light read a cache answered; two of them are.
+    #[test]
+    fn once_is_not_enough() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(1000 * MILLI);
+        let (known, right) = (line.gauge.bandwidth(), line.gauge.target());
+        let round = |gauge: &mut Gauge, clock: u64| {
+            gauge.restart(clock);
+            let window = gauge.target() as u32;
+            gauge.ended(clock + 1000, u32::MAX, window);
+            gauge.turn(clock + 1000);
+        };
+        round(&mut line.gauge, line.clock);
+        assert!(line.gauge.bandwidth().abs_diff(known) <= known / 100);
+        round(&mut line.gauge, line.clock + 1000);
+        assert!(line.gauge.bandwidth() > 100 * known);
+
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(1000 * MILLI);
+        for quick in 1..=2 {
+            line.gauge.started(line.clock, 0, BYTES, BYTES as usize);
+            line.gauge.ended(line.clock + 1000, 0, BYTES);
+            let same = line.gauge.target() >= right * 9 / 10;
+            assert_eq!(same, quick == 1, "{}", line.gauge.target());
+        }
+    }
+
     /// Requirement: with little to read what is measured is not the disk, and
     /// what is known of it stays: with a read at a time, and with always one on
     /// the disk when the next starts.
@@ -351,7 +427,10 @@ mod tests {
             let known = line.gauge.bandwidth();
             let mut clock = line.busy;
             for id in 1..10_000 {
-                line.gauge.started(clock, id, 1, before, false);
+                line.gauge.turn(clock);
+                line.gauge
+                    .started(clock, id, 16 << 10, (before + 1) * (16 << 10));
+                line.gauge.held(false);
                 clock += line.latency;
                 line.gauge.ended(clock, id - before as u32, 16 << 10);
                 clock += MILLI;
@@ -360,25 +439,74 @@ mod tests {
         }
     }
 
-    /// Requirement: the latency is of a read that has the disk to itself from
-    /// its start to its end.
+    /// Requirement: the latency is of a read with little on the disk from its
+    /// start to its end, and that gave some bytes.
     #[test]
     fn a_read_with_others_does_not_tell_the_latency() {
         let mut gauge = Gauge::new(MIB / 2, 64 * MIB);
-        // Two at once, and one with another there before.
-        gauge.started(0, 0, 2, 0, true);
-        gauge.ended(500, 0, BYTES);
-        gauge.started(500, 2, 1, 1, true);
-        gauge.ended(900, 2, BYTES);
-        gauge.ended(1000, 1, BYTES);
-        // One that another joins.
-        gauge.started(1000, 3, 1, 0, true);
-        gauge.started(1100, 4, 1, 1, true);
-        gauge.ended(1500, 3, BYTES);
-        gauge.ended(1600, 4, BYTES);
+        const LONG: u32 = 2 * BYTES;
+        let flying = |reads: u32| (reads * LONG) as usize;
+        // One that another joins, and the other.
+        gauge.started(0, 0, LONG, flying(1));
+        gauge.started(100, 1, LONG, flying(2));
+        gauge.ended(500, 0, LONG);
+        gauge.ended(600, 1, LONG);
+        // One without bytes: an error, or past the end of the file.
+        gauge.started(1000, 2, LONG, flying(1));
+        gauge.ended(1001, 2, 0);
         assert_eq!(gauge.latency(), None);
-        gauge.started(2000, 5, 1, 0, true);
-        gauge.ended(2300, 5, BYTES);
+        gauge.started(2000, 3, LONG, flying(1));
+        gauge.ended(2300, 3, LONG);
         assert_eq!(gauge.latency(), Some(300));
+        // Two short ones are as little as a long one.
+        gauge.started(3000, 4, BYTES, BYTES as usize);
+        gauge.started(3000, 5, BYTES, flying(1));
+        gauge.ended(3400, 4, BYTES);
+        assert_eq!(gauge.latency(), Some(400));
+    }
+
+    /// Requirement: reads that are always there, less than what the disk reads in
+    /// its latency, do not keep it from being known, and followed.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
+    fn the_window_is_right_with_others_there() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.others = 2;
+        line.run(100 * MILLI);
+        line.is_right();
+        for latency in [1_000_000, 320_000] {
+            line.latency = latency;
+            line.run(6_000 * MILLI);
+            line.is_right();
+        }
+    }
+
+    /// Requirement: a probe that gets nowhere is over by itself, when it said.
+    #[test]
+    fn a_probe_does_not_last() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        let mut probed = 0;
+        while line.probes < 3 {
+            line.run(1);
+            if line.gauge.probe.is_none() {
+                assert_eq!(line.gauge.patience(line.clock), u64::MAX);
+                continue;
+            }
+            // Nothing ends from here on.
+            let window = line.gauge.target();
+            assert!(line.gauge.share().all <= window / 8);
+            let known = line.gauge.latency();
+            let patience = line.gauge.patience(line.clock);
+            let round = window as u64 * 1_000_000_000 / line.bandwidth;
+            assert!(patience <= 5 * round, "{patience}");
+            line.gauge.turn(line.clock + patience - 1);
+            assert!(line.gauge.share().all < window);
+            line.gauge.turn(line.clock + patience);
+            assert_eq!(line.gauge.share().all, window);
+            assert_eq!(line.gauge.latency(), known);
+            line.clock += patience;
+            probed += 1;
+        }
+        assert!(probed >= 2);
     }
 }

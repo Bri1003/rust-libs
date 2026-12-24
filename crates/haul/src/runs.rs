@@ -72,6 +72,20 @@ impl Runs {
         Some(first)
     }
 
+    /// Takes some pages of the free run that starts at `run`.
+    pub(crate) fn cut(&mut self, run: u32, first: u32, pages: u32) {
+        let end = run + self.long[run as usize];
+        debug_assert!(run <= first && first + pages <= end);
+        self.unlink(run);
+        if run < first {
+            self.link(run, first - run);
+        }
+        if first + pages < end {
+            self.link(first + pages, end - first - pages);
+        }
+        self.free -= pages;
+    }
+
     /// Gives back pages taken before, and says how long the free run they are
     /// in is now.
     pub(crate) fn give(&mut self, first: u32, pages: u32) -> u32 {
@@ -188,6 +202,16 @@ mod tests {
                             assert!(there.into_iter().any(|l| l == long));
                         }
                     }
+                } else if rng.one_in(5) && used.contains(&false) {
+                    // From the middle of a run.
+                    let any = (0..).map(|_| rng.below(PAGES as u64) as usize);
+                    let inside = any.into_iter().find(|page| !used[*page]).unwrap();
+                    let from = used[..inside].iter().rposition(|u| *u).map_or(0, |u| u + 1);
+                    let free = used[inside..].iter().take_while(|u| !**u).count();
+                    let pages = rng.below(free as u64) as usize + 1;
+                    runs.cut(from as u32, inside as u32, pages as u32);
+                    used[inside..inside + pages].fill(true);
+                    taken.push((inside as u32, pages as u32));
                 } else {
                     let pages = rng.below(most) as u32 + 1;
                     let longest = used.split(|u| *u).map(<[bool]>::len).max().unwrap();

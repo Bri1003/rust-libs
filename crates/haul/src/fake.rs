@@ -34,8 +34,8 @@ pub(crate) struct World {
     pub(crate) short: u64,
     /// One in so many ends only if called back.
     pub(crate) stuck: u64,
-    /// Bytes of each file.
-    pub(crate) files: Vec<u64>,
+    /// Bytes of each file that is open.
+    pub(crate) files: Vec<Option<u64>>,
     /// Every read started.
     pub(crate) started: Vec<Piece>,
     /// Those that did not give what is in the file.
@@ -114,6 +114,12 @@ impl World {
         self.flying.len()
     }
 
+    /// The calls so far ended the wait of the last turn, as they do when the
+    /// thread is in it: they do not end the next.
+    pub(crate) fn heard(&mut self) {
+        self.woken = false;
+    }
+
     fn one_in(&mut self, n: u64) -> bool {
         n > 0 && self.rng.one_in(n)
     }
@@ -123,7 +129,8 @@ impl World {
             let (a, b) = (pages(&piece), pages(&other.piece));
             assert!(a.end <= b.start || b.end <= a.start, "{a:?} and {b:?}");
         }
-        let there = self.files[piece.file as usize].saturating_sub(piece.at);
+        let bytes = self.files[piece.file as usize].expect("it is open");
+        let there = bytes.saturating_sub(piece.at);
         let mut got = Ok(there.min(piece.len.into()) as u32);
         if self.one_in(self.broken) {
             got = Err(BROKEN);
@@ -174,16 +181,28 @@ impl Door for Call {
     fn open(&self, path: &Path) -> io::Result<u32> {
         let len = path.to_str().and_then(|len| len.parse().ok());
         let mut world = self.0.lock().unwrap();
-        world.files.push(len.ok_or(io::ErrorKind::NotFound)?);
-        Ok(world.files.len() as u32 - 1)
+        let len: u64 = len.ok_or(io::ErrorKind::NotFound)?;
+        let free = world.files.iter().position(Option::is_none);
+        let number = free.unwrap_or(world.files.len());
+        if number == world.files.len() {
+            world.files.push(None);
+        }
+        world.files[number] = Some(len);
+        Ok(number as u32)
+    }
+
+    fn close(&self, file: u32) {
+        let mut world = self.0.lock().unwrap();
+        assert!(world.flying.iter().all(|flying| flying.piece.file != file));
+        assert!(world.files[file as usize].take().is_some());
+    }
+
+    fn close_all(&self) {
+        self.0.lock().unwrap().files.clear();
     }
 
     fn wake(&self) {
         self.0.lock().unwrap().woken = true;
-    }
-
-    fn shut(&self) {
-        self.0.lock().unwrap().files.clear();
     }
 
     fn name(&self) -> &'static str {
@@ -212,14 +231,15 @@ unsafe impl System for Disk {
         }
     }
 
-    fn wait(&mut self, ended: &mut Vec<Ended>, block: bool) {
+    fn wait(&mut self, ended: &mut Vec<Ended>, most: u64) {
         let mut guard = self.world();
         let world = &mut *guard;
         let next = world.flying.iter().filter_map(|f| f.end).min();
+        let limit = (most < u64::MAX).then(|| world.clock + most);
+        let next = next.into_iter().chain(limit).min();
         let woken = std::mem::take(&mut world.woken);
-        world.blocked = block && !woken && next.is_none();
+        world.blocked = !woken && next.is_none();
         if let Some(next) = next
-            && block
             && !woken
         {
             world.clock = world.clock.max(next);

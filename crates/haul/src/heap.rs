@@ -1,10 +1,19 @@
-//! A heap of slots, the least key first, in which a slot is also changed and
-//! taken out from where it is.
+//! Heaps of slots, one for each class of them, the least key first, in which a
+//! slot is also changed and taken out from where it is.
 
 #![forbid(unsafe_code)]
 
-/// The place of a slot that is not in the heap.
+/// The place of a slot that is in no heap.
 const NOWHERE: u32 = u32::MAX;
+
+/// Heaps there are.
+pub(crate) const CLASSES: usize = 4;
+
+/// A place has the class in the bits from here on.
+const CLASS: u32 = 30;
+
+/// Slots there can be.
+pub(crate) const MOST: usize = (1 << CLASS) - 1;
 
 /// Children of a place: with four, a key moves through half the levels, and
 /// the ones it is compared with are side by side.
@@ -26,104 +35,131 @@ impl Key {
     pub(crate) const fn is_urgent(self) -> bool {
         self.0 >> 63 == 0
     }
+
+    /// Another rank for who came then.
+    pub(crate) const fn ranked(self, urgent: bool, order: u64) -> Self {
+        Self::new(urgent, order, self.1 & !(1 << 63))
+    }
 }
 
+type Item = (Key, u32);
+
 #[derive(Debug)]
-pub(crate) struct Heap {
-    items: Vec<(Key, u32)>,
-    /// Where each slot is in `items`.
+pub(crate) struct Heaps {
+    items: [Vec<Item>; CLASSES],
+    /// Where each slot is: its class, and where in the items of that.
     place: Vec<u32>,
 }
 
-impl Heap {
+/// The class and the place in it.
+const fn split(place: u32) -> (usize, usize) {
+    ((place >> CLASS) as usize, place as usize & MOST)
+}
+
+impl Heaps {
     /// For the slots from 0 to `slots`: nothing is allocated after.
     pub(crate) fn new(slots: usize) -> Self {
+        assert!(slots <= MOST);
         Self {
-            items: Vec::with_capacity(slots),
+            items: std::array::from_fn(|_| Vec::with_capacity(slots)),
             place: vec![NOWHERE; slots],
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.items.len()
+        self.items.iter().map(Vec::len).sum()
     }
 
-    /// The least key, and whose it is.
-    pub(crate) fn first(&self) -> Option<(Key, u32)> {
-        self.items.first().copied()
+    /// The least key of the classes under one, and whose it is.
+    pub(crate) fn first(&self, under: usize) -> Option<Item> {
+        let firsts = self.items[..under].iter().filter_map(|items| items.first());
+        firsts.min().copied()
     }
 
     /// The key of a slot, if it is in.
     pub(crate) fn key(&self, slot: u32) -> Option<Key> {
-        let item = self.items.get(self.place[slot as usize] as usize)?;
-        Some(item.0)
+        let place = self.place[slot as usize];
+        let (class, at) = split(place);
+        (place != NOWHERE).then(|| self.items[class][at].0)
     }
 
-    /// Puts a slot that is not in.
-    pub(crate) fn put(&mut self, slot: u32, key: Key) {
+    /// Puts a slot that is not in, in a class.
+    pub(crate) fn put(&mut self, slot: u32, class: usize, key: Key) {
         debug_assert_eq!(self.place[slot as usize], NOWHERE);
-        self.items.push((key, slot));
-        self.rise(self.items.len() - 1, (key, slot));
+        let at = self.items[class].len();
+        self.items[class].push((key, slot));
+        self.rise(class, at, (key, slot));
     }
 
     /// Another key for a slot that is in.
     pub(crate) fn change(&mut self, slot: u32, key: Key) {
-        self.settle(self.place[slot as usize] as usize, (key, slot));
+        let (class, at) = split(self.place[slot as usize]);
+        self.settle(class, at, (key, slot));
     }
 
     /// Takes a slot out; false if it is not in.
     pub(crate) fn take(&mut self, slot: u32) -> bool {
-        let at = std::mem::replace(&mut self.place[slot as usize], NOWHERE) as usize;
-        if at >= self.items.len() {
+        let place = std::mem::replace(&mut self.place[slot as usize], NOWHERE);
+        if place == NOWHERE {
             return false;
         }
-        let last = self.items.pop().expect("one is in");
-        if at < self.items.len() {
-            self.settle(at, last);
+        let (class, at) = split(place);
+        let last = self.items[class].pop().expect("one is in");
+        if at < self.items[class].len() {
+            self.settle(class, at, last);
         }
         true
     }
 
+    /// Takes out all.
+    pub(crate) fn clear(&mut self) {
+        self.items.iter_mut().for_each(Vec::clear);
+        self.place.fill(NOWHERE);
+    }
+
     /// `item` from `at`, which is free, to where it belongs.
-    fn settle(&mut self, at: usize, item: (Key, u32)) {
-        if at > 0 && item.0 < self.items[(at - 1) / WAYS].0 {
-            self.rise(at, item);
+    fn settle(&mut self, class: usize, at: usize, item: Item) {
+        if at > 0 && item.0 < self.items[class][(at - 1) / WAYS].0 {
+            self.rise(class, at, item);
         } else {
-            self.sink(at, item);
+            self.sink(class, at, item);
         }
     }
 
-    fn rise(&mut self, mut at: usize, item: (Key, u32)) {
+    fn rise(&mut self, class: usize, mut at: usize, item: Item) {
         while at > 0 {
             let up = (at - 1) / WAYS;
-            if self.items[up].0 <= item.0 {
+            let above = self.items[class][up];
+            if above.0 <= item.0 {
                 break;
             }
-            self.set(at, self.items[up]);
+            self.set(class, at, above);
             at = up;
         }
-        self.set(at, item);
+        self.set(class, at, item);
     }
 
-    fn sink(&mut self, mut at: usize, item: (Key, u32)) {
+    fn sink(&mut self, class: usize, mut at: usize, item: Item) {
         loop {
+            let items = &self.items[class];
             let from = at * WAYS + 1;
-            let to = (from + WAYS).min(self.items.len());
-            let Some(least) = (from..to).min_by_key(|child| self.items[*child].0) else {
+            let to = (from + WAYS).min(items.len());
+            let Some(least) = (from..to).min_by_key(|child| items[*child].0) else {
                 break;
             };
-            if item.0 <= self.items[least].0 {
+            let below = items[least];
+            if item.0 <= below.0 {
                 break;
             }
-            self.set(at, self.items[least]);
+            self.set(class, at, below);
             at = least;
         }
-        self.set(at, item);
+        self.set(class, at, item);
     }
 
-    fn set(&mut self, at: usize, item: (Key, u32)) {
-        self.items[at] = item;
-        self.place[item.1 as usize] = at as u32;
+    fn set(&mut self, class: usize, at: usize, item: Item) {
+        self.items[class][at] = item;
+        self.place[item.1 as usize] = ((class << CLASS) | at) as u32;
     }
 }
 
@@ -143,6 +179,8 @@ mod tests {
             for order in orders {
                 for arrival in [0, 1, (1 << 63) - 1] {
                     all.push(Key::new(urgent, order, arrival));
+                    let other = Key::new(!urgent, !order, arrival);
+                    assert_eq!(other.ranked(urgent, order), all[all.len() - 1]);
                     assert_eq!(all[all.len() - 1].is_urgent(), urgent);
                 }
             }
@@ -151,14 +189,15 @@ mod tests {
     }
 
     /// Requirement: whatever goes in, out and from a key to another, the first
-    /// is the least.
+    /// is the least, of all and of the classes under any.
     #[test]
     fn the_first_is_the_least() {
         const SLOTS: u32 = 50;
         for seed in 0..if cfg!(miri) { 3 } else { 200 } {
             let _seed = Seed(seed);
             let mut rng = Rng::new(seed);
-            let mut heap = Heap::new(SLOTS as usize);
+            let mut heap = Heaps::new(SLOTS as usize);
+            let class = |slot: u32| slot as usize % CLASSES;
             let mut model = BTreeMap::new();
             let mut key_of = [None; SLOTS as usize];
             for arrival in 0..500 {
@@ -179,14 +218,20 @@ mod tests {
                         *old = None;
                     }
                     None => {
-                        heap.put(slot, key);
+                        heap.put(slot, class(slot), key);
                         model.insert(key, slot);
                         *old = Some(key);
                     }
                 }
                 assert_eq!(heap.len(), model.len());
-                assert_eq!(heap.first(), model.iter().next().map(|(k, s)| (*k, *s)));
+                for under in 0..=CLASSES {
+                    let mut least = model.iter().filter(|(_, slot)| class(**slot) < under);
+                    assert_eq!(heap.first(under), least.next().map(|(k, s)| (*k, *s)));
+                }
             }
+            heap.clear();
+            assert_eq!((heap.len(), heap.first(CLASSES)), (0, None));
+            assert!((0..SLOTS).all(|slot| heap.key(slot).is_none()));
         }
     }
 }

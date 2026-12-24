@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 
+use crate::locks::{lock, wait};
 use crate::sync::{Condvar, Mutex, MutexGuard};
 
 pub(crate) struct Outbox<T> {
@@ -40,7 +41,7 @@ impl<T> Outbox<T> {
 
     pub(crate) fn putting(&self) -> Putting<'_, T> {
         Putting {
-            inside: self.inside.lock().unwrap(),
+            inside: lock(&self.inside),
             ready: &self.ready,
             put: 0,
         }
@@ -48,7 +49,7 @@ impl<T> Outbox<T> {
 
     /// The next outcome, waited for; `None` when there will be no other.
     pub(crate) fn next(&self) -> Option<T> {
-        let mut inside = self.inside.lock().unwrap();
+        let mut inside = lock(&self.inside);
         loop {
             if let Some(item) = inside.items.pop_front() {
                 return Some(item);
@@ -57,19 +58,19 @@ impl<T> Outbox<T> {
                 return None;
             }
             inside.waiting += 1;
-            inside = self.ready.wait(inside).unwrap();
+            inside = wait(&self.ready, inside);
             inside.waiting -= 1;
         }
     }
 
     /// The next outcome, if it is there.
     pub(crate) fn try_next(&self) -> Option<T> {
-        self.inside.lock().unwrap().items.pop_front()
+        lock(&self.inside).items.pop_front()
     }
 
     /// There will be no other.
     pub(crate) fn finish(&self) {
-        self.inside.lock().unwrap().over = true;
+        lock(&self.inside).over = true;
         self.ready.notify_all();
     }
 }

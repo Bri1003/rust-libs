@@ -7,14 +7,18 @@ use crate::plan::{Limits, Piece};
 
 /// The part any thread may call.
 pub(crate) trait Door: Send + Sync {
-    /// Opens a file for reading, and gives its number: they go from 0 up.
+    /// Opens a file for reading, and gives its number: the least that is free.
     fn open(&self, path: &Path) -> io::Result<u32>;
 
-    /// Has [`System::wait`] return, the one going on or the next.
-    fn wake(&self);
+    /// Closes a file: no read of it is on the disk, and none will be.
+    fn close(&self, file: u32);
 
-    /// Closes the files: no read of them is on the disk, and none will be.
-    fn shut(&self);
+    /// Closes them all.
+    fn close_all(&self);
+
+    /// Has [`System::wait`] return, the one going on or the next. It does not
+    /// panic: who lets a block go may call it.
+    fn wake(&self);
 
     /// Which system it is.
     fn name(&self) -> &'static str;
@@ -38,8 +42,9 @@ pub(crate) unsafe trait System {
     unsafe fn start(&mut self, pieces: &[Piece]);
 
     /// Adds to `ended` the reads that have ended, up to what it has room for.
-    /// If `block`, waits until there is one, or for [`Door::wake`].
-    fn wait(&mut self, ended: &mut Vec<Ended>, block: bool);
+    /// With none it waits until there is one, or for [`Door::wake`], or for so
+    /// many nanoseconds, more or less; [`u64::MAX`] is for ever.
+    fn wait(&mut self, ended: &mut Vec<Ended>, most: u64);
 
     /// Asks for what was started to end early, if it can. It still ends.
     fn abort(&mut self);

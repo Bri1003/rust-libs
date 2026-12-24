@@ -18,7 +18,7 @@ mod rng;
 use std::hint::black_box;
 use std::time::Instant;
 
-use plan::{Ask, Limits, Plan, Rank, Ticket};
+use plan::{Ask, Limits, Plan, Rank, Room, Share, Ticket};
 use rng::Rng;
 
 const LIMITS: Limits = Limits {
@@ -26,6 +26,15 @@ const LIMITS: Limits = Limits {
     most: 64,
     depth: 256,
 };
+
+/// An arena that is never full.
+struct Endless;
+
+impl Room for Endless {
+    fn take(&mut self, _: u32, _: bool, _: bool) -> Option<u32> {
+        Some(0)
+    }
+}
 
 const ROUNDS: usize = 9;
 const REQUESTS: u64 = 400_000;
@@ -47,6 +56,9 @@ fn ask(random: &mut Rng, places: u64) -> Ask {
 
 fn filled(waiting: usize, places: u64, random: &mut Rng) -> (Plan, Vec<Ticket>) {
     let mut plan = Plan::new(waiting + 64, 1 << 20, LIMITS);
+    for file in 0..4 {
+        plan.open(file);
+    }
     let tickets = (0..waiting).map(|_| plan.add(&ask(random, places), |_| ()));
     let tickets = tickets.collect();
     (plan, tickets)
@@ -76,7 +88,7 @@ fn main() {
             time(name, waiting, || {
                 let mut done = 0;
                 while done < REQUESTS {
-                    let piece = plan.next(usize::MAX / 2, |_, _| Some(0)).unwrap();
+                    let piece = plan.next(Share::of(usize::MAX / 2), Endless).unwrap();
                     let mut ended = 0;
                     plan.end(black_box(piece).id, Ok(piece.len), |event| {
                         ended += u64::from(matches!(event, plan::Event::Done(..)));

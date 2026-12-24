@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use crate::block::Block;
 use crate::memory::Memory;
 use crate::plan::{PAGE, View};
+use crate::rng::{Rng, Seed};
 use crate::store::Store;
 
 /// A store and how many times it called.
@@ -53,7 +54,7 @@ fn a_page_is_free_when_nobody_is_in_it() {
 #[test]
 fn some_pages_are_for_the_urgent() {
     let (store, _) = store(64);
-    assert_eq!(store.longest(), 56);
+    assert_eq!(store.longest(), 32);
     let mut pages = store.pages();
     let first = pages.take(8, true).unwrap();
     assert!(first < 56);
@@ -88,6 +89,157 @@ fn who_waits_is_called_when_there_is_enough() {
         assert_eq!(calls.load(Relaxed), called, "{gone}");
     }
     assert!(store.pages().take(24, false).is_some());
+}
+
+/// Requirement: whoever takes pages, lets them go or waits with a place kept, no
+/// page is lost or of two; and who asked in vain is called as soon as there is
+/// what it asked for.
+#[test]
+fn no_page_is_lost_and_nobody_is_forgotten() {
+    const PAGES: u32 = 96;
+    const MAIN: usize = 84;
+    for seed in 0..if cfg!(miri) { 3 } else { 2000 } {
+        let _seed = Seed(seed);
+        let mut rng = Rng::new(seed);
+        let (store, _) = store(PAGES);
+        let mut pages = store.pages();
+        let mut used = [false; PAGES as usize];
+        let mut taken: Vec<(u32, u32)> = Vec::new();
+        // Asked for in vain, and the one that waits.
+        let mut asked: Vec<(u32, bool)> = Vec::new();
+        let mut first: Option<u32> = None;
+        for _ in 0..300 {
+            match rng.below(9) {
+                0 => {
+                    first = rng.one_in(4).then(|| 1 + rng.below(48) as u32);
+                    pages.wait(first);
+                    asked.clear();
+                    pages.look_again();
+                }
+                1..=4 => {
+                    let most = 1 + rng.below(30);
+                    let count = 1 + rng.below(most) as u32;
+                    let urgent = rng.one_in(5);
+                    // The first of all is asked for before the others.
+                    let mut got = None;
+                    if let Some(count) = first {
+                        got = pages.take_place(count, false).map(|at| (at, count));
+                        if got.is_some() {
+                            first = None;
+                            pages.wait(None);
+                        }
+                    }
+                    if got.is_none() {
+                        got = pages.take(count, urgent).map(|at| (at, count));
+                        if got.is_none() {
+                            asked.push((count, urgent));
+                        }
+                    }
+                    if let Some((at, count)) = got {
+                        let mine = &mut used[at as usize..(at + count) as usize];
+                        assert!(mine.iter().all(|used| !used));
+                        assert!(at + count <= MAIN as u32 || urgent);
+                        mine.fill(true);
+                        taken.push((at, count));
+                    }
+                }
+                _ if taken.is_empty() => {}
+                _ => {
+                    let one = rng.below(taken.len() as u64) as usize;
+                    let (at, count) = taken.swap_remove(one);
+                    used[at as usize..(at + count) as usize].fill(false);
+                    if pages.let_go(at, count) {
+                        asked.clear();
+                    } else {
+                        for (count, urgent) in &asked {
+                            assert_eq!(pages.take(*count, *urgent), None);
+                        }
+                    }
+                }
+            }
+            let free = used.iter().filter(|used| !**used).count();
+            assert_eq!(pages.unused() as usize, free);
+        }
+        for (at, count) in taken {
+            pages.let_go(at, count);
+        }
+        pages.wait(None);
+        assert_eq!(pages.take(MAIN as u32, false), Some(0));
+        assert_eq!(pages.take(PAGES - MAIN as u32, true), Some(MAIN as u32));
+    }
+}
+
+/// Requirement: the place kept for who waits is where the fewest pages are held,
+/// those from long before counting most; it is another when so much has gone by
+/// that who is there may never go; and it stays for another who wants as much.
+#[test]
+fn a_place_is_kept_for_who_waits() {
+    let (store, calls) = store(64);
+    let mut pages = store.pages();
+    // Of the 56: all are taken but the last 6, by blocks of 5.
+    let blocks: Vec<u32> = (0..10).map(|_| pages.take(5, false).unwrap()).collect();
+    assert_eq!(blocks, (0..10).map(|i| i * 5).collect::<Vec<_>>());
+    assert_eq!(pages.take(20, false), None);
+    pages.wait(Some(20));
+    // An eighth of the arena goes to others, there and gone.
+    for _ in 0..8 {
+        let one = pages.take(1, false).unwrap();
+        pages.let_go(one, 1);
+    }
+    // The place is the last 20 pages: 6 are free, and nobody else has them.
+    assert_eq!((pages.take(1, false), pages.unused()), (None, 14));
+    assert!(pages.take(1, true).is_some_and(|at| at >= 56));
+    pages.wait(Some(20));
+    pages.let_go(0, 5);
+    assert_eq!(pages.take_place(20, false), None);
+    for at in [40, 45] {
+        assert!(!pages.let_go(at, 5));
+    }
+    assert_eq!(pages.take_place(20, false), None);
+    assert!(pages.let_go(35, 5), "it is told");
+    assert_eq!(pages.take_place(20, false), Some(36));
+    drop(pages);
+    assert_eq!(calls.load(Relaxed), 0);
+
+    // One who never goes is in the place: another is found.
+    let (store, _) = self::store(64);
+    let mut pages = store.pages();
+    assert_eq!(pages.take(56, false), Some(0));
+    for (at, count) in [(0, 15), (16, 24), (41, 15)] {
+        pages.let_go(at, count);
+    }
+    pages.wait(Some(30));
+    let mut gone = 0;
+    let place = loop {
+        if let Some(place) = pages.take_place(30, false) {
+            break place;
+        }
+        let one = pages.take(1, false).unwrap();
+        pages.let_go(one, 1);
+        gone += 1;
+        // The other that is held goes, after the place was chosen.
+        if gone == 20 {
+            pages.let_go(40, 1);
+        }
+    };
+    assert_eq!((place, gone), (16, 8 + 64));
+
+    // Given up, it is of all again, and there is another only later than before.
+    let (store, _) = self::store(64);
+    let mut pages = store.pages();
+    assert_eq!(pages.take(28, false), Some(0));
+    pages.wait(Some(32));
+    for later in [8, 16, 32] {
+        for _ in 0..later {
+            assert!(!pages.keeps_place());
+            let one = pages.take(1, false).unwrap();
+            pages.let_go(one, 1);
+        }
+        assert!(pages.keeps_place());
+        assert_eq!(pages.take(28, false), None);
+        pages.give_way();
+    }
+    assert_eq!(pages.take(28, false), Some(28));
 }
 
 /// Requirement: the memory lives as long as its last block.

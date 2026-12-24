@@ -8,18 +8,17 @@ mod unix;
 mod windows;
 
 #[cfg(all(unix, not(miri)))]
-pub(crate) use unix::open;
-#[cfg(all(windows, not(miri)))]
-pub(crate) use windows::system;
+pub(crate) use unix::{is_direct, open, through_cache};
 
-#[cfg(any(unix, miri))]
-pub(crate) fn system() -> std::io::Result<crate::hauler::Parts> {
+/// The systems there are here, the best first.
+pub(crate) const SYSTEMS: &[fn() -> std::io::Result<crate::hauler::Parts>] = &[
+    #[cfg(all(windows, not(miri)))]
+    windows::system,
     #[cfg(all(target_os = "linux", not(miri)))]
-    if let Ok(ring) = linux::system() {
-        return Ok(ring);
-    }
-    crate::pool::system()
-}
+    linux::system,
+    #[cfg(any(unix, miri))]
+    crate::pool::system,
+];
 
 /// Ends the process if it is dropped and not forgotten. A system that cannot
 /// wait for its reads must not go on: they would be written in memory that is

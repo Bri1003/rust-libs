@@ -4,11 +4,23 @@
 //! with bytes in it. The last to let it go frees it. A part of the pages is
 //! kept for urgent reads, which go there when the rest is full: so many blocks
 //! nobody has collected yet do not stop them.
+//!
+//! A read may find no pages in a row though there are enough, and shorter ones
+//! after it go on. Not to be passed for ever, once they have had some pages it
+//! keeps a *place*: a run of pages nobody else gets any more, which it has when
+//! all who are in it have gone. The place is the one with the fewest pages held
+//! by the time of the choice, those held since long before counting most; and
+//! when the others have had as many pages as the arena, it is chosen again, for
+//! who is in it may never go. A read is no longer than half of the arena, so
+//! there is always some for the others. If those that hold pages leave none of
+//! that either, the place is what stops all: then it is given up for a while,
+//! each time for longer.
 
 use std::ptr::NonNull;
 
+use crate::locks::lock;
 use crate::memory::Memory;
-use crate::plan::{PAGE, RESERVE, View};
+use crate::plan::{PAGE, RESERVE, Room, View};
 use crate::runs::Runs;
 use crate::sync::{Mutex, MutexGuard};
 
@@ -26,12 +38,37 @@ pub(crate) struct Pages {
     spare: Runs,
     /// Of each page.
     holders: Vec<u32>,
-    /// How many pages in a row were asked for last, and for an urgent read or
-    /// not, if there were none.
-    wanted: Option<(u32, bool)>,
+    /// Of each page, what `taken` was when it was taken last.
+    since: Vec<u32>,
+    /// Pages taken so far, round and round.
+    taken: u32,
+    /// The fewest pages in a row somebody asked for in vain since the last
+    /// [`look_again`](Self::look_again): for a read that is not urgent, and for
+    /// one that is.
+    wanted: [u32; 2],
+    waiting: Option<Waiting>,
     #[cfg(test)]
     guard: Option<crate::memory::Guard>,
 }
+
+/// The first read that waits for its pages.
+#[derive(Clone, Copy)]
+struct Waiting {
+    count: u32,
+    /// `taken`, when it began to wait or when its place was chosen; after how
+    /// many pages more there is another choice.
+    from: u32,
+    patience: u32,
+    /// The first page of its place.
+    place: Option<u32>,
+    /// Pages of the place nobody holds: they are not in the runs.
+    free: u32,
+    /// How many times a place was given up.
+    given_up: u32,
+}
+
+/// Nobody asked for so few pages.
+const NOTHING: u32 = u32::MAX;
 
 impl Store {
     pub(crate) fn new(memory: Memory, wake: Box<dyn Fn() + Send + Sync>) -> Self {
@@ -42,7 +79,10 @@ impl Store {
                 main: Runs::new(pages - spare),
                 spare: Runs::new(spare),
                 holders: vec![0; pages as usize],
-                wanted: None,
+                since: vec![0; pages as usize],
+                taken: 0,
+                wanted: [NOTHING; 2],
+                waiting: None,
                 #[cfg(test)]
                 guard: None,
             }),
@@ -59,13 +99,14 @@ impl Store {
         self.memory.len()
     }
 
-    /// Pages of the longest read that can ever be had.
+    /// Pages of the longest read there may be: with one that waits for so many
+    /// there is still room for the others.
     pub(crate) fn longest(&self) -> u32 {
-        self.pages().main.len()
+        ((self.len() / PAGE) as u32 / 2).max(1)
     }
 
     pub(crate) fn pages(&self) -> MutexGuard<'_, Pages> {
-        self.pages.lock().unwrap()
+        lock(&self.pages)
     }
 
     /// The bytes of a view.
@@ -92,6 +133,21 @@ impl Store {
     }
 }
 
+impl Room for &Store {
+    fn take(&mut self, pages: u32, urgent: bool, waited: bool) -> Option<u32> {
+        let mut all = self.pages();
+        if waited {
+            all.take_place(pages, urgent)
+        } else {
+            all.take(pages, urgent)
+        }
+    }
+
+    fn wait(&mut self, first: Option<(u32, bool)>) {
+        self.pages().wait(first.map(|(pages, _)| pages));
+    }
+}
+
 impl Pages {
     /// The first of `count` pages in a row, with one holder each.
     pub(crate) fn take(&mut self, count: u32, urgent: bool) -> Option<u32> {
@@ -99,15 +155,155 @@ impl Pages {
         if first.is_none() && urgent {
             first = self.spare.take(count).map(|at| at + self.main.len());
         }
-        self.wanted = match first {
-            Some(_) => None,
-            None => Some((count, urgent)),
+        let Some(first) = first else {
+            let wanted = &mut self.wanted[usize::from(urgent)];
+            *wanted = count.min(*wanted);
+            return None;
         };
-        let first = first?;
+        self.hand_out(first, count);
+        if let Some(waiting) = self.waiting
+            && self.taken.wrapping_sub(waiting.from) >= waiting.patience
+        {
+            self.choose_place();
+        }
+        Some(first)
+    }
+
+    /// The same for the read that waits: in its place, or anywhere.
+    pub(crate) fn take_place(&mut self, count: u32, urgent: bool) -> Option<u32> {
+        if let Some(waiting) = self.waiting
+            && let Some(place) = waiting.place
+            && waiting.free == count
+        {
+            self.waiting = None;
+            self.hand_out(place, count);
+            return Some(place);
+        }
+        self.take(count, urgent)
+    }
+
+    fn hand_out(&mut self, first: u32, count: u32) {
         #[cfg(test)]
         self.shut(first, count, false);
-        self.holders[first as usize..][..count as usize].fill(1);
-        Some(first)
+        let pages = first as usize..(first + count) as usize;
+        self.holders[pages.clone()].fill(1);
+        self.since[pages].fill(self.taken);
+        self.taken = self.taken.wrapping_add(count);
+    }
+
+    /// What was asked for in vain so far is asked for again, or wanted no more.
+    pub(crate) fn look_again(&mut self) {
+        self.wanted = [NOTHING; 2];
+    }
+
+    /// The pages in a row the first read without wants, if there is one. Another
+    /// first does not wait from the start again, or none would ever be there for
+    /// long enough.
+    pub(crate) fn wait(&mut self, count: Option<u32>) {
+        let before = self.waiting;
+        if before.map(|waiting| waiting.count) == count {
+            return;
+        }
+        self.leave_place();
+        let (from, patience) = match before {
+            Some(waiting) if waiting.place.is_some() => (self.taken, 0),
+            Some(waiting) => (waiting.from, waiting.patience),
+            None => (self.taken, self.holders.len() as u32 / RESERVE),
+        };
+        self.waiting = count.map(|count| Waiting {
+            count,
+            from,
+            patience,
+            place: None,
+            free: 0,
+            given_up: before.map_or(0, |waiting| waiting.given_up),
+        });
+    }
+
+    /// Whether some pages are only for the read that waits.
+    pub(crate) fn keeps_place(&self) -> bool {
+        self.waiting.is_some_and(|waiting| waiting.place.is_some())
+    }
+
+    /// Gives up the place, and chooses another only after twice as many pages as
+    /// before went to others.
+    pub(crate) fn give_way(&mut self) {
+        self.leave_place();
+        if let Some(waiting) = &mut self.waiting {
+            waiting.given_up = (waiting.given_up + 1).min(16);
+            let first = self.holders.len() as u32 / RESERVE;
+            waiting.patience = first.saturating_mul(1 << waiting.given_up);
+            waiting.from = self.taken;
+        }
+    }
+
+    /// Pages nobody holds from one on, up to another.
+    fn unheld(&self, from: u32, to: u32) -> u32 {
+        let holders = &self.holders[from as usize..to as usize];
+        holders.iter().take_while(|holders| **holders == 0).count() as u32
+    }
+
+    /// Gives the free pages of the place back to all.
+    fn leave_place(&mut self) {
+        if let Some(waiting) = &mut self.waiting
+            && let Some(mut at) = waiting.place.take()
+        {
+            let to = at + waiting.count;
+            while at < to {
+                let free = self.unheld(at, to);
+                if free > 0 {
+                    self.main.give(at, free);
+                }
+                at += free + 1;
+            }
+        }
+    }
+
+    /// Keeps a place, or another, for the read that waits.
+    fn choose_place(&mut self) {
+        self.leave_place();
+        let Some(waiting) = self.waiting else {
+            return;
+        };
+        let Waiting { count, from, .. } = waiting;
+        // One who was there already counts more than all who came since.
+        let weight = |page: u32| {
+            let old = self.since[page as usize].wrapping_sub(from) as i32;
+            match self.holders[page as usize] {
+                0 => 0,
+                _ if old < 0 => 1 << 32,
+                _ => 1u64,
+            }
+        };
+        let mut sum: u64 = (0..count).map(weight).sum();
+        let mut best = (sum, 0);
+        for first in 1..=self.main.len() - count {
+            sum = sum + weight(first + count - 1) - weight(first - 1);
+            best = best.min((sum, first));
+        }
+        let place = best.1;
+        let to = place + count;
+        // A free run may begin before it.
+        let before = self.holders[..place as usize].iter().rev();
+        let before = before.take_while(|holders| **holders == 0).count() as u32;
+        let (mut at, mut free) = (place, 0);
+        while at < to {
+            let some = self.unheld(at, to);
+            if some > 0 {
+                let run = if at == place { place - before } else { at };
+                self.main.cut(run, at, some);
+                free += some;
+            }
+            at += some + 1;
+        }
+        self.waiting = Some(Waiting {
+            count,
+            from: self.taken,
+            patience: self.holders.len() as u32,
+            place: Some(place),
+            free,
+            ..waiting
+        });
     }
 
     /// One more holder for the pages of a view.
@@ -120,7 +316,7 @@ impl Pages {
     }
 
     /// One holder less for some pages; true if what is free now is enough for
-    /// the read that waits.
+    /// one that was asked for in vain.
     pub(crate) fn let_go(&mut self, first: u32, count: u32) -> bool {
         let mut enough = false;
         let mut from = first;
@@ -136,7 +332,7 @@ impl Pages {
         enough |= self.free(from, first + count);
         if enough {
             // One wake is enough.
-            self.wanted = None;
+            self.look_again();
         }
         enough
     }
@@ -149,23 +345,38 @@ impl Pages {
         #[cfg(test)]
         self.shut(from, to - from, true);
         let main = self.main.len();
-        let long = if from < main {
-            self.main.give(from, to - from)
-        } else {
-            self.spare.give(from - main, to - from)
-        };
-        self.wanted
-            .is_some_and(|(count, urgent)| long >= count && (urgent || from < main))
+        let [any, urgent] = self.wanted;
+        if from >= main {
+            return self.spare.give(from - main, to - from) >= urgent;
+        }
+        let mut enough = false;
+        let mut place = (to, to);
+        if let Some(waiting) = &mut self.waiting
+            && let Some(first) = waiting.place
+        {
+            place = (first, first + waiting.count);
+            let inside = to.min(place.1).saturating_sub(from.max(first));
+            waiting.free += inside;
+            enough = inside > 0 && waiting.free == waiting.count;
+        }
+        for (from, to) in [(from, to.min(place.0)), (from.max(place.1), to)] {
+            if from < to {
+                enough |= self.main.give(from, to - from) >= any.min(urgent);
+            }
+        }
+        enough
     }
 
     /// Pages nobody holds.
     pub(crate) fn unused(&self) -> u32 {
-        self.main.free() + self.spare.free()
+        let place = self.waiting.map_or(0, |waiting| waiting.free);
+        self.main.free() + self.spare.free() + place
     }
 }
 
 /// In the tests of real reads what is free cannot be touched: not by a block
-/// that is gone, nor by a system still writing where it was told to.
+/// that is gone, nor by a read that starts there. One that had started already
+/// goes on writing, for the system has the pages.
 #[cfg(test)]
 impl Store {
     pub(crate) fn guard(&self) {
