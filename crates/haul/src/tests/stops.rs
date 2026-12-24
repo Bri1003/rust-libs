@@ -213,6 +213,37 @@ fn a_thread_that_is_late_does_not_keep_the_window_small() {
     }
 }
 
+/// Requirement: the disk is known as well when what holds reads back is how many the
+/// system takes together, and when more of them end while the thread is late than it
+/// starts at a time.
+#[test]
+fn the_disk_is_known_with_many_short_reads() {
+    for (depth, late) in [(8, 0), (512, MILLI)] {
+        let mut world = World::new(1);
+        (world.bandwidth, world.latency, world.late) = (1_000_000_000, 90_000, late);
+        world.limits.depth = depth;
+        let mut rig = Rig::new(world, 32 << 8, 2000, Window::Measured);
+        let file = rig.open(1 << 50);
+        rig.submit(&far(file, 2000, 16 << 10, 0));
+        let mut next = 2000;
+        while rig.world().clock < 40 * MILLI {
+            rig.engine.turn();
+            for _ in rig.collect() {
+                rig.submit(&far(file, 1, 16 << 10, next));
+                next += 1;
+            }
+        }
+        // What is read in 4 ms, and a read of 256 KiB.
+        let (stats, window) = (rig.core.stats(), 4_000_000 + (256 << 10));
+        let case = format!("{depth}, {late}: {stats:?}");
+        assert!(
+            stats.bandwidth.abs_diff(1_000_000_000) < 200_000_000,
+            "{case}"
+        );
+        assert!(stats.window.abs_diff(window) < window / 5, "{case}");
+    }
+}
+
 /// Requirement: when a disk gives much less for a while, since others use it, once or
 /// again and again, an urgent read waits no longer for it than what is on the disk
 /// then takes, and half more than before once it is over; nine tenths of what the

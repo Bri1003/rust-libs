@@ -187,8 +187,8 @@ pub struct Stats {
     pub wanted: usize,
     /// Bytes there may be on the disk.
     pub window: usize,
-    /// Bytes per second of the disk, the last time it had a whole window to read;
-    /// 0 before it is known, and with a fixed window.
+    /// Bytes per second of the disk, the last time it had as much to read as there may
+    /// be on it; 0 before it is known, and with a fixed window.
     pub bandwidth: u64,
     /// Reads asked for.
     pub asked: u64,
