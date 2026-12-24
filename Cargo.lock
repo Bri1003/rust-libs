@@ -62,6 +62,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "haul"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "loom",
+ "windows-sys",
+]
+
+[[package]]
 name = "hold"
 version = "0.4.3"
 dependencies = [

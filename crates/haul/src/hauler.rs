@@ -1,0 +1,293 @@
+//! What the program calls.
+
+use std::fmt;
+use std::io;
+use std::path::Path;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::block::{Arena, Block};
+use crate::engine::{Core, Engine};
+use crate::error::Error;
+use crate::memory::Memory;
+use crate::os;
+use crate::plan::{PAGE, Rank, Ticket};
+use crate::store::Store;
+use crate::sync::Arc;
+use crate::system::{Door, System};
+
+/// How a [`Hauler`] is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// Bytes of the memory the reads go to, and stay in while their
+    /// [`Block`]s live. Rounded up to whole pages of 4 KiB, and to
+    /// [`Config::LEAST_ARENA`]. An eighth of it is kept for urgent reads.
+    pub arena: usize,
+    /// Reads there can be between [`submit`](Hauler::submit) and
+    /// [`next`](Hauler::next): each costs some 150 bytes, from the start.
+    pub queue: usize,
+    /// Bytes on the disk at a time.
+    pub window: Window,
+}
+
+impl Config {
+    /// The smallest arena.
+    pub const LEAST_ARENA: usize = 4 << 20;
+}
+
+impl Default for Config {
+    /// 64 MiB, 16384 reads, and a window that is measured.
+    fn default() -> Self {
+        Self {
+            arena: 64 << 20,
+            queue: 16 << 10,
+            window: Window::Measured,
+        }
+    }
+}
+
+/// How many bytes are on the disk at a time, but for the urgent reads, which do
+/// not wait for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Window {
+    /// Four times the bandwidth of the disk by its latency, measured as it
+    /// reads.
+    #[default]
+    Measured,
+    /// These. No clock is ever read, so what is read, and in which order,
+    /// depends on the calls and on when reads end, not on how long they take.
+    Fixed(usize),
+}
+
+/// A file of a [`Hauler`], open as long as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileId(pub(crate) u32);
+
+/// Bytes to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Read {
+    /// From [`Hauler::open`].
+    pub file: FileId,
+    /// Where they start: anywhere.
+    pub at: u64,
+    /// How many: any number.
+    pub len: u32,
+    /// Which go first.
+    pub rank: Rank,
+    /// Comes back in [`Done`].
+    pub tag: u64,
+}
+
+/// The outcome of a [`Read`].
+#[derive(Debug)]
+pub struct Done {
+    /// Of the read.
+    pub tag: u64,
+    /// The bytes, or why not.
+    pub data: Result<Block, Error>,
+}
+
+/// Why no read of a [`submit`](Hauler::submit) was taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// There are not so many places in the queue.
+    Full,
+    /// After [`close`](Hauler::close).
+    Closed,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full => "the queue has no room for these reads",
+            Self::Closed => "the hauler is closed",
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// What a [`Hauler`] is doing, and what it has done since it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Stats {
+    /// Reads that wait for their turn.
+    pub queued: usize,
+    /// Reads of the system that are on the disk.
+    pub flying: usize,
+    /// Their bytes.
+    pub flying_bytes: usize,
+    /// Bytes of the arena nobody has.
+    pub free: usize,
+    /// Bytes there may be on the disk.
+    pub window: usize,
+    /// Bytes per second of the disk; 0 before it is known, and with a fixed
+    /// window.
+    pub bandwidth: u64,
+    /// Of a read with the disk to itself; zero as above.
+    pub latency: Duration,
+    /// Reads asked for.
+    pub asked: u64,
+    /// Those of them that went to the disk together with others.
+    pub joined: u64,
+    /// Those cancelled.
+    pub cancelled: u64,
+    /// Those that ended in another error.
+    pub failed: u64,
+    /// Reads of the system.
+    pub reads: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// Those the system had done before it let the thread go on: with many of
+    /// these the files are compressed, or on a disk that does not work this
+    /// way, and reads go one at a time.
+    pub at_once: u64,
+}
+
+/// Reads files on a thread of its own: the most urgent first, as many at a time
+/// as the disk needs to go at full speed and no more, into memory made once.
+///
+/// Any thread may call it, and collect the outcomes: they come in the order the
+/// disk gives them.
+///
+/// When it is dropped, what waits and what is on the disk is given up, and the
+/// drop waits for the system to be done with the memory. The [`Block`]s that are
+/// out stay good.
+pub struct Hauler {
+    core: Arc<Core>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for Hauler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Hauler").field(&self.stats()).finish()
+    }
+}
+
+/// Makes the part of a system that is of the thread that reads, on it.
+pub(crate) type Make = Box<dyn FnOnce(&Arc<Store>) -> io::Result<Box<dyn System>> + Send>;
+
+impl Hauler {
+    /// A hauler with its memory and its thread.
+    ///
+    /// # Errors
+    /// The system has no memory or no thread for it, or the numbers are past
+    /// what it can count.
+    pub fn new(config: Config) -> io::Result<Self> {
+        let bytes = config.arena.max(Config::LEAST_ARENA);
+        let (door, make) = os::system()?;
+        Self::on(config, bytes, door, make)
+    }
+
+    /// A hauler on a system, with an arena of any size.
+    pub(crate) fn on(
+        config: Config,
+        arena: usize,
+        door: Arc<dyn Door>,
+        make: Make,
+    ) -> io::Result<Self> {
+        let pages = u32::try_from(arena.div_ceil(PAGE)).map_err(|_| io::ErrorKind::InvalidInput)?;
+        if config.queue > i32::MAX as usize {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let wake = {
+            let door = door.clone();
+            Box::new(move || door.wake())
+        };
+        let store = Arc::new(Store::new(Memory::new(pages)?, wake));
+        let (made, core) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("haul".into())
+            .spawn(move || match make(&store) {
+                Ok(system) => {
+                    let mut engine = Engine::new(&config, store, door, system);
+                    let _ = made.send(Ok(engine.core().clone()));
+                    while engine.turn() {}
+                }
+                Err(error) => {
+                    let _ = made.send(Err(error));
+                }
+            })?;
+        let core = core.recv().map_err(io::Error::other)??;
+        Ok(Self {
+            core,
+            thread: Some(thread),
+        })
+    }
+
+    /// Opens a file, that stays open as long as the hauler. The system may take
+    /// its time, an antivirus more: files are to be opened once, ahead of when
+    /// they are needed. Others may write it, replace it and delete it meanwhile.
+    ///
+    /// # Errors
+    /// Those of the system.
+    pub fn open(&self, path: impl AsRef<Path>) -> io::Result<FileId> {
+        self.core.open(path.as_ref()).map(FileId)
+    }
+
+    /// Asks for some reads, all of them or none, and adds a ticket for each to
+    /// `tickets`. Each has one outcome, whatever happens: see
+    /// [`next`](Self::next).
+    ///
+    /// # Errors
+    /// [`Refused::Full`] with less room in the queue than reads: it never waits
+    /// for some.
+    ///
+    /// # Panics
+    /// With a file of a hauler that has more of them.
+    pub fn submit(&self, reads: &[Read], tickets: &mut Vec<Ticket>) -> Result<(), Refused> {
+        self.core.submit(reads, tickets)
+    }
+
+    /// Gives other ranks to reads. Those that are on the disk stay as they are.
+    pub fn rerank(&self, changes: &[(Ticket, Rank)]) {
+        self.core.rerank(changes);
+    }
+
+    /// Gives reads up: their outcome is [`Error::Cancelled`], at once. Those
+    /// that wait never go to the disk; the memory of those that are there is
+    /// free when they end. Nothing happens to those that have an outcome.
+    pub fn cancel(&self, tickets: &[Ticket]) {
+        self.core.cancel(tickets);
+    }
+
+    /// The next outcome, waited for; `None` after [`close`](Self::close), once
+    /// all are collected.
+    ///
+    /// While the program keeps so many [`Block`]s that the next read has no
+    /// memory, nothing is read, and this waits.
+    pub fn next(&self) -> Option<Done> {
+        self.core.next()
+    }
+
+    /// The next outcome, if there is one.
+    pub fn try_next(&self) -> Option<Done> {
+        self.core.try_next()
+    }
+
+    /// The memory the blocks are in.
+    pub fn arena(&self) -> Arena {
+        Arena(self.core.store().clone())
+    }
+
+    /// What it is doing.
+    pub fn stats(&self) -> Stats {
+        self.core.stats()
+    }
+
+    /// Takes no more reads and cancels those that wait; those on the disk end as
+    /// they would. So the threads in [`next`](Self::next) come to an end.
+    pub fn close(&self) {
+        self.core.close(false);
+    }
+}
+
+impl Drop for Hauler {
+    fn drop(&mut self) {
+        self.core.close(true);
+        if let Some(thread) = self.thread.take() {
+            // It has nothing to say: a panic of its own was printed.
+            let _ = thread.join();
+        }
+    }
+}

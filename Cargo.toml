@@ -33,5 +33,9 @@ undocumented_unsafe_blocks = "deny"
 [profile.test.package.bcrans]
 opt-level = 2
 
+# Thousands of seeds: as above.
+[profile.test.package.haul]
+opt-level = 2
+
 [profile.test.package.fast-bcpack]
 opt-level = 2
