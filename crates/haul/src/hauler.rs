@@ -183,7 +183,7 @@ impl Hauler {
     pub(crate) fn on(
         config: Config,
         arena: usize,
-        door: Arc<dyn Door>,
+        door: std::sync::Arc<dyn Door>,
         make: Make,
     ) -> io::Result<Self> {
         let pages = u32::try_from(arena.div_ceil(PAGE)).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -268,6 +268,12 @@ impl Hauler {
     /// The memory the blocks are in.
     pub fn arena(&self) -> Arena {
         Arena(self.core.store().clone())
+    }
+
+    /// How the system reads for it: by `"completion port"`, `"io_uring"` or,
+    /// where there is nothing better or it is forbidden, `"threads"` that wait.
+    pub fn system(&self) -> &'static str {
+        self.core.system()
     }
 
     /// What it is doing.

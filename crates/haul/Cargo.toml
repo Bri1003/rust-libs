@@ -13,6 +13,10 @@ repository.workspace = true
 # mmap for the arena, the flags to open files past the cache.
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reads by the ring of the system, where it is allowed.
+io-uring = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 # VirtualAlloc for the arena, the codes of errors.
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory"] }

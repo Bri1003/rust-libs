@@ -201,3 +201,159 @@ impl Gauge {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    /// Reads one after the other with `window` on a disk with this bandwidth,
+    /// in bytes per second, and this latency, in nanoseconds.
+    struct Line {
+        gauge: Gauge,
+        clock: u64,
+        /// When the last byte asked for is there.
+        busy: u64,
+        flying: std::collections::VecDeque<(u32, u64)>,
+        next: u32,
+        bandwidth: u64,
+        latency: u64,
+        probes: u32,
+    }
+
+    const BYTES: u32 = 128 << 10;
+
+    impl Line {
+        fn new(bandwidth: u64, latency: u64) -> Self {
+            Self {
+                gauge: Gauge::new(MIB / 2, 64 * MIB),
+                clock: 0,
+                busy: 0,
+                flying: std::collections::VecDeque::new(),
+                next: 0,
+                bandwidth,
+                latency,
+                probes: 0,
+            }
+        }
+
+        /// Reads as much as there may be, for so long.
+        fn run(&mut self, nanos: u64) {
+            let end = self.clock + nanos;
+            while self.clock < end {
+                let before = self.flying.len();
+                let first = self.next;
+                while self.flying.is_empty()
+                    || (self.flying.len() + 1) * BYTES as usize <= self.gauge.window()
+                {
+                    let start = self.busy.max(self.clock + self.latency);
+                    self.busy = start + u64::from(BYTES) * 1_000_000_000 / self.bandwidth;
+                    self.flying.push_back((self.next, self.busy));
+                    self.next += 1;
+                }
+                let count = (self.next - first) as usize;
+                self.probes += u32::from(before == 0 && count == 1);
+                self.gauge.started(self.clock, first, count, before, true);
+                let (id, end) = self.flying.pop_front().unwrap();
+                self.clock = self.clock.max(end);
+                self.gauge.ended(self.clock, id, BYTES);
+            }
+        }
+
+        /// Four times the bandwidth by the latency of one read.
+        fn right(&self) -> u64 {
+            let one = self.latency + u64::from(BYTES) * 1_000_000_000 / self.bandwidth;
+            4 * (self.bandwidth / 1000 * one / 1_000_000)
+        }
+
+        #[track_caller]
+        fn is_right(&self) {
+            let (window, right) = (self.gauge.target() as u64, self.right());
+            assert!(window.abs_diff(right) <= right / 8, "{window} for {right}");
+        }
+    }
+
+    const MILLI: u64 = 1_000_000;
+
+    /// Requirement: from nothing, the window is soon four times the bandwidth by
+    /// the latency, whatever the disk.
+    #[test]
+    fn the_window_is_found() {
+        for (bandwidth, latency) in [
+            // A disk of today, one of tomorrow, one on SATA.
+            (1_530_000_000, 320_000),
+            (12_000_000_000, 90_000),
+            (520_000_000, 200_000),
+        ] {
+            let mut line = Line::new(bandwidth, latency);
+            line.run(30 * MILLI);
+            line.is_right();
+            assert!(line.gauge.bandwidth().abs_diff(bandwidth) <= bandwidth / 20);
+        }
+    }
+
+    /// Requirement: when the disk changes, by its own or for the work of others,
+    /// the window follows, up and down.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
+    fn the_window_follows_the_disk() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(500 * MILLI);
+        for (bandwidth, latency) in [
+            (500_000_000, 320_000),
+            (3_000_000_000, 320_000),
+            (3_000_000_000, 1_000_000),
+            (1_000_000_000, 100_000),
+        ] {
+            (line.bandwidth, line.latency) = (bandwidth, latency);
+            line.run(6_000 * MILLI);
+            line.is_right();
+        }
+    }
+
+    /// Requirement: the window does not feed on the queue it makes: after a long
+    /// time at full speed it is the same, and what it costs to know is little.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
+    fn the_window_does_not_grow_by_itself() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(100 * MILLI);
+        let (reads, probes) = (line.next, line.probes);
+        line.run(5_000 * MILLI);
+        line.is_right();
+        let read = u64::from(line.next - reads) * u64::from(BYTES);
+        assert!(read >= line.bandwidth * 5 / 100 * 98, "{read}");
+        assert!(line.probes > probes);
+    }
+
+    /// Requirement: between its bounds, always.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow, and there is nothing unsafe")]
+    fn the_window_has_bounds() {
+        let mut slow = Line::new(20_000_000, 100_000);
+        slow.gauge = Gauge::new(MIB, 64 * MIB);
+        slow.run(3_000 * MILLI);
+        assert_eq!(slow.gauge.target(), MIB);
+        let mut far = Line::new(12_000_000_000, 20 * MILLI);
+        far.run(3_000 * MILLI);
+        assert_eq!(far.gauge.target(), 64 * MIB);
+    }
+
+    /// Requirement: with little to read what is measured is not the disk, and
+    /// what is known of it stays.
+    #[test]
+    fn little_to_read_does_not_lower_the_bandwidth() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(100 * MILLI);
+        let known = line.gauge.bandwidth();
+        let mut clock = line.busy;
+        for id in 0..10_000 {
+            line.gauge.started(clock, id, 1, 0, false);
+            clock += line.latency;
+            line.gauge.ended(clock, id, 16 << 10);
+            clock += MILLI;
+        }
+        assert_eq!(line.gauge.bandwidth(), known);
+    }
+}

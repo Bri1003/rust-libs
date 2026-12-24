@@ -79,7 +79,7 @@ impl Arena {
     }
 
     /// Its bytes.
-    #[expect(clippy::len_without_is_empty, reason = "it never is")]
+    #[allow(clippy::len_without_is_empty, reason = "it never is")]
     pub fn len(&self) -> usize {
         self.0.len()
     }

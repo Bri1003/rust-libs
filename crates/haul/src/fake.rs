@@ -70,6 +70,17 @@ pub(crate) fn byte(file: u32, at: u64) -> u8 {
     word.to_le_bytes()[(at % 8) as usize]
 }
 
+/// The places in some bytes of a file that are written and looked at: all, and
+/// for Miri, which takes its time, those at the ends of each page.
+pub(crate) fn places(at: u64, len: u64) -> impl Iterator<Item = u64> {
+    let page = PAGE as u64;
+    let edge = if cfg!(miri) { 8 } else { page / 2 };
+    let end = at + len;
+    (at / page..end.div_ceil(page))
+        .flat_map(move |p| [(p * page, edge), ((p + 1) * page - edge, edge)])
+        .flat_map(move |(from, long)| from.max(at)..(from + long).min(end))
+}
+
 impl World {
     /// A disk like a good one of today: 1.5 GB/s, and 0.3 ms to the first
     /// byte.
@@ -151,11 +162,10 @@ impl Disk {
             let at = at.add(piece.page as usize * PAGE);
             std::slice::from_raw_parts_mut(at, piece.len as usize)
         };
-        let (good, rest) = bytes.split_at_mut(got as usize);
-        for (i, to) in good.iter_mut().enumerate() {
-            *to = byte(piece.file, piece.at + i as u64);
+        bytes.fill(0xee);
+        for at in places(piece.at, got.into()) {
+            bytes[(at - piece.at) as usize] = byte(piece.file, at);
         }
-        rest.fill(0xee);
     }
 }
 
@@ -170,6 +180,10 @@ impl Door for Call {
 
     fn wake(&self) {
         self.0.lock().unwrap().woken = true;
+    }
+
+    fn name(&self) -> &'static str {
+        "made up"
     }
 }
 

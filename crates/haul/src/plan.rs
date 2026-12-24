@@ -896,7 +896,8 @@ mod tests {
             let _seed = Seed(seed);
             let mut rng = Rng::new(seed);
             // Far from each other: a read covers no page nobody asked for.
-            let asks: Vec<Ask> = (0..4000).map(|i| ask(i * 4, 1, LATER)).collect();
+            let count = if cfg!(miri) { 200 } else { 4000 };
+            let asks: Vec<Ask> = (0..count).map(|i| ask(i * 4, 1, LATER)).collect();
             let (mut plan, tickets) = plan(&asks);
             let part = seed % 3;
             let mut wanted: Vec<(u64, u32)> = Vec::new();

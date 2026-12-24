@@ -24,7 +24,7 @@ pub(crate) struct Core {
     desk: Mutex<Desk>,
     outbox: Outbox<Done>,
     store: Arc<Store>,
-    door: Arc<dyn Door>,
+    door: std::sync::Arc<dyn Door>,
     queue: usize,
     /// Reads taken in whose outcome is not collected: no more than `queue`, so
     /// neither the plan nor the outbox ever needs more room.
@@ -171,6 +171,10 @@ impl Core {
         done
     }
 
+    pub(crate) fn system(&self) -> &'static str {
+        self.door.name()
+    }
+
     pub(crate) fn store(&self) -> &Arc<Store> {
         &self.store
     }
@@ -217,7 +221,7 @@ impl Engine {
     pub(crate) fn new(
         config: &Config,
         store: Arc<Store>,
-        door: Arc<dyn Door>,
+        door: std::sync::Arc<dyn Door>,
         system: Box<dyn System>,
     ) -> Self {
         let limits = system.limits();

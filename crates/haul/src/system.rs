@@ -12,6 +12,9 @@ pub(crate) trait Door: Send + Sync {
 
     /// Has [`System::wait`] return, the one going on or the next.
     fn wake(&self);
+
+    /// Which system it is.
+    fn name(&self) -> &'static str;
 }
 
 /// The part of the one thread that reads.
@@ -23,7 +26,8 @@ pub(crate) trait Door: Send + Sync {
 pub(crate) unsafe trait System {
     fn limits(&self) -> Limits;
 
-    /// Starts some reads, without waiting for them.
+    /// Starts some reads, without waiting for them: those not started yet are
+    /// at the next `wait`.
     ///
     /// # Safety
     /// The pages of each piece are in the arena, and nobody else touches them

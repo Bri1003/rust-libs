@@ -1,6 +1,9 @@
 //! The whole of haul on a disk made up for the tests, one turn at a time, on
 //! one thread: a seed that fails fails again the same way.
 
+mod disk;
+mod store;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -8,10 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::block::Block;
 use crate::engine::{Core, Engine};
 use crate::error::Error;
-use crate::fake::{ABORTED, BROKEN, Call, World, byte, disk};
+use crate::fake::{ABORTED, BROKEN, Call, World, byte, disk, places};
 use crate::hauler::{Config, Done, FileId, Read, Refused, Window};
 use crate::memory::Memory;
-use crate::plan::{Limits, PAGE, Rank, Ticket};
+use crate::plan::{Limits, PAGE, Piece, Rank, Ticket};
 use crate::rng::{Rng, Seed};
 use crate::store::Store;
 
@@ -107,9 +110,14 @@ fn read(file: FileId, at: u64, len: u32, tag: u64) -> Read {
 fn is_right(read: &Read, block: &Block) {
     assert_eq!(block.len(), read.len as usize);
     assert_eq!(block.offset() % PAGE, (read.at % PAGE as u64) as usize);
-    let right = |(i, b): (usize, &u8)| *b == byte(read.file.0, read.at + i as u64);
-    assert!(block.iter().enumerate().all(right), "{read:?}");
+    for at in places(read.at, read.len.into()) {
+        let there = block[(at - read.at) as usize];
+        assert_eq!(there, byte(read.file.0, at), "{at} of {read:?}");
+    }
 }
+
+/// Outcomes in the order they came: whose, and where the bytes are.
+type Trace = Vec<(u64, Result<u32, Error>)>;
 
 /// What a program may do, at random, with what must hold whatever it does.
 struct Program {
@@ -123,8 +131,7 @@ struct Program {
     tickets: Vec<(u64, Ticket)>,
     blocks: Vec<(Read, Block)>,
     queue: usize,
-    /// Outcomes and reads in the order they came.
-    trace: Vec<(u64, Result<u32, Error>)>,
+    trace: Trace,
     closed: bool,
 }
 
@@ -330,7 +337,7 @@ impl Program {
     }
 
     /// Whatever was going on, it comes to an end with nothing lost.
-    fn end(mut self) -> (Vec<(u64, Result<u32, Error>)>, Vec<crate::plan::Piece>) {
+    fn end(mut self) -> (Trace, Vec<Piece>) {
         // As a program that goes on collecting.
         let without_stuck = self.rig.world().stuck == 0;
         if self.rng.one_in(2) && without_stuck {
@@ -385,4 +392,187 @@ fn whatever_happens_each_read_has_one_right_outcome() {
         let _seed = Seed(seed);
         assert_eq!(play(), play());
     }
+}
+
+/// Reads of a length far from each other, each with its number.
+fn far(file: FileId, count: u64, len: u32, first: u64) -> Vec<Read> {
+    (first..first + count)
+        .map(|i| read(file, i * (1 << 20), len, i))
+        .collect()
+}
+
+/// Requirement: with thousands of reads waiting the disk goes at nine tenths of
+/// its speed or more, and at the same time an urgent one waits as long as the
+/// window takes, not as long as the queue: on this disk no more than 2.6 ms.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn an_urgent_read_is_quick_with_the_disk_at_full_speed() {
+    for len in [140 << 10, 16 << 10] {
+        for seed in 0..2 {
+            let _seed = Seed(seed);
+            let mut rng = Rng::new(seed);
+            let mut rig = Rig::new(World::new(seed), 64 << 8, 5000, Window::Measured);
+            let file = rig.open(1 << 50);
+            rig.submit(&far(file, 4000, len, 0));
+            // While the window is not known yet nothing is asked of it.
+            while rig.world().clock < 20_000_000 {
+                rig.engine.turn();
+                rig.collect();
+            }
+            let (start, before) = (rig.world().clock, rig.core.stats().bytes);
+            let mut waits = Vec::new();
+            let mut asked: Option<(u64, u64)> = None;
+            let mut next = 1 << 20;
+            let mut background = 4000;
+            while waits.len() < 200 {
+                rig.engine.turn();
+                let now = rig.world().clock;
+                for done in rig.collect() {
+                    assert!(done.data.is_ok());
+                    if let Some((_, at)) = asked.take_if(|(tag, _)| *tag == done.tag) {
+                        waits.push(now - at);
+                    } else {
+                        // The queue stays as long as it was.
+                        rig.submit(&far(file, 1, len, background));
+                        background += 1;
+                    }
+                }
+                if asked.is_none() && rng.one_in(8) {
+                    let urgent = Read {
+                        rank: URGENT,
+                        ..read(file, next << 20, len, next)
+                    };
+                    rig.submit(&[urgent]);
+                    asked = Some((next, now));
+                    next += 1;
+                }
+            }
+            let world = rig.world();
+            let speed = (rig.core.stats().bytes - before) as f64
+                / (world.clock - start) as f64
+                / (world.bandwidth as f64 / 1e9);
+            assert!(speed >= 0.9, "{len}: {speed}");
+            waits.sort_unstable();
+            let p99 = waits[waits.len() * 99 / 100];
+            assert!(p99 <= 2_600_000, "{len}: {p99} ns");
+        }
+    }
+}
+
+/// Requirement: a program that keeps all it is given stops the reads, not those
+/// that are urgent; and all goes on when it lets go.
+#[test]
+fn blocks_nobody_lets_go_do_not_stop_the_urgent() {
+    let mut rig = Rig::new(World::new(1), 64, 200, Window::Measured);
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 100, 4 * PAGE as u32, 0));
+    rig.run();
+    let kept = rig.collect();
+    // Seven eighths of it.
+    assert_eq!((kept.len(), rig.unused()), (14, 8 * PAGE));
+    let urgent = Read {
+        rank: URGENT,
+        ..read(file, 1 << 30, 8 * PAGE as u32, 1000)
+    };
+    rig.submit(&[urgent]);
+    rig.run();
+    let done = rig.collect();
+    assert_eq!((done.len(), done[0].tag), (1, 1000));
+    is_right(&urgent, done[0].data.as_ref().unwrap());
+    drop((kept, done));
+    let mut more = 0;
+    while more < 86 {
+        rig.run();
+        let some = rig.collect().len();
+        assert_ne!(some, 0);
+        more += some;
+    }
+    assert_eq!((rig.core.stats().queued, rig.unused()), (0, 64 * PAGE));
+}
+
+/// Requirement: a read that is cancelled on the disk has its outcome at once,
+/// and its memory is nobody else's until the disk is done with it.
+#[test]
+fn what_is_cancelled_on_the_disk_keeps_its_memory() {
+    let mut world = World::new(1);
+    world.stuck = 1;
+    let mut rig = Rig::new(world, 64, 100, Window::Fixed(1 << 20));
+    let file = rig.open(1 << 50);
+    let tickets = rig.submit(&far(file, 14, 4 * PAGE as u32, 0));
+    rig.run();
+    assert_eq!((rig.world().flying(), rig.unused()), (14, 8 * PAGE));
+    rig.core.cancel(&tickets);
+    let done = rig.collect();
+    assert_eq!(done.len(), 14);
+    assert!(done.iter().all(|d| matches!(d.data, Err(Error::Cancelled))));
+    assert_eq!(rig.unused(), 8 * PAGE);
+    // The disk made for the tests stops at a page two reads have.
+    rig.submit(&far(file, 14, 4 * PAGE as u32, 100));
+    rig.run();
+    assert!(rig.collect().is_empty());
+    rig.core.close(true);
+    while rig.engine.turn() {}
+    assert_eq!((rig.collect().len(), rig.unused()), (14, 64 * PAGE));
+}
+
+/// Requirement: reads that never end do not stop the urgent, which do not wait
+/// for the window they fill.
+#[test]
+fn reads_that_never_end_do_not_stop_the_urgent() {
+    let mut world = World::new(1);
+    world.stuck = 1;
+    let mut rig = Rig::new(world, 256, 100, Window::Fixed(64 * PAGE));
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 50, 16 * PAGE as u32, 0));
+    rig.run();
+    assert_eq!(rig.world().flying(), 4);
+    rig.world().stuck = 0;
+    let urgent = Read {
+        rank: URGENT,
+        ..read(file, 1 << 30, 100, 1000)
+    };
+    rig.submit(&[urgent]);
+    rig.run();
+    assert_eq!(rig.collect().len(), 1);
+}
+
+/// Requirement: thousands of reads cancelled while they wait: none is started.
+#[test]
+fn none_of_the_cancelled_is_started() {
+    let count = if cfg!(miri) { 100 } else { 4000 };
+    let mut rig = Rig::new(World::new(1), 256, 4000, Window::Fixed(1 << 20));
+    let file = rig.open(1 << 50);
+    let tickets = rig.submit(&far(file, count, 100, 0));
+    rig.core.cancel(&tickets);
+    rig.run();
+    assert_eq!(rig.world().started, []);
+    assert_eq!(rig.collect().len(), count as usize);
+}
+
+/// Requirement: with a fixed window nobody looks at the time.
+#[test]
+fn a_fixed_window_needs_no_clock() {
+    for (window, looks) in [(Window::Fixed(1 << 20), false), (Window::Measured, true)] {
+        let mut rig = Rig::new(World::new(1), 256, 100, window);
+        let file = rig.open(1 << 50);
+        rig.submit(&far(file, 50, 100, 0));
+        rig.run();
+        assert_eq!(rig.world().asked_time, looks);
+    }
+}
+
+/// Requirement: a place in the queue is free again when the outcome is
+/// collected, not before: neither the queue nor the outcomes ever grow.
+#[test]
+fn a_place_is_taken_until_the_outcome_is_collected() {
+    let rig = Rig::new(World::new(1), 64, 3, Window::Measured);
+    let file = rig.open(1 << 50);
+    let tickets = rig.submit(&far(file, 3, 100, 0));
+    rig.core.cancel(&tickets);
+    let one = far(file, 1, 100, 9);
+    let mut tickets = Vec::new();
+    assert_eq!(rig.core.submit(&one, &mut tickets), Err(Refused::Full));
+    assert!(rig.core.try_next().is_some());
+    assert_eq!(rig.core.submit(&one, &mut tickets), Ok(()));
+    assert_eq!(rig.core.submit(&one, &mut tickets), Err(Refused::Full));
 }

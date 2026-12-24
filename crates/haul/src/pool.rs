@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use crate::hauler::Make;
 use crate::plan::{Limits, PAGE, Piece};
 use crate::store::Store;
 use crate::system::{Door, Ended, System};
@@ -57,10 +58,21 @@ impl Door for Files {
         self.work.lock().unwrap().woken = true;
         self.ready.notify_one();
     }
+
+    fn name(&self) -> &'static str {
+        "threads"
+    }
+}
+
+pub(crate) fn system() -> io::Result<(Arc<dyn Door>, Make)> {
+    let files = Arc::new(Files::default());
+    let door = files.clone();
+    let make: Make = Box::new(move |store| Ok(Box::new(Pool::new(files, store)?)));
+    Ok((door, make))
 }
 
 impl Pool {
-    pub(crate) fn new(files: Arc<Files>, store: &Arc<Store>) -> io::Result<Self> {
+    fn new(files: Arc<Files>, store: &Arc<Store>) -> io::Result<Self> {
         {
             let mut work = files.work.lock().unwrap();
             work.pieces.reserve(THREADS as usize);
