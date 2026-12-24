@@ -303,6 +303,24 @@ fn a_place_that_empties_is_not_left() {
     }
 }
 
+/// Requirement: that another read becomes the first does not make the wait start again:
+/// if they changed all the time none would ever have a place.
+#[test]
+fn another_first_goes_on_waiting() {
+    let (store, _) = store(64);
+    let mut pages = store.pages();
+    // Of the 56, that last are free.
+    assert_eq!(pages.take(50, false), Some(0));
+    // An eighth of the arena goes to others, there and gone.
+    for i in 0..8 {
+        assert!(!pages.keeps_place(), "{i}");
+        pages.wait(Some((12 + i, false)));
+        let one = pages.take(1, false).unwrap();
+        pages.let_go(one, 1);
+    }
+    assert!(pages.keeps_place());
+}
+
 /// Requirement: the place of an urgent read is there as soon as it waits, for one
 /// that is as long as the first before it too, and nobody has it before.
 #[test]

@@ -290,19 +290,39 @@ mod tests {
     }
 
     /// Requirement: a disk found with nothing left can do what it did, or more: it is
-    /// told where nothing is known yet, and does not take from what is.
+    /// told where nothing is known yet, and does not take from what is. And the window
+    /// doubles, once for each time.
     #[test]
     fn an_idle_disk_is_as_fast_as_it_was_seen_to_be() {
         let mut gauge = Gauge::new(LONGEST, MOST);
-        let mut clock = 0;
+        let mut clock = 7 * MILLI;
+        // Nothing was read yet, for there was nothing to read.
+        gauge.turn(clock, true);
         gauge.held(clock, true);
+        let mut window = 2 * LONGEST;
         for (millis, known) in [(8, 125), (80, 125), (4, 250)] {
+            assert_eq!(gauge.window(), window);
             gauge.ended(1_000_000);
             clock += millis * MILLI;
             gauge.turn(clock, true);
             gauge.held(clock, true);
             assert_eq!(gauge.bandwidth(), known * 1_000_000, "{millis} ms");
+            window *= 2;
         }
+    }
+
+    /// Requirement: one round is enough to know that the disk gives much less, and it
+    /// does not last longer than the window is for.
+    #[test]
+    fn a_window_too_large_does_not_last() {
+        let mut line = Line::new(1_530_000_000, 320_000);
+        line.run(30 * MILLI);
+        line.gauge.held(line.clock, false);
+        line.gauge.held(line.clock, true);
+        line.gauge.ended(400_000);
+        line.gauge.turn(line.clock + WAIT, false);
+        assert_eq!(line.gauge.window(), 400_000 + LONGEST);
+        assert_eq!(line.gauge.bandwidth(), 100_000_000);
     }
 
     /// Requirement: when a disk that took longer to answer than an urgent read may wait
@@ -341,7 +361,7 @@ mod tests {
     /// known of it stays: also if there is enough now and then, for less than a round.
     #[test]
     fn little_to_read_does_not_change_what_is_known() {
-        for enough in [None, Some(2), Some(3)] {
+        for (enough, millis) in [(None, 1), (None, 10), (Some(2), 1), (Some(3), 1)] {
             let mut line = Line::new(1_530_000_000, 320_000);
             line.run(30 * MILLI);
             let known = (line.gauge.bandwidth(), line.gauge.window());
@@ -349,11 +369,11 @@ mod tests {
                 line.gauge.turn(line.clock, false);
                 let held = enough.is_some_and(|each| i % each == 0);
                 line.gauge.held(line.clock, held);
-                line.clock += MILLI;
+                line.clock += millis * MILLI;
                 line.gauge.ended(16 << 10);
             }
             let now = (line.gauge.bandwidth(), line.gauge.window());
-            assert_eq!(now, known, "{enough:?}");
+            assert_eq!(now, known, "{enough:?}, {millis}");
         }
     }
 
