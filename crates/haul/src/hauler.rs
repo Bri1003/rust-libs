@@ -167,6 +167,9 @@ impl fmt::Debug for Hauler {
 /// Makes the part of a system that is of the thread that reads, on it.
 pub(crate) type Make = Box<dyn FnOnce(&Arc<Store>) -> io::Result<Box<dyn System>> + Send>;
 
+/// A system: what any thread may call, and what makes the rest.
+pub(crate) type Parts = (std::sync::Arc<dyn Door>, Make);
+
 impl Hauler {
     /// A hauler with its memory and its thread.
     ///
@@ -175,17 +178,11 @@ impl Hauler {
     /// what it can count.
     pub fn new(config: Config) -> io::Result<Self> {
         let bytes = config.arena.max(Config::LEAST_ARENA);
-        let (door, make) = os::system()?;
-        Self::on(config, bytes, door, make)
+        Self::on(config, bytes, os::system()?)
     }
 
     /// A hauler on a system, with an arena of any size.
-    pub(crate) fn on(
-        config: Config,
-        arena: usize,
-        door: std::sync::Arc<dyn Door>,
-        make: Make,
-    ) -> io::Result<Self> {
+    pub(crate) fn on(config: Config, arena: usize, (door, make): Parts) -> io::Result<Self> {
         let pages = u32::try_from(arena.div_ceil(PAGE)).map_err(|_| io::ErrorKind::InvalidInput)?;
         if config.queue > i32::MAX as usize {
             return Err(io::ErrorKind::InvalidInput.into());

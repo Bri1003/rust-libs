@@ -51,8 +51,8 @@ fn haulers(arena: usize, window: Window) -> Vec<Hauler> {
     let systems = [crate::os::system().unwrap(), crate::pool::system().unwrap()];
     systems
         .into_iter()
-        .map(|(door, make)| {
-            let hauler = Hauler::on(config, arena, door, make).unwrap();
+        .map(|system| {
+            let hauler = Hauler::on(config, arena, system).unwrap();
             hauler.arena().0.guard();
             hauler
         })

@@ -4,17 +4,16 @@
 mod linux;
 #[cfg(all(unix, not(miri)))]
 mod unix;
+#[cfg(all(windows, not(miri)))]
+mod windows;
 
 #[cfg(all(unix, not(miri)))]
 pub(crate) use unix::open;
+#[cfg(all(windows, not(miri)))]
+pub(crate) use windows::system;
 
-use std::io;
-use std::sync::Arc;
-
-use crate::hauler::Make;
-use crate::system::Door;
-
-pub(crate) fn system() -> io::Result<(Arc<dyn Door>, Make)> {
+#[cfg(any(unix, miri))]
+pub(crate) fn system() -> std::io::Result<crate::hauler::Parts> {
     #[cfg(all(target_os = "linux", not(miri)))]
     if let Ok(ring) = linux::system() {
         return Ok(ring);

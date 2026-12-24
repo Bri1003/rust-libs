@@ -17,6 +17,7 @@ mod memory;
 mod os;
 mod outbox;
 mod plan;
+#[cfg(any(test, not(windows)))]
 mod pool;
 #[cfg(test)]
 mod rng;

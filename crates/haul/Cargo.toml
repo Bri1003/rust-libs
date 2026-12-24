@@ -18,11 +18,15 @@ libc = { workspace = true }
 io-uring = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# VirtualAlloc for the arena, the codes of errors.
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory"] }
+# VirtualAlloc for the arena, reads and the completion port they end at.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 loom = { workspace = true }
+
+[[bench]]
+name = "plan"
+harness = false
 
 [lints]
 workspace = true

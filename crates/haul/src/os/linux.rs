@@ -11,7 +11,7 @@ use std::time::Instant;
 use io_uring::types::{CancelBuilder, Fd};
 use io_uring::{IoUring, Probe, opcode, squeue};
 
-use crate::hauler::Make;
+use crate::hauler::{Make, Parts};
 use crate::plan::{Limits, PAGE, Piece};
 use crate::store::Store;
 use crate::system::{Door, Ended, System};
@@ -78,7 +78,7 @@ struct Ring {
 
 /// The ring, where the system has it and lets it be used: in many containers,
 /// and on machines set so, it does not.
-pub(super) fn system() -> io::Result<(Arc<dyn Door>, Make)> {
+pub(super) fn system() -> io::Result<Parts> {
     // What one thread asks for and waits for costs less, since Linux 6.1; the
     // thread is the one that enables it.
     let entries = 2 * DEPTH;

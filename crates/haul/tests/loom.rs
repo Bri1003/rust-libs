@@ -42,8 +42,7 @@ mod sync {
 
 /// No model has a real one.
 mod os {
-    pub(crate) fn system()
-    -> std::io::Result<(std::sync::Arc<dyn crate::system::Door>, crate::hauler::Make)> {
+    pub(crate) fn system() -> std::io::Result<crate::hauler::Parts> {
         unimplemented!()
     }
 }

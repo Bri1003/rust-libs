@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::hauler::Make;
+use crate::hauler::{Make, Parts};
 use crate::plan::{Limits, PAGE, Piece};
 use crate::store::Store;
 use crate::system::{Door, Ended, System};
@@ -64,7 +64,7 @@ impl Door for Files {
     }
 }
 
-pub(crate) fn system() -> io::Result<(Arc<dyn Door>, Make)> {
+pub(crate) fn system() -> io::Result<Parts> {
     let files = Arc::new(Files::default());
     let door = files.clone();
     let make: Make = Box::new(move |store| Ok(Box::new(Pool::new(files, store)?)));
