@@ -47,8 +47,8 @@ pub(crate) struct Pool {
 }
 
 impl Door for Files {
-    fn open(&self, path: &Path) -> io::Result<u32> {
-        open(path).map(|file| self.files.put(Arc::new(file)))
+    fn open(&self, path: &Path, cached: bool) -> io::Result<u32> {
+        open(path, cached).map(|file| self.files.put(Arc::new(file)))
     }
 
     fn close(&self, file: u32) {
@@ -287,7 +287,7 @@ fn read_at(file: &File, at: u64, into: &mut [u8]) -> io::Result<usize> {
 use crate::os::{is_direct, open, through_cache};
 
 #[cfg(any(windows, miri))]
-fn open(path: &Path) -> io::Result<File> {
+fn open(path: &Path, _: bool) -> io::Result<File> {
     File::open(path)
 }
 

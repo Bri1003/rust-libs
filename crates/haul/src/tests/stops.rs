@@ -770,6 +770,22 @@ fn a_full_arena_is_not_a_slow_disk() {
     assert!(stats.bandwidth >= known * 9 / 10, "{stats:?}, {known}");
 }
 
+/// Requirement: a file is read through the cache of the system only if it was opened
+/// for that.
+#[test]
+fn the_cache_is_used_where_it_is_asked() {
+    let world = Arc::new(Mutex::new(World::new(1)));
+    let make: Make = {
+        let world = world.clone();
+        Box::new(move |store| Ok(disk(&world, store)))
+    };
+    let door = Arc::new(Call(world.clone()));
+    let hauler = Hauler::on(Config::new().queue(9), 64 * PAGE, (door, make)).unwrap();
+    hauler.open("1").unwrap();
+    hauler.open_cached("2").unwrap();
+    assert_eq!(world.lock().unwrap().cached, [false, true]);
+}
+
 /// Requirement: a hauler that is dropped does not wait for reads that would not
 /// end by themselves.
 #[test]
@@ -860,7 +876,7 @@ unsafe impl System for Breaks {
 struct Nothing;
 
 impl Door for Nothing {
-    fn open(&self, _: &Path) -> std::io::Result<u32> {
+    fn open(&self, _: &Path, _: bool) -> std::io::Result<u32> {
         Ok(0)
     }
 
@@ -924,7 +940,7 @@ fn the_end_of_the_thread_is_told() {
             while engine.turn() {}
         });
         let core = core.recv().unwrap();
-        let file = core.open(Path::new("")).unwrap();
+        let file = core.open(Path::new(""), false).unwrap();
         let mut tickets = Vec::new();
         core.submit(&far(file, 30, 6 * PAGE as u32, 0), &mut tickets)
             .unwrap();

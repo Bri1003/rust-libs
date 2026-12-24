@@ -7,8 +7,9 @@ use crate::plan::{Limits, Piece};
 
 /// The part any thread may call.
 pub(crate) trait Door: Send + Sync {
-    /// Opens a file for reading, and gives its number: the least that is free.
-    fn open(&self, path: &Path) -> io::Result<u32>;
+    /// Opens a file for reading, through the cache of the system or past it, and gives
+    /// its number: the least that is free.
+    fn open(&self, path: &Path, cached: bool) -> io::Result<u32>;
 
     /// Closes a file: no read of it is on the disk, and none will be.
     fn close(&self, file: u32);

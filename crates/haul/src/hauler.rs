@@ -308,7 +308,24 @@ impl Hauler {
     /// # Errors
     /// Those of the system.
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<FileId> {
-        self.core.open(path.as_ref())
+        self.core.open(path.as_ref(), false)
+    }
+
+    /// Opens a file as [`open`](Self::open) does, to read it through the cache of the
+    /// system: what is there is copied from memory, and what is not comes from the
+    /// disk as fast as past it, and stays there.
+    ///
+    /// It is for files that are read again and again, by the next run of the program
+    /// too, and are smaller than the memory that is free. Of larger ones little would
+    /// be there when it is needed, and it would push out what is of others.
+    ///
+    /// Open a file always the same way: on Windows one that nobody has open loses what
+    /// is in the cache of it when it is opened past it.
+    ///
+    /// # Errors
+    /// Those of the system.
+    pub fn open_cached(&self, path: impl AsRef<Path>) -> io::Result<FileId> {
+        self.core.open(path.as_ref(), true)
     }
 
     /// Takes no more reads of a file, and has it closed when those it has have

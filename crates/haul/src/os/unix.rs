@@ -5,10 +5,19 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-/// Opens a file to read it past the cache of the system, where that can be: a
-/// file system that cannot reads it as any other.
+/// Opens a file to read it through the cache of the system or, where that can be,
+/// past it.
+pub(crate) fn open(path: &Path, cached: bool) -> io::Result<File> {
+    if cached {
+        File::open(path)
+    } else {
+        past_cache(path)
+    }
+}
+
+/// A file system that cannot read past the cache reads the file as any other.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn open(path: &Path) -> io::Result<File> {
+fn past_cache(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let direct = File::options()
         .read(true)
@@ -22,7 +31,7 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
 
 /// As above.
 #[cfg(target_vendor = "apple")]
-pub(crate) fn open(path: &Path) -> io::Result<File> {
+fn past_cache(path: &Path) -> io::Result<File> {
     let file = File::open(path)?;
     // SAFETY: the call takes a number, and changes only how this file is
     // cached; without it the reads are the same.
@@ -32,7 +41,7 @@ pub(crate) fn open(path: &Path) -> io::Result<File> {
 
 /// As above, where there is no way.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-pub(crate) fn open(path: &Path) -> io::Result<File> {
+fn past_cache(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
@@ -80,7 +89,7 @@ mod tests {
     use super::*;
 
     /// Requirement: a file is read past the cache wherever that can be, until it
-    /// is told otherwise.
+    /// is told otherwise, and through it if it was opened for that.
     #[test]
     fn files_are_read_past_the_cache() {
         let path = std::env::temp_dir().join(format!("haul-direct-{}", std::process::id()));
@@ -93,7 +102,8 @@ mod tests {
         if std::env::var_os("HAUL_DIRECT").is_some() {
             assert!(direct.is_ok());
         }
-        let file = open(&path).unwrap();
+        assert!(!is_direct(&open(&path, true).unwrap()));
+        let file = open(&path, false).unwrap();
         assert_eq!(is_direct(&file), direct.is_ok());
         through_cache(&file);
         assert!(!is_direct(&file));

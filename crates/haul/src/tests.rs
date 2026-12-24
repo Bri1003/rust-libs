@@ -70,7 +70,7 @@ impl Rig {
 
     fn open(&self, bytes: u64) -> FileId {
         let path = bytes.to_string();
-        self.core.open(Path::new(&path)).unwrap()
+        self.core.open(Path::new(&path), false).unwrap()
     }
 
     fn submit(&self, reads: &[Read]) -> Vec<Ticket> {

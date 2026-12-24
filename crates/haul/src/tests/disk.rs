@@ -110,7 +110,10 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
     // Room for the longest read beside the blocks that are kept, wherever they
     // are: it would wait for ever for those who wait for it.
     for hauler in haulers(32 << 20, Window::Measured) {
-        let file = hauler.open(&told.0).unwrap();
+        let files = [
+            hauler.open(&told.0).unwrap(),
+            hauler.open_cached(&told.0).unwrap(),
+        ];
         let asked: Mutex<HashMap<u64, Read>> = Mutex::default();
         let cancelled: Mutex<HashMap<u64, bool>> = Mutex::default();
         let outcomes = AtomicUsize::new(0);
@@ -128,7 +131,7 @@ fn a_storm_of_reads_and_cancels_gives_the_right_bytes() {
                             let count = rng.below(40) + 1;
                             let last = (next + count).min((thread + 1) * EACH);
                             let reads: Vec<Read> = (next..last)
-                                .map(|tag| any_read(&mut rng, file, tag))
+                                .map(|tag| any_read(&mut rng, files[tag as usize % 2], tag))
                                 .collect();
                             asked
                                 .lock()
@@ -203,8 +206,13 @@ fn a_hauler_dropped_half_way_leaves_its_blocks() {
         let _seed = Seed(seed);
         let mut rng = Rng::new(seed);
         for hauler in haulers(8 << 20, Window::Fixed(4 << 20)) {
-            let file = hauler.open(&told.0).unwrap();
-            let reads: Vec<Read> = (0..300).map(|tag| any_read(&mut rng, file, tag)).collect();
+            let files = [
+                hauler.open(&told.0).unwrap(),
+                hauler.open_cached(&told.0).unwrap(),
+            ];
+            let reads: Vec<Read> = (0..300)
+                .map(|tag| any_read(&mut rng, files[tag as usize % 2], tag))
+                .collect();
             let mut tickets = Vec::new();
             hauler.submit(&reads, &mut tickets).unwrap();
             let some = rng.below(20);
@@ -227,7 +235,10 @@ fn a_file_ends_where_it_ends() {
     for bytes in [0, 1, page - 1, page, page + 1, 64 * page, 300 * page + 7] {
         let told = Told::new(bytes);
         for hauler in haulers(4 << 20, Window::Measured) {
-            let file = hauler.open(&told.0).unwrap();
+            let files = [
+                hauler.open(&told.0).unwrap(),
+                hauler.open_cached(&told.0).unwrap(),
+            ];
             let mut tag = 0;
             for at in [
                 0,
@@ -242,7 +253,8 @@ fn a_file_ends_where_it_ends() {
                 (1 << 32) + bytes / 2,
                 1 << 45,
             ] {
-                for len in [0, 1, 100, page, 80 * page, bytes, bytes.saturating_sub(at)] {
+                let lens = [0, 1, 100, page, 80 * page, bytes, bytes.saturating_sub(at)];
+                for (file, len) in files.iter().flat_map(|file| lens.map(|len| (*file, len))) {
                     let read = Read {
                         file,
                         at,
@@ -283,7 +295,7 @@ fn after_its_drop_a_system_writes_nothing() {
             let count = 128;
             let pages = (count * LEN / PAGE) as u32;
             let store = Arc::new(Store::new(Memory::new(pages).unwrap(), Box::new(|| ())));
-            let file = door.open(&told.0).unwrap();
+            let file = door.open(&told.0, round % 4 > 1).unwrap();
             let mut system = make(&store).unwrap();
             let pieces: Vec<Piece> = (0..count.min(system.limits().depth as usize))
                 .map(|i| Piece {
@@ -459,7 +471,7 @@ fn what_is_refused_past_the_cache_is_read() {
     let told = Told::new(3 * PAGE as u64 + 100);
     for (door, make) in systems() {
         let store = Arc::new(Store::new(Memory::new(4).unwrap(), Box::new(|| ())));
-        let file = door.open(&told.0).unwrap();
+        let file = door.open(&told.0, false).unwrap();
         let mut system = make(&store).unwrap();
         let pieces = [(1, 0), (2 * PAGE as u64 + 1, 2)].map(|(at, page)| Piece {
             id: page,
@@ -647,8 +659,10 @@ fn threads_read_what_is_asked() {
 fn a_file_that_is_not_there_is_an_error() {
     let told = Told::new(10);
     for hauler in haulers(4 << 20, Window::Measured) {
-        let error = hauler.open(told.0.with_extension("none")).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        let none = told.0.with_extension("none");
+        for error in [hauler.open(&none), hauler.open_cached(&none)] {
+            assert_eq!(error.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
         assert!(hauler.open(&told.0).is_ok());
     }
 }

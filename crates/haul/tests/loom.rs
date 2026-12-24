@@ -55,7 +55,7 @@ mod os {
     pub(crate) const SYSTEMS: &[fn() -> std::io::Result<crate::hauler::Parts>] = &[];
 
     #[cfg(unix)]
-    pub(crate) fn open(path: &std::path::Path) -> std::io::Result<File> {
+    pub(crate) fn open(path: &std::path::Path, _: bool) -> std::io::Result<File> {
         File::open(path)
     }
 
@@ -104,7 +104,7 @@ struct State {
 }
 
 impl Door for Disk {
-    fn open(&self, _: &Path) -> std::io::Result<u32> {
+    fn open(&self, _: &Path, _: bool) -> std::io::Result<u32> {
         Ok(0)
     }
 
@@ -179,7 +179,7 @@ fn haul(pages: u32) -> (Disk, Arc<Core>, FileId, thread::JoinHandle<()>) {
     let door = std::sync::Arc::new(disk.clone());
     let mut engine = Engine::new(&config, Arc::new(store), door, Box::new(disk.clone()));
     let core = engine.core().clone();
-    let file = core.open(Path::new("")).unwrap();
+    let file = core.open(Path::new(""), false).unwrap();
     let thread = thread::spawn(move || while engine.turn() {});
     (disk, core, file, thread)
 }
@@ -363,7 +363,7 @@ fn pool(path: &Path) -> (Arc<store::Store>, std::sync::Arc<dyn Door>, Box<dyn Sy
     let memory = memory::Memory::new(2).unwrap();
     let store = Arc::new(store::Store::new(memory, Box::new(|| ())));
     let (door, make) = pool::threads(2);
-    door.open(path).unwrap();
+    door.open(path, false).unwrap();
     let system = make(&store).unwrap();
     (store, door, system)
 }

@@ -99,8 +99,12 @@ impl Files {
 }
 
 impl Door for Files {
-    fn open(&self, path: &Path) -> io::Result<u32> {
-        self.add(past_cache(|flags| open(path, flags))?)
+    fn open(&self, path: &Path, cached: bool) -> io::Result<u32> {
+        self.add(if cached {
+            open(path, 0)?
+        } else {
+            past_cache(|flags| open(path, flags))?
+        })
     }
 
     fn close(&self, file: u32) {
@@ -410,6 +414,36 @@ mod tests {
         assert_eq!(past_cache(Ok).unwrap(), FILE_FLAG_NO_BUFFERING);
     }
 
+    /// Requirement: a file is read past the cache, which asks for whole sectors, or
+    /// through it if it was opened for that.
+    #[test]
+    fn a_file_is_read_as_it_was_opened() {
+        let path = std::env::temp_dir().join(format!("haul-ways-{}", std::process::id()));
+        std::fs::write(&path, [3; PAGE]).unwrap();
+        let files = Files::new().unwrap();
+        let opened = [false, true].map(|cached| files.open(&path, cached).unwrap());
+        let store = Arc::new(Store::new(Memory::new(2).unwrap(), Box::new(|| ())));
+        let mut port = Port::new(files, store);
+        let piece = |id: u32| Piece {
+            id,
+            file: opened[id as usize],
+            at: 1,
+            len: PAGE as u32,
+            page: id,
+        };
+        // SAFETY: the pages are in the memory, and nobody else has them.
+        unsafe { port.start(&[piece(0), piece(1)]) };
+        let mut ended = Vec::with_capacity(2);
+        while ended.len() < 2 {
+            port.wait(&mut ended, u64::MAX);
+        }
+        ended.sort_unstable_by_key(|ended| ended.id);
+        let got = [ended[0].got, ended[1].got];
+        let refused = Err(ERROR_INVALID_PARAMETER as i32);
+        assert_eq!(got, [refused, Ok(PAGE as u32 - 1)]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// Requirement: a call the system has no memory for is made again.
     #[test]
     fn a_call_is_not_lost() {
@@ -430,7 +464,7 @@ mod tests {
         let files = Files::new().unwrap();
         let (mut into, out) = pipe();
         into.write_all(&[[1; PAGE], [2; PAGE]].concat()).unwrap();
-        let (out, file) = (files.add(out).unwrap(), files.open(&path).unwrap());
+        let (out, file) = (files.add(out).unwrap(), files.open(&path, false).unwrap());
         let store = Arc::new(Store::new(Memory::new(4).unwrap(), Box::new(|| ())));
         let mut port = Port::new(files, store.clone());
         // Past the cache a read starts where a sector does.

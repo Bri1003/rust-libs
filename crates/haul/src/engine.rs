@@ -95,8 +95,8 @@ impl Core {
         Some(Done { tag, data })
     }
 
-    pub(crate) fn open(&self, path: &Path) -> io::Result<FileId> {
-        let number = self.door.open(path)?;
+    pub(crate) fn open(&self, path: &Path, cached: bool) -> io::Result<FileId> {
+        let number = self.door.open(path, cached)?;
         assert!(number < FILES, "no system has so many files open");
         self.files.fetch_add(1, Relaxed);
         Ok(FileId {

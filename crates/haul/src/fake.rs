@@ -39,6 +39,8 @@ pub(crate) struct World {
     pub(crate) stuck: u64,
     /// Bytes of each file that is open.
     pub(crate) files: Vec<Option<u64>>,
+    /// Which were opened through the cache of the system: they are all there.
+    pub(crate) cached: Vec<bool>,
     /// Reads started before each file was closed.
     pub(crate) closed: Vec<usize>,
     /// Every read started.
@@ -110,6 +112,7 @@ impl World {
             short: 0,
             stuck: 0,
             files: Vec::new(),
+            cached: Vec::new(),
             closed: Vec::new(),
             started: Vec::new(),
             wronged: Vec::new(),
@@ -151,6 +154,14 @@ impl World {
         }
         if got != Ok(there.min(piece.len.into()) as u32) {
             self.wronged.push(piece);
+        }
+        if self.cached[piece.file as usize] {
+            // The call copies them, at 10 GB/s.
+            self.clock += 3_000 + u64::from(piece.len) / 10;
+            self.started.push(piece);
+            let end = Some(self.clock);
+            self.flying.push(Flying { piece, end, got });
+            return;
         }
         let more = self.latency * self.rng.below(self.jitter + 1) / 100;
         let parts = self.parts.len() as u64;
@@ -197,7 +208,7 @@ impl Disk {
 
 impl Door for Call {
     /// The path is how many bytes the file has.
-    fn open(&self, path: &Path) -> io::Result<u32> {
+    fn open(&self, path: &Path, cached: bool) -> io::Result<u32> {
         let len = path.to_str().and_then(|len| len.parse().ok());
         let mut world = self.0.lock().unwrap();
         let len: u64 = len.ok_or(io::ErrorKind::NotFound)?;
@@ -205,8 +216,9 @@ impl Door for Call {
         let number = free.unwrap_or(world.files.len());
         if number == world.files.len() {
             world.files.push(None);
+            world.cached.push(false);
         }
-        world.files[number] = Some(len);
+        (world.files[number], world.cached[number]) = (Some(len), cached);
         Ok(number as u32)
     }
 

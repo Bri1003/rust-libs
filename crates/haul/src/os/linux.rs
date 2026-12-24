@@ -38,8 +38,8 @@ pub(crate) struct Files {
 }
 
 impl Door for Files {
-    fn open(&self, path: &Path) -> io::Result<u32> {
-        super::open(path).map(|file| self.files.put(file))
+    fn open(&self, path: &Path, cached: bool) -> io::Result<u32> {
+        super::open(path, cached).map(|file| self.files.put(file))
     }
 
     fn close(&self, file: u32) {
