@@ -159,7 +159,7 @@ fn reads_that_never_end_do_not_stop_the_others() {
 #[test]
 fn urgent_reads_that_never_end_do_not_stop_the_others() {
     let (pages, count) = if cfg!(miri) {
-        (64 << 5, 20)
+        (64 << 6, 20)
     } else {
         (64 << 7, 100)
     };
@@ -213,7 +213,10 @@ fn others_go_on_after(quick: u64) {
     rig.world().stuck = 0;
     // In much less time than the others are given.
     rig.submit(&some(URGENT, 2000, quick));
+    let from = rig.world().clock;
     rig.run();
+    let took = (rig.world().clock - from) / MILLI;
+    assert!(took < 2000, "{quick}: {took} ms");
     let ended = rig.collect();
     let others = ended.iter().filter(|done| done.tag < 2000).count();
     assert_eq!(others, 36, "{quick}: {:?}", rig.core.stats());
