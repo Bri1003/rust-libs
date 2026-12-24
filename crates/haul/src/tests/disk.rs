@@ -302,6 +302,30 @@ fn after_its_drop_a_system_writes_nothing() {
     }
 }
 
+/// Requirement: a system with nothing on the disk waits until it is called, be
+/// it before it waits or after.
+#[test]
+#[cfg_attr(miri, ignore = "it knows no such reads")]
+fn a_call_ends_the_wait() {
+    for (door, make) in systems() {
+        let (told, hears) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
+            let mut system = make(&store).unwrap();
+            for _ in 0..100 {
+                system.wait(&mut Vec::with_capacity(8), true);
+                told.send(()).unwrap();
+            }
+        });
+        let [short, long] = [50, 20_000].map(std::time::Duration::from_millis);
+        assert!(hears.recv_timeout(short).is_err(), "{}", door.name());
+        for _ in 0..100 {
+            door.wake();
+            assert!(hears.recv_timeout(long).is_ok(), "{}", door.name());
+        }
+    }
+}
+
 /// Requirement: files are closed with the hauler, whatever blocks are out.
 #[test]
 #[cfg(all(windows, not(miri)))]

@@ -13,16 +13,17 @@ still change:
   number (the lower goes first), then who came first. While it waits it can be
   given another, or be cancelled, and then it never goes to the disk. Urgent
   reads do not wait for the limit on what is there.
-- **The limit is measured**: four times the bandwidth of the disk by the latency of
-  a read that has it to itself, between 512 KiB and half of the arena. With one you fix yourself no clock is read: the
-  same calls and the same ends of reads give the same reads.
+- **The limit is measured**: four times the bandwidth of the disk by the latency
+  of a read that has it to itself, between 512 KiB and half of the arena. With one
+  you fix yourself no clock is read: the same calls and the same ends of reads
+  give the same reads.
 - **Reads that are near are one**, up to 256 KiB, with up to two pages of 4 KiB
   between them that nobody asked for. Those longer than that go in pieces, each in
   its turn.
 - **Nothing is copied, and nothing is allocated** once it is made. The bytes come
   past the cache of the system, where it can be gone around, into one arena, and a
-  `Block` is a part of it, given back when it is dropped. Any place and any length will do: whole pages are read,
-  and the block is what was asked for.
+  `Block` is a part of it, given back when it is dropped. Any place and any length
+  will do: whole pages are read, and the block is what was asked for.
 - **Who is slow to collect stops the reads**: what waits has no memory, and with
   the arena full nothing more is read, but for the urgent, which have an eighth of
   it to themselves.
@@ -96,10 +97,10 @@ Not taken yet on a quiet machine. The programs that take them:
   twice for the same reads in the same order. It is tried on real files, with the
   free pages of the arena shut to whoever touches them, with a file locked by
   another or cut short, and with a look at the memory after a system is dropped in
-  the middle of its reads. loom goes through the ways the threads can meet, those of
-  the fallback too, on the code that runs. Miri goes through all but what is asked of
-  the systems: the memory of the arena, the completion port, io_uring and going around
-  the cache.
+  the middle of its reads. loom goes through the ways the threads can meet, those
+  of the fallback too, on the code that runs. Miri goes through all but what is
+  asked of the systems: the memory of the arena, the completion port, io_uring and
+  going around the cache.
 - The memory of a read is the system's until the read ends, cancelled or not. The
   drop of a `Hauler` asks for what is on the disk to end and waits for it: a disk
   that does not answer holds it there.
@@ -120,10 +121,11 @@ Not taken yet on a quiet machine. The programs that take them:
   well.
 - Who keeps all the blocks and waits for the next outcome waits for ever: blocks
   are to be let go for the reads to go on.
-- Reads go past the cache with `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux
-  and Android and `F_NOCACHE` on the systems of Apple. On the other unixes, and on a
-  file system that refuses it, they go through the cache like any other.
-- Windows is the platform it is made for, and the only one it has run on so far. CI
-  is to test it on Linux, with io_uring and without, and on macOS; until it has, take
-  the way through io_uring as untried. On the other unixes it only compiles.
+- Reads go past the cache with `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on
+  Linux and Android and `F_NOCACHE` on the systems of Apple. On the other unixes,
+  and on a file system that refuses it, they go through the cache like any other.
+- Windows is the platform it is made for, and the only one it has run on so far.
+  CI is to test it on Linux, with io_uring and without, and on macOS; until it
+  has, take the way through io_uring as untried. On the other unixes it only
+  compiles.
 - Rust 1.93 or later.

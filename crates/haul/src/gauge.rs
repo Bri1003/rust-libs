@@ -341,19 +341,44 @@ mod tests {
     }
 
     /// Requirement: with little to read what is measured is not the disk, and
-    /// what is known of it stays.
+    /// what is known of it stays: with a read at a time, and with always one on
+    /// the disk when the next starts.
     #[test]
     fn little_to_read_does_not_lower_the_bandwidth() {
-        let mut line = Line::new(1_530_000_000, 320_000);
-        line.run(100 * MILLI);
-        let known = line.gauge.bandwidth();
-        let mut clock = line.busy;
-        for id in 0..10_000 {
-            line.gauge.started(clock, id, 1, 0, false);
-            clock += line.latency;
-            line.gauge.ended(clock, id, 16 << 10);
-            clock += MILLI;
+        for before in [0, 1] {
+            let mut line = Line::new(1_530_000_000, 320_000);
+            line.run(100 * MILLI);
+            let known = line.gauge.bandwidth();
+            let mut clock = line.busy;
+            for id in 1..10_000 {
+                line.gauge.started(clock, id, 1, before, false);
+                clock += line.latency;
+                line.gauge.ended(clock, id - before as u32, 16 << 10);
+                clock += MILLI;
+            }
+            assert_eq!(line.gauge.bandwidth(), known, "{before}");
         }
-        assert_eq!(line.gauge.bandwidth(), known);
+    }
+
+    /// Requirement: the latency is of a read that has the disk to itself from
+    /// its start to its end.
+    #[test]
+    fn a_read_with_others_does_not_tell_the_latency() {
+        let mut gauge = Gauge::new(MIB / 2, 64 * MIB);
+        // Two at once, and one with another there before.
+        gauge.started(0, 0, 2, 0, true);
+        gauge.ended(500, 0, BYTES);
+        gauge.started(500, 2, 1, 1, true);
+        gauge.ended(900, 2, BYTES);
+        gauge.ended(1000, 1, BYTES);
+        // One that another joins.
+        gauge.started(1000, 3, 1, 0, true);
+        gauge.started(1100, 4, 1, 1, true);
+        gauge.ended(1500, 3, BYTES);
+        gauge.ended(1600, 4, BYTES);
+        assert_eq!(gauge.latency(), None);
+        gauge.started(2000, 5, 1, 0, true);
+        gauge.ended(2300, 5, BYTES);
+        assert_eq!(gauge.latency(), Some(300));
     }
 }

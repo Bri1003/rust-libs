@@ -362,3 +362,38 @@ fn the_pool_leaves_nobody_behind() {
         });
     }
 }
+
+/// Requirement: what is called back ends like the rest, once, read or not.
+#[test]
+fn what_the_pool_is_told_to_leave_ends_too() {
+    let file = Pages::new("leave");
+    let path = file.0.clone();
+    check(2, move || {
+        let (_store, _door, mut system) = pool(&path);
+        // SAFETY: the pages are of nobody else.
+        unsafe { system.start(&[piece(0), piece(1)]) };
+        system.abort();
+        let mut ended = Vec::with_capacity(4);
+        while ended.len() < 2 {
+            system.wait(&mut ended, true);
+        }
+        ended.sort_by_key(|e| e.id);
+        assert_eq!((ended.len(), ended[0].id, ended[1].id), (2, 0, 1));
+        for Ended { got, .. } in ended {
+            assert!([Ok(PAGE as u32), Err(pool::CANCELLED)].contains(&got));
+        }
+    });
+}
+
+/// Requirement: a call ends the wait of the pool, whichever comes first.
+#[test]
+fn the_pool_hears_who_calls() {
+    let file = Pages::new("call");
+    let path = file.0.clone();
+    check(2, move || {
+        let (_store, door, mut system) = pool(&path);
+        let other = thread::spawn(move || door.wake());
+        system.wait(&mut Vec::with_capacity(4), true);
+        other.join().unwrap();
+    });
+}

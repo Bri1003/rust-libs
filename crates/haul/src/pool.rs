@@ -215,9 +215,9 @@ unsafe impl System for Pool {
 }
 
 #[cfg(unix)]
-const CANCELLED: i32 = libc::ECANCELED;
+pub(crate) const CANCELLED: i32 = libc::ECANCELED;
 #[cfg(windows)]
-const CANCELLED: i32 = windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED as i32;
+pub(crate) const CANCELLED: i32 = windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED as i32;
 
 impl Drop for Pool {
     fn drop(&mut self) {
