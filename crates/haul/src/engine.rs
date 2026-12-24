@@ -388,7 +388,7 @@ impl Engine {
             let late = match &self.gauge {
                 // The window will be the least there is, soon after it is known that
                 // nothing does.
-                Some(gauge) if stop == Some(Stop::Window) => {
+                Some(gauge) if matches!(stop, Some(Stop::Window | Stop::Depth)) => {
                     desk.plan.until_late(gauge.least()).max(WAIT)
                 }
                 _ => desk.plan.until_late(window),

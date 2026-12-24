@@ -145,7 +145,8 @@ reads here went at a tenth of their speed or less.
   disk has read four times the limit without it, and for a second at least if the
   limit is measured: then 2 MiB are enough once nothing else ends. If as many as fill
   the limit stop at the same time, those of their kind, urgent or not, wait until one
-  ends or the others have read as much.
+  ends or the others have read as much; and so if the first in the queue waits for
+  memory too.
 - A read is as long as half of the arena at most (`Error::TooLong` past that).
 - It is to be the only one that reads its files, and to open each always the same way.
   Windows keeps pages of a file that another program, or this one, has read the
@@ -162,6 +163,8 @@ reads here went at a tenth of their speed or less.
   second on a hard disk with short reads all over it, at 15 MB/s. On one of less than
   8 MB/s there may be more than that, and so with a limit that is fixed on any slow
   disk: what is read of memory counts as read by it, and its own reads seem not to end.
+  So it is with a disk that stops for a while: each second has some 8 MiB more wait for
+  it, if as much is read of memory meanwhile.
 - An error is told, with the code of the system, and a read that had it by itself is
   not tried again.
 - If the thread that reads breaks, every read without an outcome has

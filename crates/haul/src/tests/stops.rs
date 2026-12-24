@@ -219,6 +219,49 @@ fn others_go_on_after(quick: u64) {
     assert_eq!(others, 36, "{quick}: {:?}", rig.core.stats());
 }
 
+/// Requirement: so it is when the urgent wait for the window, and the others for how many
+/// reads the system takes together.
+#[test]
+#[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
+fn the_urgent_go_on_without_a_call_too() {
+    let mut world = World::new(1);
+    (world.limits.depth, world.bandwidth, world.latency) = (32, 300_000_000, 10_000);
+    let mut rig = Rig::new(world, 64 << 8, 999, Window::Measured);
+    let file = rig.open(1 << 50);
+    let some = |rank, len, from: u64, count: u64| -> Vec<Read> {
+        let each = |i| Read {
+            rank,
+            ..read(file, i << 20, len, i)
+        };
+        (from..from + count).map(each).collect()
+    };
+    // The window is known: for five long reads.
+    let long = 256 << 10;
+    rig.submit(&some(BACKGROUND, long, 0, 100));
+    rig.run();
+    // As many as there may be, but for the urgent, never end; and so five urgent, with
+    // more than four windows of the least there is before the last.
+    for (stuck, reads) in [
+        (1, some(BACKGROUND, 4096, 1000, 23)),
+        (1, some(URGENT, long, 2000, 4)),
+        (0, some(URGENT, long, 3000, 12)),
+        (1, some(URGENT, long, 4000, 1)),
+    ] {
+        // The disk made up gives them its time, though they never end.
+        rig.world().clock += 10 * MILLI;
+        rig.world().stuck = stuck;
+        rig.submit(&reads);
+        rig.run();
+    }
+    assert_eq!(rig.collect().len(), 112);
+    rig.world().stuck = 0;
+    rig.submit(&some(URGENT, long, 5000, 3));
+    rig.submit(&some(BACKGROUND, long, 6000, 3));
+    rig.run();
+    let ended: Vec<u64> = rig.collect().iter().map(|done| done.tag).collect();
+    assert_eq!(ended, [5000, 5001, 5002], "{:?}", rig.core.stats());
+}
+
 /// Requirement: a read that never ends has nobody look for it again and again while the
 /// others end.
 #[test]
