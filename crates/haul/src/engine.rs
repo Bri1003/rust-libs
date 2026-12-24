@@ -19,9 +19,6 @@ use crate::system::{Door, Ended, System};
 /// one takes microseconds, and one more urgent may come.
 const BATCH: usize = 32;
 
-/// Reads that have ended told at a time.
-const ENDED: usize = 64;
-
 /// The most bytes on the disk when they are measured: eight reads of 1 MiB, which is
 /// how those who make SSDs measure the best they do. On faster ones an urgent read
 /// waits less for it.
@@ -268,7 +265,8 @@ pub(crate) struct Engine {
     /// is kept.
     stalled: Option<u64>,
     /// Those started at a turn, those ended before it and their outcomes: with
-    /// room for all from the start.
+    /// room for all from the start. All that have ended are told at once: with some
+    /// left out, a disk that has nothing more to read would seem at work.
     batch: Vec<Piece>,
     ended: Vec<Ended>,
     done: Vec<Done>,
@@ -315,7 +313,7 @@ impl Engine {
             starting: 0,
             stalled: None,
             batch: Vec::with_capacity(BATCH),
-            ended: Vec::with_capacity(ENDED),
+            ended: Vec::with_capacity(limits.depth as usize),
             done: Vec::with_capacity(config.queue),
         }
     }
@@ -384,6 +382,10 @@ impl Engine {
             patience = patience.min(left);
         } else {
             self.stalled = None;
+        }
+        if desk.plan.queued() > 0 {
+            // Then others may go, though nothing ends.
+            patience = patience.min(desk.plan.until_late(window));
         }
         let over = desk.closed && desk.plan.is_empty() && gone.is_none();
         let told = desk.closed && desk.plan.owes_nothing();

@@ -169,8 +169,8 @@ impl Port {
     }
 
     /// Adds to `ended` what the port has to tell, as far as there is room; waits
-    /// for something so many nanoseconds.
-    fn take(&mut self, ended: &mut Vec<Ended>, most: u64) {
+    /// for something so many nanoseconds. True if there may be more.
+    fn take(&mut self, ended: &mut Vec<Ended>, most: u64) -> bool {
         let millis = if most == u64::MAX {
             INFINITE
         } else {
@@ -195,7 +195,8 @@ impl Port {
         // gives nothing.
         let broken = some == 0 && millis == INFINITE;
         assert!(!broken, "{}", io::Error::last_os_error());
-        for entry in &entries[..if some == 0 { 0 } else { count as usize }] {
+        let count = if some == 0 { 0 } else { count as usize };
+        for entry in &entries[..count] {
             let read = entry
                 .lpOverlapped
                 .cast_const()
@@ -217,6 +218,7 @@ impl Port {
             self.out -= 1;
             ended.push(Ended { id, got });
         }
+        count == TAKEN
     }
 }
 
@@ -279,8 +281,9 @@ unsafe impl System for Port {
     fn wait(&mut self, ended: &mut Vec<Ended>, most: u64) {
         let room = ended.capacity() - ended.len();
         ended.extend(self.over.drain(..room.min(self.over.len())));
-        if ended.len() < ended.capacity() {
-            self.take(ended, if ended.is_empty() { most } else { 0 });
+        let mut most = if ended.is_empty() { most } else { 0 };
+        while ended.len() < ended.capacity() && self.take(ended, most) {
+            most = 0;
         }
     }
 

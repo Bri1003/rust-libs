@@ -80,8 +80,8 @@ impl Default for Config {
 /// system takes together (4 of 32 with threads) is for the urgent alone.
 ///
 /// A read that has been there while the disk gave four windows of others, and for a
-/// quarter of a second if the window is measured, is late: it does not count any more,
-/// since it may never end.
+/// second if the window is measured, is late: it does not count any more, since it may
+/// never end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Window {
@@ -218,9 +218,9 @@ pub struct Stats {
     /// Time in the calls that start them; zero with a fixed window. Past some ten
     /// microseconds for each, the system reads before it lets the thread go on,
     /// as it does with compressed files and on some disks: then there is
-    /// little on the disk at a time, whatever the window. What is in the cache of the
-    /// system, for a file [opened through it](Hauler::open_cached), is copied in them
-    /// too.
+    /// little on the disk at a time, whatever the window. On Windows what is in the cache
+    /// of the system, for a file [opened through it](Hauler::open_cached), is copied in
+    /// them too. With io_uring they only make a list, and all that is in the wait.
     pub starting: Duration,
 }
 

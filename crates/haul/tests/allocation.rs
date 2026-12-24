@@ -44,11 +44,8 @@ fn reading_allocates_nothing() {
         let mut reads = Vec::with_capacity(READS);
         let mut tickets = Vec::with_capacity(READS);
         let mut kept: [Option<Block>; 4] = [const { None }; 4];
-        let mut before = 0;
+        let before = ALLOCATIONS.load(Relaxed);
         for round in 0..300 {
-            if round == 20 {
-                before = ALLOCATIONS.load(Relaxed);
-            }
             if round > 20
                 && let Some(other) = others.pop()
             {
