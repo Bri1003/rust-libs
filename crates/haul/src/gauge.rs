@@ -29,8 +29,7 @@ pub(crate) struct Gauge {
     /// Bytes per second in the last round that said it; 0 before the first.
     bandwidth: u64,
     /// A round is over when a window has been read, or the time for it is gone: when it
-    /// began, what has been read, and whether the window was what kept more from being
-    /// read, all along.
+    /// began, what has been read, and whether the window keeps more from being read.
     from: u64,
     bytes: u64,
     full: bool,
@@ -71,43 +70,31 @@ impl Gauge {
     /// Before the reads that start now.
     pub(crate) fn turn(&mut self, now: u64) {
         let took = now.saturating_sub(self.from);
-        if took == 0 || self.bytes < self.window && took < WAIT {
+        if !self.full || took == 0 || self.bytes < self.window && took < WAIT {
             return;
         }
-        // Without enough to read the disk may do better than this.
-        if self.full {
-            let in_time = |nanos| {
-                let bytes = u128::from(self.bytes) * nanos / u128::from(took);
-                u64::try_from(bytes).unwrap_or(u64::MAX)
-            };
-            self.bandwidth = in_time(1_000_000_000);
-            // What ended while the thread was late comes all at once: that is not how
-            // fast the disk is, so a round does not say more than twice.
-            let most = self.most.min(2 * self.window);
-            let right = in_time(WAIT.into()).saturating_add(self.longest);
-            self.window = right.clamp(2 * self.longest, most);
-        }
-        self.restart(now);
-    }
-
-    /// A read starts, with nothing else on the disk.
-    pub(crate) fn started_alone(&mut self, now: u64) {
-        // The disk was idle for want of reads: whatever went before is not of this
-        // round. Idle for the window, with the thread late to start the next, is what
-        // a larger window is for: it is of the round.
-        if !self.full {
-            self.restart(now);
-        }
+        let in_time = |nanos| {
+            let bytes = u128::from(self.bytes) * nanos / u128::from(took);
+            u64::try_from(bytes).unwrap_or(u64::MAX)
+        };
+        self.bandwidth = in_time(1_000_000_000);
+        // What ended while the thread was late comes all at once: that is not how fast
+        // the disk is, so a round does not say more than twice.
+        let most = self.most.min(2 * self.window);
+        let right = in_time(WAIT.into()).saturating_add(self.longest);
+        self.window = right.clamp(2 * self.longest, most);
+        (self.from, self.bytes) = (now, 0);
     }
 
     /// After the reads that start now: `held` if there would be more but for the
-    /// window.
-    pub(crate) fn held(&mut self, held: bool) {
-        self.full &= held;
-    }
-
-    fn restart(&mut self, now: u64) {
-        (self.from, self.bytes, self.full) = (now, 0, true);
+    /// window. Without enough to read the disk may do better than it does, so a round
+    /// begins when there is, and is of no use if that ends before it. A disk that is
+    /// idle in a round has a window too small for a thread that is late.
+    pub(crate) fn held(&mut self, now: u64, held: bool) {
+        if !self.full {
+            (self.from, self.bytes) = (now, 0);
+        }
+        self.full = held;
     }
 }
 
@@ -180,12 +167,9 @@ mod tests {
                         self.parts[part] = first + u64::from(self.len) * 1_000_000_000 / each;
                         self.parts[part]
                     };
-                    if self.flying.is_empty() {
-                        self.gauge.started_alone(self.clock);
-                    }
                     self.flying.push(end);
                 }
-                self.gauge.held(true);
+                self.gauge.held(self.clock, true);
                 read += self.end_one();
             }
             read as f64 / self.bandwidth as f64 / (self.clock - start) as f64 * 1e9
@@ -326,25 +310,22 @@ mod tests {
     }
 
     /// Requirement: with little to read what is measured is not the disk, and what is
-    /// known of it stays: with a read at a time, and with always one on the disk when
-    /// the next starts.
+    /// known of it stays: also if there is enough now and then, for less than a round.
     #[test]
     fn little_to_read_does_not_change_what_is_known() {
-        for alone in [true, false] {
+        for enough in [None, Some(2), Some(3)] {
             let mut line = Line::new(1_530_000_000, 320_000);
             line.run(30 * MILLI);
             let known = (line.gauge.bandwidth(), line.gauge.window());
-            for _ in 0..if cfg!(miri) { 1000 } else { 10_000 } {
+            for i in 0..if cfg!(miri) { 1000 } else { 10_000 } {
                 line.gauge.turn(line.clock);
-                if alone {
-                    line.gauge.started_alone(line.clock);
-                }
-                line.gauge.held(false);
+                let held = enough.is_some_and(|each| i % each == 0);
+                line.gauge.held(line.clock, held);
                 line.clock += MILLI;
                 line.gauge.ended(16 << 10);
             }
             let now = (line.gauge.bandwidth(), line.gauge.window());
-            assert_eq!(now, known, "{alone}");
+            assert_eq!(now, known, "{enough:?}");
         }
     }
 
@@ -357,12 +338,11 @@ mod tests {
             line.run(30 * MILLI);
             // So that a round has just begun.
             let window = line.gauge.window();
-            line.gauge.restart(line.clock);
-            line.gauge.held(more);
+            line.gauge.held(line.clock, false);
+            line.gauge.held(line.clock, more);
             line.gauge.ended(window as u32 / 2);
             line.clock += 100 * MILLI;
-            line.gauge.started_alone(line.clock);
-            line.gauge.held(true);
+            line.gauge.held(line.clock, true);
             line.gauge.ended(window as u32);
             line.clock += 100 * MILLI;
             line.gauge.turn(line.clock);

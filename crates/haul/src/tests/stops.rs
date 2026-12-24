@@ -420,6 +420,24 @@ fn a_disk_that_stops_has_a_window_of_reads() {
     }
 }
 
+/// Requirement: however fast the disk is, the window is half of the arena at most: the
+/// rest is for what waits to be collected.
+#[test]
+fn the_window_leaves_half_of_the_arena() {
+    let mut world = World::new(1);
+    world.bandwidth = 12_000_000_000;
+    let mut rig = Rig::new(world, 8 << 8, 500, Window::Measured);
+    let file = rig.open(1 << 50);
+    rig.submit(&far(file, 500, LEN, 0));
+    let mut most = 0;
+    while rig.core.stats().queued > 0 {
+        rig.engine.turn();
+        rig.collect();
+        most = most.max(rig.core.stats().window);
+    }
+    assert_eq!(most, 4 << 20);
+}
+
 /// Requirement: of many urgent reads only a window is on the disk, so the one
 /// that is first now does not wait for all those that were.
 #[test]

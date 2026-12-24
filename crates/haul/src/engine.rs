@@ -353,19 +353,13 @@ impl Engine {
                 break None;
             }
             match desk.plan.next(window, &*core.store) {
-                Ok(piece) => {
-                    if let Some(gauge) = &mut self.gauge
-                        && desk.plan.flying() == piece.len as usize
-                    {
-                        gauge.started_alone(now);
-                    }
-                    self.batch.push(piece);
-                }
+                Ok(piece) => self.batch.push(piece),
                 Err(stop) => break Some(stop),
             }
         };
         if let Some(gauge) = &mut self.gauge {
-            gauge.held(matches!(stop, None | Some(Stop::Window | Stop::Depth)));
+            let held = matches!(stop, None | Some(Stop::Window | Stop::Depth));
+            gauge.held(now, held);
         }
         desk.seen = Seen {
             window,
