@@ -31,8 +31,8 @@ pub(crate) const WAIT: u64 = 4_000_000;
 /// The least window, in reads of the longest: 2 MiB. On a model of a disk of 7200 turns
 /// a minute, 500 reads near each other took 1.2 s with it, 2.2 with a quarter of it, and
 /// no less with twice as much.
-/// It is less than what a disk of 460 MB/s reads in [`WAIT`]: only on slower ones does an
-/// urgent read wait longer for it.
+/// A disk of 460 MB/s has as much with what it reads in [`WAIT`] and one read more: only
+/// on slower ones does an urgent read wait longer for it.
 const LEAST: u64 = 8;
 
 #[derive(Debug)]

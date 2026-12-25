@@ -239,16 +239,16 @@ fn the_urgent_go_on_without_a_call_too() {
         };
         (from..from + count).map(each).collect()
     };
-    // The window is known: for five long reads.
+    // The window is known: for eight long reads, the least there is.
     let long = 256 << 10;
     rig.submit(&some(BACKGROUND, long, 0, 100));
     rig.run();
-    // As many as there may be, but for the urgent, never end; and so five urgent, with
-    // more than four windows of the least there is before the last.
+    // As many as there may be, but for the urgent, never end; and so eight urgent, with
+    // more than four windows before the last.
     for (stuck, reads) in [
-        (1, some(BACKGROUND, 4096, 1000, 23)),
-        (1, some(URGENT, long, 2000, 4)),
-        (0, some(URGENT, long, 3000, 12)),
+        (1, some(BACKGROUND, 4096, 1000, 20)),
+        (1, some(URGENT, long, 2000, 7)),
+        (0, some(URGENT, long, 3000, 36)),
         (1, some(URGENT, long, 4000, 1)),
     ] {
         // The disk made up gives them its time, though they never end.
@@ -257,7 +257,7 @@ fn the_urgent_go_on_without_a_call_too() {
         rig.submit(&reads);
         rig.run();
     }
-    assert_eq!(rig.collect().len(), 112);
+    assert_eq!(rig.collect().len(), 136);
     rig.world().stuck = 0;
     rig.submit(&some(URGENT, long, 5000, 3));
     rig.submit(&some(BACKGROUND, long, 6000, 3));
