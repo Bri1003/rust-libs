@@ -291,6 +291,24 @@ fn a_read_that_never_ends_keeps_nobody_awake() {
     assert!(looks <= 2, "{looks}");
 }
 
+/// Requirement: a call with nothing in it wakes nobody: a program may make one a
+/// frame, whether it has something to ask for or not.
+#[test]
+fn a_call_with_nothing_in_it_keeps_nobody_awake() {
+    let mut rig = Rig::new(World::new(1), 64, 9, Window::Fixed(1 << 20));
+    let file = rig.open(1 << 50);
+    let ticket = rig.submit(&[read(file, 0, 4096, 0)])[0];
+    rig.run();
+    for _ in 0..3 {
+        rig.submit(&[]);
+        rig.core.rerank(&[]).unwrap();
+        rig.core.cancel(&[]).unwrap();
+        assert!(!rig.world().woken);
+    }
+    rig.core.cancel(&[ticket]).unwrap();
+    assert!(rig.world().woken);
+}
+
 /// Requirement: a thread that goes on late, on a machine with much else to do, has
 /// a window as much larger: the disk is at full speed all the same.
 #[test]

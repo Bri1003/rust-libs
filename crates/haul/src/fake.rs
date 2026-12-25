@@ -58,7 +58,7 @@ pub(crate) struct World {
     /// one of them, by chance, so with few reads some have nothing to do; each has its
     /// share of the bandwidth.
     pub(crate) parts: Vec<u64>,
-    woken: bool,
+    pub(crate) woken: bool,
 }
 
 struct Flying {

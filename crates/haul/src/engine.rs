@@ -135,6 +135,9 @@ impl Core {
         if !reads.iter().all(is_open) {
             return Err(Refused::FileClosed);
         }
+        if reads.is_empty() {
+            return Ok(());
+        }
         // Without the desk it only goes down.
         if reads.len() > self.queue - self.pending.load(Relaxed) {
             return Err(Refused::Full);
@@ -165,6 +168,9 @@ impl Core {
 
     pub(crate) fn rerank(&self, changes: &[(Ticket, Rank)]) -> Result<(), Refused> {
         self.own(changes.iter().map(|(ticket, _)| ticket.hauler))?;
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut desk = self.desk();
         for (ticket, rank) in changes {
             desk.plan.rerank(ticket.request, *rank);
@@ -175,6 +181,9 @@ impl Core {
 
     pub(crate) fn cancel(&self, tickets: &[Ticket]) -> Result<(), Refused> {
         self.own(tickets.iter().map(|ticket| ticket.hauler))?;
+        if tickets.is_empty() {
+            return Ok(());
+        }
         let mut desk = self.desk();
         let mut outbox = self.outbox.putting();
         for ticket in tickets {
