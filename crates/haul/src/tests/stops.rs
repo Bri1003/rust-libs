@@ -187,7 +187,8 @@ fn urgent_reads_that_never_end_do_not_stop_the_others() {
 #[test]
 #[cfg_attr(miri, ignore = "long, and nothing unsafe is new in it")]
 fn others_go_on_without_a_call() {
-    for quick in [10, 40, 150] {
+    // The least window is eight of them.
+    for quick in [34, 60, 150] {
         others_go_on_after(quick);
     }
 }

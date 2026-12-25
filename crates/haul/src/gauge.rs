@@ -17,7 +17,9 @@
 //!
 //! What a disk needs to go at full speed is not measured, for it depends on more than
 //! one can see from here: how many reads it does at a time, how long they are, what
-//! was written before. A read by itself says little of it.
+//! was written before. A read by itself says little of it. So a window is never less than
+//! [some reads](LEAST): a disk with heads goes to the nearest of those it has, and with
+//! two or three to choose from it spends its time on the way.
 
 #![forbid(unsafe_code)]
 
@@ -26,10 +28,18 @@
 /// what it reads in 3.2 ms, and 88% with half of that.
 pub(crate) const WAIT: u64 = 4_000_000;
 
+/// The least window, in reads of the longest: 2 MiB. On a model of a disk of 7200 turns
+/// a minute, 500 reads near each other took 1.2 s with it, 2.2 with a quarter of it, and
+/// no less with twice as much.
+/// It is less than what a disk of 460 MB/s reads in [`WAIT`]: only on slower ones does an
+/// urgent read wait longer for it.
+const LEAST: u64 = 8;
+
 #[derive(Debug)]
 pub(crate) struct Gauge {
     /// The most bytes in a read.
     longest: u64,
+    least: u64,
     most: u64,
     window: u64,
     /// Bytes per second in the last round that said it; 0 before the first.
@@ -42,13 +52,15 @@ pub(crate) struct Gauge {
 }
 
 impl Gauge {
-    /// No read is longer than `longest` bytes. The window has room for two of those,
-    /// and is no larger than `most` but for that.
+    /// No read is longer than `longest` bytes. The window has room for [some](LEAST) of
+    /// those, or for two if that is more than `most`, which it is no larger than but for
+    /// that.
     pub(crate) fn new(longest: usize, most: usize) -> Self {
         let longest = longest as u64;
-        let least = 2 * longest;
+        let least = (LEAST * longest).min(most as u64).max(2 * longest);
         Self {
             longest,
+            least,
             most: least.max(most as u64),
             window: least,
             bandwidth: 0,
@@ -60,7 +72,7 @@ impl Gauge {
 
     /// The fewest bytes it is ever for.
     pub(crate) fn least(&self) -> usize {
-        2 * self.longest as usize
+        self.least as usize
     }
 
     /// Bytes to have on the disk.
@@ -99,7 +111,7 @@ impl Gauge {
         } else {
             self.bandwidth = bandwidth;
             let right = right.saturating_add(self.longest);
-            self.window = right.clamp(2 * self.longest, most);
+            self.window = right.clamp(self.least, most);
         }
         (self.from, self.bytes) = (now, 0);
     }
@@ -148,6 +160,9 @@ mod tests {
         parts: Vec<u64>,
         /// One read in so many is in a cache, and takes nothing of the disk; 0 for none.
         cached: u64,
+        /// Nanoseconds of a turn of a disk with heads, which goes on with the read that
+        /// comes under them first; 0 for one without.
+        round: u64,
         flying: Vec<u64>,
         rng: Rng,
     }
@@ -162,6 +177,7 @@ mod tests {
                 latency,
                 parts: vec![0],
                 cached: 0,
+                round: 0,
                 flying: Vec::new(),
                 rng: Rng::new(1),
             }
@@ -180,7 +196,9 @@ mod tests {
                     } else {
                         let part = self.rng.below(self.parts.len() as u64) as usize;
                         let each = self.bandwidth / self.parts.len() as u64;
-                        let first = self.parts[part].max(self.clock + self.latency);
+                        // Of some places by chance on a turn, the first is so far.
+                        let way = self.round / (self.flying.len() as u64 + 1);
+                        let first = self.parts[part].max(self.clock + self.latency) + way;
                         self.parts[part] = first + u64::from(self.len) * 1_000_000_000 / each;
                         self.parts[part]
                     };
@@ -201,9 +219,8 @@ mod tests {
 
         /// What the disk reads in the time an urgent read may wait, and one read.
         fn right(&self) -> u64 {
-            let longest = LONGEST as u64;
-            let right = self.bandwidth / 1000 * (WAIT / 1000) / 1000 + longest;
-            right.clamp(2 * longest, MOST as u64)
+            let right = self.bandwidth / 1000 * (WAIT / 1000) / 1000 + LONGEST as u64;
+            right.clamp(self.gauge.least, MOST as u64)
         }
 
         #[track_caller]
@@ -243,7 +260,7 @@ mod tests {
                     let mut line = Line::new(bandwidth, latency);
                     line.parts = vec![0; parts];
                     line.len = len;
-                    assert_eq!(line.gauge.window(), 2 * LONGEST);
+                    assert_eq!(line.gauge.window(), line.gauge.least());
                     line.run(400 * MILLI);
                     let speed = line.run(200 * MILLI);
                     let least = if parts == 1 { 0.98 } else { 0.88 };
@@ -268,8 +285,10 @@ mod tests {
                     line.bandwidth = bandwidth / part;
                     line.run((part + 4) * WAIT);
                     line.is_right();
+                    // What is there takes that long.
+                    let slow = line.gauge.window() as u64 * 1000 / (line.bandwidth / MILLI);
                     line.bandwidth = bandwidth;
-                    line.run(6 * WAIT);
+                    line.run(slow + 6 * WAIT);
                     line.is_right();
                 }
                 let speed = line.run(50 * MILLI);
@@ -305,7 +324,7 @@ mod tests {
         // Nothing was read yet, for there was nothing to read.
         gauge.turn(clock, true);
         gauge.held(clock, true);
-        let mut window = 2 * LONGEST;
+        let mut window = gauge.least();
         for (millis, known) in [(8, 125), (80, 125), (4, 250)] {
             assert_eq!(gauge.window(), window);
             gauge.ended(1_000_000);
@@ -325,10 +344,33 @@ mod tests {
         line.run(30 * MILLI);
         line.gauge.held(line.clock, false);
         line.gauge.held(line.clock, true);
-        line.gauge.ended(400_000);
+        line.gauge.ended(2_400_000);
         line.gauge.turn(line.clock + WAIT, false);
-        assert_eq!(line.gauge.window(), 400_000 + LONGEST);
-        assert_eq!(line.gauge.bandwidth(), 100_000_000);
+        assert_eq!(line.gauge.window(), 2_400_000 + LONGEST);
+        assert_eq!(line.gauge.bandwidth(), 600_000_000);
+    }
+
+    /// Requirement: a disk with heads has enough reads to choose the nearest from: it
+    /// gives three quarters of what it does with as many as it can take, 32.
+    #[test]
+    fn a_disk_with_heads_has_some_to_choose_from() {
+        let mut line = Line::new(150_000_000, 0);
+        (line.round, line.len) = (60_000_000_000 / 7200, 140 << 10);
+        line.run(1000 * MILLI);
+        let speed = line.run(1000 * MILLI);
+        let read = u64::from(line.len) * 1_000_000_000 / line.bandwidth;
+        let best = read as f64 / (read + line.round / 32) as f64;
+        assert!(speed >= 0.75 * best, "{speed} of {best}");
+    }
+
+    /// Requirement: with little memory the least window is no more than there may be.
+    #[test]
+    fn the_least_window_fits_in_the_most() {
+        for (most, least) in [(0, 2), (3, 3), (8, 8), (64, 8)] {
+            let gauge = Gauge::new(LONGEST, most * LONGEST);
+            assert_eq!(gauge.least(), least * LONGEST);
+            assert_eq!(gauge.window(), gauge.least());
+        }
     }
 
     /// Requirement: when a disk that took longer to answer than an urgent read may wait

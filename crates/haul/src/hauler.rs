@@ -86,12 +86,13 @@ impl Default for Config {
 #[non_exhaustive]
 pub enum Window {
     /// What the disk reads in 4 ms, measured as it reads, and 256 KiB more: from
-    /// 512 KiB to 8 MiB, and half of the arena at most. An urgent read waits about as
-    /// long for what is on the disk already.
+    /// 2 MiB to 8 MiB, and half of the arena at most. An urgent read waits about as
+    /// long for what is on the disk already; longer on a disk of less than 460 MB/s,
+    /// for the 2 MiB: one with heads needs some reads to go to the nearest of.
     ///
     /// For a disk that takes longer than that to answer, as one far away on a network,
-    /// it may be too small: with 10 ms it gives some 50 MB/s, whatever the disk could.
-    /// [`Stats::window`] tells: it stays near 512 KiB with reads in the queue. For that
+    /// it may be too small: with 10 ms it gives some 200 MB/s, whatever the disk could.
+    /// [`Stats::window`] tells: it stays near 2 MiB with reads in the queue. For that
     /// fix one.
     #[default]
     Measured,

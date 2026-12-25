@@ -16,9 +16,10 @@ still change:
   that is full the others still have one read at a time on the disk, unless the
   urgent have seven eighths of the reads the system takes together: 28 with threads.
 - **The limit is measured**: what the disk reads in 4 ms and one long read more, from
-  512 KiB to 8 MiB, and half of the arena at most. That is about as long as an urgent
+  2 MiB to 8 MiB, and half of the arena at most. That is about as long as an urgent
   read waits for what is on the disk before it: less on a disk of more than 2 GB/s,
-  more on one of less than 200 MB/s. As long as the disk answers in less, a limit too
+  more on one of less than 460 MB/s, for a disk with heads needs some reads to go to
+  the nearest of. As long as the disk answers in less, a limit too
   small for its full speed grows by itself. When others use the disk too it follows,
   and when the disk is left with nothing while more waits, for the thread that reads
   runs late or what it reads is in memory, it doubles. With a limit you fix yourself no
@@ -144,7 +145,7 @@ reads here went at a tenth of their speed or less.
   most the limit of the others and that of the urgent.
 - A read that does not end holds its memory, and its part of the limit until the
   disk has read four times the limit without it, and for a second at least if the
-  limit is measured: then 2 MiB are enough once nothing else ends. If as many as fill
+  limit is measured: then 8 MiB are enough once nothing else ends. If as many as fill
   the limit stop at the same time, those of their kind, urgent or not, wait until one
   ends or the others have read as much; and so, now and then, if the first of the
   urgent waits for memory.
@@ -179,7 +180,7 @@ reads here went at a tenth of their speed or less.
   all is well.
 - With a disk that takes longer than 4 ms to answer, as one far away on a network, the
   measured limit may be too small, down to the least it can be: with 10 ms that is
-  50 MB/s. `Stats::window` tells: it stays at 512 KiB, or a little more, with reads in
+  200 MB/s. `Stats::window` tells: it stays at 2 MiB, or a little more, with reads in
   the queue. With one of more than 2 GB/s 8 MiB may be too little, if they last it less
   than it takes to answer. For both a fixed one is better: twice the bandwidth by the
   time the disk takes to answer, as 20 MB for 1 GB/s and 10 ms. With half of that some
