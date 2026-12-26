@@ -298,6 +298,15 @@ impl Hauler {
             .name("haul".into())
             .spawn(move || match make(&store) {
                 Ok(system) => {
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority,
+                        };
+                        let more = std::env::var("HAUL_PRIORITY").map_or(0, |v| v.parse().unwrap());
+                        // SAFETY: the handle is of the thread that calls.
+                        assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), more) }, 0);
+                    }
                     let mut engine = Engine::new(&config, store, door, system);
                     let _ = made.send(Ok(engine.core().clone()));
                     while engine.turn() {}

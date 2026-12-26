@@ -1,0 +1,20 @@
+name: Trial
+
+on:
+  push:
+    branches: ["claude/**"]
+
+jobs:
+  burst:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: crates/haul/compare
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo build --release --locked --bins
+      - run: ./target/release/burst "$RUNNER_TEMP" 10
+        shell: bash
+      - run: ./target/release/burst "$RUNNER_TEMP" 10
+        shell: bash
