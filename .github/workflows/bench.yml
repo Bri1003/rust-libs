@@ -1,8 +1,8 @@
 name: Bench
 
-# The benchmark of hold on the systems there is no machine of at hand. The
-# runners are shared and differ: compare the allocators of one run, not a run
-# with another.
+# The benchmarks of hold and haul on the systems there is no machine of at hand.
+# The runners are shared and differ: compare the rows of one run, not a run with
+# another.
 on:
   workflow_dispatch:
   push:
@@ -19,3 +19,12 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - run: cargo bench -p hold
+
+  haul:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo bench -p haul
+      - run: cargo run --release --locked -- --dir "$RUNNER_TEMP" --gib 4 --runs 3
+        working-directory: crates/haul/compare

@@ -15,15 +15,23 @@ jobs:
         include:
           - os: windows-latest
             paths: Avx2,Sse41,Portable
+            reads: completion port
           - os: ubuntu-latest
             paths: Avx2,Sse41,Portable
+            reads: io_uring
           - os: macos-latest
             paths: Neon,Portable
+            reads: threads
     runs-on: ${{ matrix.os }}
     env:
       # The tests of bcrans fail where one of these is missing, instead of
       # leaving it untested. Not every runner has AVX-512.
       BCRANS_PATHS: ${{ matrix.paths }}
+      # How haul is to read here: a test fails if it falls back to another way.
+      HAUL_SYSTEM: ${{ matrix.reads }}
+      # On Linux, by the ring that costs less, and past the cache.
+      HAUL_RING: deferred
+      HAUL_DIRECT: 1
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -58,6 +66,29 @@ jobs:
           sudo systemd-run --quiet --scope -p MemoryMax=4G env HOLD_MEMORY=$HOLD_MEMORY "$test"
         env:
           HOLD_MEMORY: 4294967296
+      - name: haul where io_uring is forbidden
+        if: runner.os == 'Linux'
+        # As it is in a container that is not told otherwise.
+        run: |
+          test=$(cargo test -p haul --test system --no-run --message-format=json |
+            jq -r 'select(.target.name? == "system") | .executable')
+          docker run --rm -e HAUL_SYSTEM=threads -v "$test:/test" ubuntu:24.04 /test
+
+  # What haul is compared with asks for a later Rust, and is a package of its own.
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: crates/haul/compare
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --locked -- -D warnings
 
   # The oldest Rust each crate says it builds with. Of hold the tests run too:
   # the standard library of the ones before aborts if the allocator has
@@ -71,6 +102,14 @@ jobs:
             rust: "1.93"
             os: windows-latest
             does: test
+          - crate: haul
+            rust: "1.93"
+            os: windows-latest
+            does: check
+          - crate: haul
+            rust: "1.93"
+            os: ubuntu-latest
+            does: check
           - crate: bcrans
             rust: "1.89"
             os: ubuntu-latest
@@ -104,6 +143,10 @@ jobs:
           - crate: hold
             target: x86_64-unknown-linux-gnu
             miriflags: -Zmiri-permissive-provenance -Zmiri-ignore-leaks
+          # Its tests read files.
+          - crate: haul
+            target: x86_64-unknown-linux-gnu
+            miriflags: -Zmiri-disable-isolation
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
