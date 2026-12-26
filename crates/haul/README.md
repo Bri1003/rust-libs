@@ -65,10 +65,12 @@ let bytes: haul::Block = done.data?;
 ```
 
 One thread starts the reads and is told when they end: by a completion port on
-Windows, by io_uring on Linux. Where io_uring is missing, as before Linux 5.11, or
-forbidden, as in many containers, and on the other unixes, 32 threads wait for a
-read each. `Hauler::system` says which it is, and `Hauler::stats` what it is doing
-and what it has measured. One `Hauler` is for one disk: two on the same do not know
+Windows, by io_uring on Linux. Where io_uring is missing, as before Linux 5.11,
+or forbidden, as in many containers, and on the other unixes, 32 threads wait for
+a read each. On Windows the thread has a priority one above the normal: where all
+processors are busy it would wait for its turn at each read, and every read with
+it. `Hauler::system` says which it is, and `Hauler::stats` what it is doing and
+what it has measured. One `Hauler` is for one disk: two on the same do not know
 of each other, and each fills it as if it were its own.
 
 ## When it is of no use

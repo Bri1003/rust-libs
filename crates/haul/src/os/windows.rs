@@ -21,7 +21,9 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatusEx, OVERLAPPED, OVERLAPPED_0,
     OVERLAPPED_0_0, OVERLAPPED_ENTRY, PostQueuedCompletionStatus,
 };
-use windows_sys::Win32::System::Threading::INFINITE;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows_sys::Win32::System::WindowsProgramming::{
     FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, FILE_SKIP_SET_EVENT_ON_HANDLE,
 };
@@ -142,8 +144,21 @@ struct Port {
 pub(crate) fn system() -> io::Result<Parts> {
     let files = Files::new()?;
     let door = files.clone();
-    let make: Make = Box::new(move |store| Ok(Box::new(Port::new(files, store.clone()))));
+    let make: Make = Box::new(move |store| {
+        go_before_others();
+        Ok(Box::new(Port::new(files, store.clone())))
+    });
     Ok((door, make))
+}
+
+/// Has this thread, the only one that starts reads, run as soon as there is something
+/// for it. Else, where every processor is busy, it waits for the turn of another thread
+/// to end at each wake, and all that is read waits with it: with 4 of them busy, 400
+/// reads of 140 KiB from the cache took 45 ms, and 22 like this. It works little and
+/// waits much, so it takes little from the others. If it is refused nothing breaks.
+fn go_before_others() {
+    // SAFETY: the handle is always the one of the thread that calls.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 /// What a read gave. Past the end of the file there is nothing, which is not an
@@ -322,6 +337,7 @@ mod tests {
     use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+    use windows_sys::Win32::System::Threading::GetThreadPriority;
 
     use super::*;
     use crate::memory::Memory;
@@ -374,6 +390,23 @@ mod tests {
         unsafe { port.start(&[piece]) };
         assert_eq!((port.out, port.over.len()), (1, 0));
         (into, port)
+    }
+
+    /// Requirement: where all processors are busy the thread that reads does not wait for
+    /// its turn after those that are only at work, whoever made the hauler.
+    #[test]
+    fn the_thread_that_reads_goes_before_the_others() {
+        // SAFETY: the handle is always the one of the thread that calls.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let before = priority();
+        let (_door, make) = system().unwrap();
+        let reads = std::thread::spawn(move || {
+            let store = Arc::new(Store::new(Memory::new(1).unwrap(), Box::new(|| ())));
+            let _port = make(&store).unwrap();
+            priority()
+        });
+        assert_eq!(reads.join().unwrap(), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority(), before);
     }
 
     /// Requirement: what is called back ends, though the system would not have
