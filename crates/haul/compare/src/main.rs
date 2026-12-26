@@ -15,9 +15,10 @@
 //!
 //! Every way that has no order of its own is given a queue with the urgent first,
 //! but for `plain`, which is what most programs do. Each run is a process; the
-//! ways take turns. The file is made in the directory and left there. A run ends
-//! when it has read all of it, so that none finds in the cache what it has read
-//! already: it is to be larger than what the disk reads in the time of a run.
+//! ways take turns, those past the cache of the system first. The file is made in
+//! the directory and left there. A run ends when it has read all of it, so that none
+//! finds in the cache what it has read already: it is to be larger than what the disk
+//! reads in the time of a run.
 
 mod harness;
 mod lanes;
@@ -220,6 +221,16 @@ impl Row {
         }
     }
 
+    /// When it goes in its round: first those that read past the cache, for one that
+    /// comes after a way through it may find pages there, and each read is then slower.
+    fn turn(&self) -> u8 {
+        let through = ["haul-cache", "pread-cache", "mmap-1", "mmap-32", "plain-8"];
+        match self.kind {
+            "cached" => 2,
+            _ => u8::from(through.contains(&&*self.name)),
+        }
+    }
+
     /// The middle of the runs and the worst of them.
     fn sum(&self, of: impl Fn(&Measured) -> f64, more_is_better: bool) -> (f64, f64) {
         let mut all: Vec<f64> = self.runs.iter().map(of).collect();
@@ -304,8 +315,11 @@ fn main() {
         panic!("{}: {error}", path.display());
     }
     let own = std::env::current_exe().unwrap();
+    let mut turns: Vec<usize> = (0..rows.len()).collect();
+    turns.sort_by_key(|&row| rows[row].turn());
     for _ in 0..args.runs {
-        for row in &mut rows {
+        for &row in &turns {
+            let row = &mut rows[row];
             let out = Command::new(&own)
                 .args(["run", row.kind, &row.name])
                 .arg(&path)
