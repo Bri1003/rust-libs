@@ -154,8 +154,10 @@ pub(crate) fn system() -> io::Result<Parts> {
 /// Has this thread, the only one that starts reads, run as soon as there is something
 /// for it. Else, where every processor is busy, it waits for the turn of another thread
 /// to end at each wake, and all that is read waits with it: with 4 of them busy, 400
-/// reads of 140 KiB from the cache took 45 ms, and 22 like this. It works little and
-/// waits much, so it takes little from the others. If it is refused nothing breaks.
+/// reads of 140 KiB from the cache took 45 ms, and 22 like this. It takes little from
+/// the others with what comes from the disk; what is in the cache of the system it copies
+/// within the call, and it may have a processor for as long as there is some to read. If
+/// it is refused nothing breaks.
 fn go_before_others() {
     // SAFETY: the handle is always the one of the thread that calls.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
